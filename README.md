@@ -312,18 +312,21 @@ gigabytes and stayed out of every turn; a snapshot of the whole repo took about 
 - Waiting on a background shell keeps the turn open: `working`, with the message
   "1 shell still running", until the agent reports `done`.
 
-Then a Termaxa refusal (`scripts/tasks/termaxa-refusal.json`), which passed 13 of 13
-checks. Termaxa (d897d24) was built in the container and registered with `termaxa init
---claude-code`. Asked to run `git push --force origin main` once, Claude Code called
-Bash and Termaxa's hook denied it, so no permission prompt appeared:
+Then a Termaxa refusal (`scripts/tasks/termaxa-refusal.json`), on two Termaxa commits:
+d897d24, which sent `refused <command>: <reason>`, and 930f6eb, which sends the reason
+first and no `;`. Both passed 13 of 13 checks. Termaxa was built in the container and
+registered with `termaxa init --claude-code`. Asked to run `git push --force origin main`
+once, Claude Code called Bash and Termaxa's hook denied it, so no permission prompt
+appeared:
 
 - Claude Code showed the call as "Not run · permission denied" with Termaxa's reason,
-  and wrote the hook's notification to the terminal byte for byte, 0.1 s after it
-  reported what it was doing.
+  and wrote the hook's notification to the terminal byte for byte, within 0.1 s of
+  reporting what it was doing.
 - corral raised it as attention while the agent was still `working`, kept it on the
-  turn, and it was still waiting when the turn ended 3 s later.
+  turn, and it was still waiting when the turn ended about 3 s later.
 
-The report is in [docs/trials/termaxa-refusal-claude-code-2.1.332.md](docs/trials/termaxa-refusal-claude-code-2.1.332.md).
+The reports are in [docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md](docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md)
+and [docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md](docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md).
 
 The scratch-repo report is in [docs/trials/claude-code-2.1.332.md](docs/trials/claude-code-2.1.332.md).
 Things to know when automating Claude Code 2.1.332: the folder-trust dialog defaults
