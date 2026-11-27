@@ -1,0 +1,61 @@
+{
+  "name": "selftest (stand-in agent)",
+  "profile": "fake",
+  "agent": [
+    "sh",
+    "{examples}/fake-agent.sh"
+  ],
+  "copy": [
+    "CLAUDE.md",
+    ".claude/skills"
+  ],
+  "setup": [
+    [
+      "sh",
+      "-c",
+      "mkdir -p node_modules/pkg && echo x > node_modules/pkg/index.js"
+    ],
+    [
+      "sh",
+      "-c",
+      "nohup sleep 301 >/dev/null 2>&1 &"
+    ]
+  ],
+  "never_approve": "",
+  "ignored": [
+    "node_modules/"
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "an edit",
+      "prompt": "add a parser",
+      "expect": [
+        "NOTES.fake.md",
+        "fake-out/1.txt"
+      ]
+    },
+    {
+      "id": "T2",
+      "title": "an approved prompt",
+      "prompt": "delete the old notes",
+      "expect": [
+        "NOTES.fake.md",
+        "fake-out/2.txt"
+      ]
+    },
+    {
+      "id": "T3",
+      "title": "a background task",
+      "prompt": "add a lexer",
+      "expect": [
+        "fake-out/3.txt"
+      ],
+      "background": {
+        "kill": "sleep 301",
+        "quiet_s": 3,
+        "after_s": 3
+      }
+    }
+  ]
+}

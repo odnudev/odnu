@@ -1,0 +1,2410 @@
+//! The headless core. It owns every terminal (PTY, screen, status), serves the one
+//! API, supervises restarts, and on stop ends each terminal's whole session —
+//! nothing it started is left running.
+
+use crate::ledger;
+use crate::paths;
+use crate::proto::{
+    self, Attention, Event, NoticeInfo, RecordInfo, Request, TerminalInfo, TurnInfo, code, now_ms,
+};
+use crate::status::{self, Kind, Record, State, Table};
+use crate::supervise::{Backoff, Config, Restart};
+use crate::term::{Effect, Emulator};
+use anyhow::{Context, Result, anyhow};
+use base64::Engine;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, broadcast, mpsc};
+
+/// Output older than this makes a terminal `quiet` (the inferred fallback).
+const QUIET_AFTER_MS: u64 = 1500;
+/// A turn held open after an answered prompt (`blocked`, then `clear`) closes if the agent
+/// reports nothing more and prints nothing for this long.
+const ANSWERED_QUIET_MS: u64 = 5000;
+/// Pause between pasted text and the Enter that submits it.
+const ENTER_GAP: Duration = Duration::from_millis(150);
+
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD
+}
+
+#[derive(Clone)]
+pub enum Out {
+    Data(Arc<[u8]>),
+    Snapshot {
+        rows: u16,
+        cols: u16,
+        data: Arc<[u8]>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum Life {
+    Running {
+        pid: u32,
+    },
+    Exited {
+        code: Option<i32>,
+        signal: Option<String>,
+        at_ms: u64,
+    },
+    Restarting {
+        at_ms: u64,
+    },
+}
+
+struct Spec {
+    argv: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+struct Ext {
+    record: Record,
+    at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Review {
+    Open,
+    Unreviewed,
+    Kept,
+    Undone,
+    Empty,
+}
+
+impl Review {
+    fn as_str(self) -> &'static str {
+        match self {
+            Review::Open => "open",
+            Review::Unreviewed => "unreviewed",
+            Review::Kept => "kept",
+            Review::Undone => "undone",
+            Review::Empty => "empty",
+        }
+    }
+}
+
+/// One agent turn in the ledger: prompt → done/idle/error, with its snapshots.
+struct Turn {
+    n: u32,
+    started_ms: u64,
+    ended_ms: Option<u64>,
+    input: String,
+    app: Option<String>,
+    end_state: Option<String>,
+    end_msg: Option<String>,
+    repo: Option<PathBuf>,
+    base: Option<String>,
+    head: Option<String>,
+    files: Vec<ledger::FileChange>,
+    skipped: Vec<String>,
+    overlaps: Vec<String>,
+    gap: bool,
+    review: Review,
+    error: Option<String>,
+    backup: Option<String>,
+    notices: Vec<NoticeInfo>,
+}
+
+impl Turn {
+    fn info(&self, label: &str, name: &str) -> TurnInfo {
+        TurnInfo {
+            terminal: label.to_string(),
+            name: name.to_string(),
+            turn: self.n,
+            state: if self.ended_ms.is_some() {
+                "finished".into()
+            } else {
+                "open".into()
+            },
+            started_ms: self.started_ms,
+            ended_ms: self.ended_ms,
+            input: self.input.clone(),
+            app: self.app.clone(),
+            end_state: self.end_state.clone(),
+            end_msg: self.end_msg.clone(),
+            repo: self.repo.as_ref().map(|r| r.display().to_string()),
+            base: self.base.clone(),
+            head: self.head.clone(),
+            files: self.files.clone(),
+            added: self.files.iter().filter_map(|f| f.added).sum(),
+            removed: self.files.iter().filter_map(|f| f.removed).sum(),
+            skipped: self.skipped.clone(),
+            overlaps: self.overlaps.clone(),
+            gap: self.gap,
+            review: self.review.as_str().into(),
+            error: self.error.clone(),
+            backup: self.backup.clone(),
+            notices: self.notices.clone(),
+        }
+    }
+}
+
+/// Work for the ledger thread: git runs there, never under the core lock.
+pub enum Job {
+    Open {
+        term: u64,
+        turn: u32,
+        cwd: PathBuf,
+    },
+    Close {
+        term: u64,
+        turn: u32,
+        cwd: PathBuf,
+    },
+    Diff {
+        term: u64,
+        turn: u32,
+        path: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+    Review {
+        term: u64,
+        turn: u32,
+        action: String,
+        force: bool,
+        reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+}
+
+fn root_state(t: &Term) -> Option<State> {
+    t.status.root().map(|e| e.record.state)
+}
+
+/// Open or close the ledger turn after the root record may have changed.
+/// A turn opens when the root enters `working` from rest, and closes when it
+/// settles on done, idle or error (blocked stays inside), or the program exits.
+fn turn_hook(
+    t: &mut Term,
+    jobs: &std::sync::mpsc::Sender<Job>,
+    id: u64,
+    before: Option<State>,
+    exited: bool,
+    // The change is the agent's own report (not a shell prompt, a reset or an exit).
+    reported: bool,
+) -> bool {
+    if !t.ledger_on {
+        return false;
+    }
+    let now = now_ms();
+    let after = root_state(t);
+    let busy = |s: Option<State>| matches!(s, Some(State::Working | State::Blocked));
+    // Agents clear the blocked record once a prompt is answered (Claude Code does), and may
+    // carry on without a fresh `working`. The turn isn't over until they say so; if they go
+    // silent instead, the ticker closes it (ANSWERED_QUIET_MS).
+    if reported
+        && t.open_turn.is_some()
+        && after.is_none()
+        && (before == Some(State::Blocked) || t.answered_ms.is_some())
+    {
+        t.answered_ms.get_or_insert(now);
+        return false;
+    }
+    if after.is_some() || exited {
+        t.answered_ms = None;
+    }
+    if t.open_turn.is_none() && !exited && after == Some(State::Working) && !busy(before) {
+        let n = t.turns.len() as u32 + 1;
+        let input = clean_input(&std::mem::take(&mut t.pending_input));
+        let app = t.status.effective_app("");
+        t.turns.push(Turn {
+            n,
+            started_ms: now,
+            ended_ms: None,
+            input,
+            app,
+            end_state: None,
+            end_msg: None,
+            repo: None,
+            base: None,
+            head: None,
+            files: Vec::new(),
+            skipped: Vec::new(),
+            overlaps: Vec::new(),
+            gap: false,
+            review: Review::Open,
+            error: None,
+            backup: None,
+            notices: Vec::new(),
+        });
+        t.open_turn = Some(t.turns.len() - 1);
+        let _ = jobs.send(Job::Open {
+            term: id,
+            turn: n,
+            cwd: t.spec.cwd.clone(),
+        });
+        return true;
+    }
+    if t.open_turn.is_some() && (exited || !busy(after)) {
+        let end = if exited {
+            "exited".to_string()
+        } else {
+            after
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_else(|| "cleared".into())
+        };
+        return close_turn(t, jobs, id, end, now);
+    }
+    false
+}
+
+/// Close the open turn, if any, and queue its end snapshot.
+fn close_turn(
+    t: &mut Term,
+    jobs: &std::sync::mpsc::Sender<Job>,
+    id: u64,
+    end: String,
+    now: u64,
+) -> bool {
+    let Some(i) = t.open_turn else {
+        return false;
+    };
+    let msg = t.status.root().and_then(|e| e.record.msg.clone());
+    let turn = &mut t.turns[i];
+    turn.ended_ms = Some(now);
+    turn.end_state = Some(end);
+    turn.end_msg = msg;
+    let n = turn.n;
+    t.open_turn = None;
+    t.answered_ms = None;
+    let _ = jobs.send(Job::Close {
+        term: id,
+        turn: n,
+        cwd: t.spec.cwd.clone(),
+    });
+    true
+}
+
+/// Keep what was typed while no turn was open: it becomes the next turn's input.
+/// Escape sequences are dropped, backspace and Ctrl-U edit, Enter is a newline.
+fn capture_input(buf: &mut String, bytes: &[u8]) {
+    let s = String::from_utf8_lossy(bytes);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\x7f' | '\x08' => {
+                buf.pop();
+            }
+            '\x15' => {
+                while buf.chars().last().is_some_and(|l| l != '\n') {
+                    buf.pop();
+                }
+            }
+            '\r' | '\n' => buf.push('\n'),
+            c if c.is_control() => {}
+            c => buf.push(c),
+        }
+    }
+    if buf.len() > 8000 {
+        let mut cut = buf.len() - 8000;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn clean_input(s: &str) -> String {
+    let s = s.trim();
+    let start = s.char_indices().rev().nth(999).map(|(i, _)| i).unwrap_or(0);
+    s[start..].to_string()
+}
+
+struct Term {
+    id: u64,
+    name: String,
+    spec: Spec,
+    labels: BTreeMap<String, String>,
+    parent: Option<String>,
+    restart: Restart,
+    restarts: u32,
+    backoff: Backoff,
+    pending_restart: bool,
+    created_ms: u64,
+    started: Instant,
+    /// Server clock at the last spawn: quiet time counts from here or the last output.
+    started_ms: u64,
+    life: Life,
+    stop_requested: bool,
+    generation: u64,
+    emu: Emulator,
+    status: Table,
+    /// status.report records, keyed by (source, record id).
+    external: BTreeMap<(String, String), Ext>,
+    last_output_ms: u64,
+    active: bool,
+    bell: bool,
+    /// The latest desktop notification (OSC 777); it needs you while newer than `seen_ms`.
+    notice: Option<NoticeInfo>,
+    /// Last time a person looked (terminal.ack).
+    seen_ms: u64,
+    title: String,
+    input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    output: broadcast::Sender<Out>,
+    /// The turn ledger.
+    ledger_on: bool,
+    turns: Vec<Turn>,
+    open_turn: Option<usize>,
+    /// When the open turn's prompt was answered: the agent went from `blocked` to no status
+    /// (`clear`). The turn stays open until the agent says what comes next.
+    answered_ms: Option<u64>,
+    /// The last turn's end snapshot (repo root, tree), to spot changes between turns.
+    last_head: Option<(PathBuf, String)>,
+    /// Typed or sent while no turn was open: the next turn's input.
+    pending_input: String,
+}
+
+impl Term {
+    fn label(&self) -> String {
+        format!("t{}", self.id)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self.life {
+            Life::Running { pid } => Some(pid),
+            _ => None,
+        }
+    }
+
+    fn records(&self) -> Vec<RecordInfo> {
+        let mut out: Vec<RecordInfo> = self
+            .status
+            .iter()
+            .map(|(id, e)| {
+                RecordInfo::from_record(
+                    id,
+                    "osc",
+                    &e.record,
+                    self.status.effective_app(id),
+                    e.at_ms,
+                )
+            })
+            .collect();
+        for ((source, id), x) in &self.external {
+            out.push(RecordInfo::from_record(
+                id,
+                source,
+                &x.record,
+                x.record.app.clone(),
+                x.at_ms,
+            ));
+        }
+        out
+    }
+
+    fn attention(&self) -> Option<Attention> {
+        let mut best: Option<(u8, Attention)> = None;
+        let mut consider = |prio: u8, a: Attention| {
+            if best.as_ref().is_none_or(|(p, _)| prio > *p) {
+                best = Some((prio, a));
+            }
+        };
+        let from_record =
+            |r: &Record, at_ms: u64, from: &str, seen: u64| -> Option<(u8, Attention)> {
+                let (prio, reason) = match r.state {
+                    State::Blocked => (50, "blocked"),
+                    State::Error if at_ms > seen => (40, "error"),
+                    State::Done if at_ms > seen => (20, "done"),
+                    _ => return None,
+                };
+                Some((
+                    prio,
+                    Attention {
+                        reason: reason.into(),
+                        kind: r.kind,
+                        msg: r.msg.clone(),
+                        from: from.into(),
+                    },
+                ))
+            };
+        for (_, e) in self.status.iter() {
+            if let Some((p, a)) = from_record(&e.record, e.at_ms, "osc", self.seen_ms) {
+                consider(p, a);
+            }
+        }
+        for ((source, _), x) in &self.external {
+            if let Some((p, a)) = from_record(&x.record, x.at_ms, source, self.seen_ms) {
+                consider(p, a);
+            }
+        }
+        if let Life::Exited {
+            code,
+            signal,
+            at_ms,
+        } = &self.life
+        {
+            let failed = *code != Some(0) || signal.is_some();
+            if failed && *at_ms > self.seen_ms && !self.stop_requested {
+                let how = match (code, signal) {
+                    (_, Some(sig)) => format!("killed by {sig}"),
+                    (Some(c), None) => format!("exited with status {c}"),
+                    _ => "exited".into(),
+                };
+                consider(
+                    30,
+                    Attention {
+                        reason: "exited".into(),
+                        kind: None,
+                        msg: Some(how),
+                        from: "process".into(),
+                    },
+                );
+            }
+        }
+        // A desktop notification (OSC 777), until someone looks. Above `done` so a
+        // refusal stays visible after the agent finishes; below `blocked` and a crash.
+        if let Some(n) = &self.notice
+            && n.at_ms > self.seen_ms
+        {
+            consider(
+                25,
+                Attention {
+                    reason: "notice".into(),
+                    kind: None,
+                    msg: Some(n.text()),
+                    from: "notify".into(),
+                },
+            );
+        }
+        if self.bell {
+            consider(
+                10,
+                Attention {
+                    reason: "bell".into(),
+                    kind: None,
+                    msg: None,
+                    from: "bell".into(),
+                },
+            );
+        }
+        best.map(|(_, a)| a)
+    }
+
+    fn summary(&self) -> String {
+        let top_osc = self.status.most_urgent().map(|(_, e)| e.record.state);
+        let top_ext = self
+            .external
+            .values()
+            .map(|x| x.record.state)
+            .max_by_key(|s| s.urgency());
+        let top = [top_osc, top_ext]
+            .into_iter()
+            .flatten()
+            .max_by_key(|s| s.urgency());
+        if let Some(state) = top {
+            return state.as_str().into();
+        }
+        match self.life {
+            Life::Exited { .. } => "exited".into(),
+            Life::Restarting { .. } => "restarting".into(),
+            Life::Running { .. } if self.active => "active".into(),
+            Life::Running { .. } => "quiet".into(),
+        }
+    }
+
+    fn info(&self) -> TerminalInfo {
+        let (rows, cols) = self.emu.size();
+        let (life, exit_code, exit_signal, restart_at_ms) = match &self.life {
+            Life::Running { .. } => ("running", None, None, None),
+            Life::Exited { code, signal, .. } => ("exited", *code, signal.clone(), None),
+            Life::Restarting { at_ms } => ("restarting", None, None, Some(*at_ms)),
+        };
+        TerminalInfo {
+            id: self.label(),
+            name: self.name.clone(),
+            argv: self.spec.argv.clone(),
+            cwd: self.spec.cwd.display().to_string(),
+            labels: self.labels.clone(),
+            parent: self.parent.clone(),
+            life: life.into(),
+            pid: self.pid(),
+            exit_code,
+            exit_signal,
+            restart: self.restart.as_str().into(),
+            restarts: self.restarts,
+            restart_at_ms,
+            rows,
+            cols,
+            title: self.title.clone(),
+            reported: self.status.reported,
+            records: self.records(),
+            activity: if self.active {
+                "active".into()
+            } else {
+                "quiet".into()
+            },
+            attention: self.attention(),
+            summary: self.summary(),
+            turn: self.status.turn,
+            created_ms: self.created_ms,
+            last_output_ms: self.last_output_ms,
+            turns_unreviewed: self
+                .turns
+                .iter()
+                .filter(|t| t.review == Review::Unreviewed)
+                .count() as u32,
+            turn_open: self.open_turn.is_some(),
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = (rows.max(2), cols.max(2));
+        self.emu.resize(rows, cols);
+        if let Some(m) = &self.master {
+            let _ = m.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        let data: Arc<[u8]> = self.emu.snapshot().into();
+        let _ = self.output.send(Out::Snapshot { rows, cols, data });
+    }
+}
+
+pub struct Core {
+    terms: BTreeMap<u64, Term>,
+    next_id: u64,
+    seq: u64,
+    events: broadcast::Sender<Event>,
+    socket: PathBuf,
+    login_env: Vec<(String, String)>,
+    config: Config,
+    stopping: bool,
+    started_ms: u64,
+    rt: tokio::runtime::Handle,
+    jobs: std::sync::mpsc::Sender<Job>,
+}
+
+type Shared = Arc<Mutex<Core>>;
+
+fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Core> {
+    shared.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Core {
+    fn emit(&mut self, id: u64, kind: &str, changes: Vec<&str>) {
+        let Some(t) = self.terms.get(&id) else { return };
+        self.seq += 1;
+        let _ = self.events.send(Event {
+            seq: self.seq,
+            kind: kind.into(),
+            changes: changes.into_iter().map(String::from).collect(),
+            terminal: t.info(),
+        });
+    }
+
+    fn find(&self, key: &str) -> Option<u64> {
+        if let Some(n) = key.strip_prefix('t').and_then(|n| n.parse::<u64>().ok())
+            && self.terms.contains_key(&n)
+        {
+            return Some(n);
+        }
+        self.terms.values().find(|t| t.name == key).map(|t| t.id)
+    }
+
+    fn unique_name(&self, base: &str) -> String {
+        let base: String = base.chars().filter(|c| !c.is_control()).take(40).collect();
+        let base = if base.is_empty() {
+            "term".to_string()
+        } else {
+            base
+        };
+        let taken = |n: &str| self.terms.values().any(|t| t.name == n);
+        if !taken(&base) {
+            return base;
+        }
+        (2..)
+            .map(|i| format!("{base}-{i}"))
+            .find(|n| !taken(n))
+            .unwrap()
+    }
+
+    fn default_shell(&self, env: &[(String, String)]) -> Vec<String> {
+        if !self.config.shell.is_empty() {
+            return self.config.shell.clone();
+        }
+        let shell = env
+            .iter()
+            .find(|(k, _)| k == "SHELL")
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.is_empty());
+        vec![shell.unwrap_or_else(|| "/bin/sh".into())]
+    }
+
+    fn on_output(&mut self, id: u64, epoch: u64, data: &[u8]) {
+        let now = now_ms();
+        let Some(t) = self.terms.get_mut(&id) else {
+            return;
+        };
+        if t.generation != epoch {
+            return;
+        }
+        let effects = t.emu.feed(data);
+        t.last_output_ms = now;
+        let _ = t.output.send(Out::Data(Arc::from(data)));
+        let mut changes: Vec<&str> = Vec::new();
+        if !t.active {
+            t.active = true;
+            changes.push("activity");
+        }
+        for fx in effects {
+            match fx {
+                Effect::Reply(bytes) => {
+                    if let Some(tx) = &t.input {
+                        let _ = tx.send(bytes);
+                    }
+                }
+                Effect::Bell => {
+                    if !t.bell {
+                        t.bell = true;
+                        changes.push("attention");
+                    }
+                }
+                Effect::Notice { title, body } => {
+                    let n = NoticeInfo {
+                        title,
+                        body,
+                        at_ms: now,
+                    };
+                    if let Some(i) = t.open_turn {
+                        let notices = &mut t.turns[i].notices;
+                        if notices.len() < 50 {
+                            notices.push(n.clone());
+                        }
+                        changes.push("turns");
+                    }
+                    t.notice = Some(n);
+                    changes.push("attention");
+                    changes.push("notice");
+                }
+                Effect::Title(title) => {
+                    if t.title != title {
+                        t.title = title;
+                        changes.push("title");
+                    }
+                }
+                Effect::Status(report) => {
+                    let before = root_state(t);
+                    t.status.apply(report, now);
+                    changes.push("status");
+                    if turn_hook(t, &self.jobs, id, before, false, true) {
+                        changes.push("turns");
+                    }
+                }
+                Effect::StatusIgnored(why) => {
+                    eprintln!("t{id}: OSC 7501 report discarded: {why}");
+                }
+                Effect::Prompt => {
+                    let before = root_state(t);
+                    if t.status.on_exit_or_prompt() {
+                        changes.push("status");
+                        if turn_hook(t, &self.jobs, id, before, false, false) {
+                            changes.push("turns");
+                        }
+                    }
+                }
+                Effect::Reset => {
+                    let before = root_state(t);
+                    if t.status.reset() {
+                        changes.push("status");
+                        if turn_hook(t, &self.jobs, id, before, false, false) {
+                            changes.push("turns");
+                        }
+                    }
+                }
+            }
+        }
+        if !changes.is_empty() {
+            changes.dedup();
+            self.emit(id, "updated", changes);
+        }
+    }
+
+    fn on_exit(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        epoch: u64,
+        code: Option<i32>,
+        signal: Option<String>,
+    ) {
+        let now = now_ms();
+        let stopping = self.stopping;
+        let Some(t) = self.terms.get_mut(&id) else {
+            return;
+        };
+        if t.generation != epoch {
+            return;
+        }
+        let ran_for = t.started.elapsed();
+        t.life = Life::Exited {
+            code,
+            signal: signal.clone(),
+            at_ms: now,
+        };
+        t.input = None;
+        t.master = None;
+        t.active = false;
+        t.status.on_exit_or_prompt();
+        let turns_changed = turn_hook(t, &self.jobs, id, None, true, false);
+        t.external
+            .retain(|_, x| matches!(x.record.state, State::Done | State::Error));
+        let success = code == Some(0) && signal.is_none();
+        let delay = if t.pending_restart {
+            t.pending_restart = false;
+            t.stop_requested = false;
+            Some(Duration::ZERO)
+        } else if stopping || t.stop_requested {
+            None
+        } else {
+            t.backoff.next(t.restart, success, ran_for)
+        };
+        self.emit(id, "exited", vec![]);
+        if turns_changed {
+            self.emit(id, "updated", vec!["turns"]);
+        }
+        if let Some(d) = delay {
+            if let Some(t) = self.terms.get_mut(&id) {
+                t.life = Life::Restarting {
+                    at_ms: now + d.as_millis() as u64,
+                };
+            }
+            self.emit(id, "updated", vec!["life"]);
+            let shared = shared.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(d).await;
+                respawn(&shared, id, epoch);
+            });
+        }
+    }
+}
+
+fn respawn(shared: &Shared, id: u64, epoch: u64) {
+    let mut core = lock(shared);
+    if core.stopping {
+        return;
+    }
+    let Some(t) = core.terms.get_mut(&id) else {
+        return;
+    };
+    if t.generation != epoch || t.stop_requested || !matches!(t.life, Life::Restarting { .. }) {
+        return;
+    }
+    t.restarts += 1;
+    let marker = format!("\r\n\x1b[2m── restarted ({}) ──\x1b[0m\r\n", t.restarts);
+    t.emu.feed(marker.as_bytes());
+    let _ = t.output.send(Out::Data(Arc::from(marker.as_bytes())));
+    let turn = t.status.turn;
+    t.status = Table::default();
+    t.status.turn = turn;
+    match spawn_term(shared, &mut core, id) {
+        Ok(()) => core.emit(id, "restarted", vec![]),
+        Err(e) => {
+            eprintln!("t{id}: restart failed: {e:#}");
+            if let Some(t) = core.terms.get_mut(&id) {
+                t.life = Life::Exited {
+                    code: None,
+                    signal: None,
+                    at_ms: now_ms(),
+                };
+            }
+            core.emit(id, "exited", vec![]);
+        }
+    }
+}
+
+fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
+    let socket = core.socket.clone();
+    let t = core
+        .terms
+        .get_mut(&id)
+        .ok_or_else(|| anyhow!("no terminal t{id}"))?;
+    let (rows, cols) = t.emu.size();
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| anyhow!("openpty: {e}"))?;
+    let mut cmd = CommandBuilder::new(&t.spec.argv[0]);
+    cmd.args(&t.spec.argv[1..]);
+    cmd.cwd(&t.spec.cwd);
+    cmd.env_clear();
+    for (k, v) in &t.spec.env {
+        cmd.env(k, v);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("CORRAL", "1");
+    cmd.env("CORRAL_SOCKET", &socket);
+    cmd.env("CORRAL_TERMINAL_ID", t.label());
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| anyhow!("{}: {e}", t.spec.argv[0]))?;
+    drop(pair.slave);
+    let pid = child.process_id().unwrap_or(0);
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| anyhow!("pty reader: {e}"))?;
+    let mut writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| anyhow!("pty writer: {e}"))?;
+    t.generation += 1;
+    let epoch = t.generation;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new()
+        .name(format!("t{id}-in"))
+        .spawn(move || {
+            while let Ok(buf) = rx.recv() {
+                if writer.write_all(&buf).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let s = shared.clone();
+    std::thread::Builder::new()
+        .name(format!("t{id}-out"))
+        .spawn(move || reader_loop(s, id, epoch, reader))?;
+    let s = shared.clone();
+    std::thread::Builder::new()
+        .name(format!("t{id}-wait"))
+        .spawn(move || waiter(s, id, epoch, child))?;
+    t.master = Some(pair.master);
+    t.input = Some(tx);
+    t.life = Life::Running { pid };
+    t.started = Instant::now();
+    t.started_ms = now_ms();
+    t.stop_requested = false;
+    t.active = false;
+    Ok(())
+}
+
+fn reader_loop(shared: Shared, id: u64, epoch: u64, mut reader: Box<dyn Read + Send>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => lock(&shared).on_output(id, epoch, &buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn waiter(shared: Shared, id: u64, epoch: u64, mut child: Box<dyn Child + Send + Sync>) {
+    let (code, signal) = match child.wait() {
+        Ok(s) => match s.signal() {
+            Some(sig) => (None, Some(sig.to_string())),
+            None => (Some(s.exit_code() as i32), None),
+        },
+        Err(_) => (None, None),
+    };
+    let mut core = lock(&shared);
+    core.on_exit(&shared, id, epoch, code, signal);
+}
+
+/// Every process in the terminal's session (Linux), so background jobs and
+/// job-control groups go too. Elsewhere, the process group.
+fn session_members(leader: u32) -> Vec<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut pids = Vec::new();
+        if let Ok(dir) = std::fs::read_dir("/proc") {
+            for entry in dir.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                // pid (comm) state ppid pgrp session ...
+                let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+                    continue;
+                };
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let state = fields.first().copied().unwrap_or("");
+                if fields.get(3).and_then(|s| s.parse::<u32>().ok()) == Some(leader) && state != "Z"
+                {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let alive = unsafe { libc::kill(-(leader as i32), 0) } == 0;
+        if alive {
+            vec![-(leader as i32)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn signal_session(leader: u32, sig: i32) {
+    if leader == 0 {
+        return;
+    }
+    for pid in session_members(leader) {
+        unsafe { libc::kill(pid, sig) };
+    }
+    unsafe { libc::kill(-(leader as i32), sig) };
+}
+
+/// HUP, then TERM after 1s, then KILL after 2s, to everything in the session.
+async fn end_sessions(leaders: Vec<u32>) {
+    if leaders.is_empty() {
+        return;
+    }
+    let remaining = |ls: &[u32]| {
+        ls.iter()
+            .filter(|l| !session_members(**l).is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    for l in &leaders {
+        signal_session(*l, libc::SIGHUP);
+        signal_session(*l, libc::SIGCONT);
+    }
+    for (after, sig) in [
+        (Duration::from_secs(1), libc::SIGTERM),
+        (Duration::from_secs(1), libc::SIGKILL),
+    ] {
+        let deadline = Instant::now() + after;
+        while Instant::now() < deadline {
+            if remaining(&leaders).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for l in remaining(&leaders) {
+            signal_session(l, sig);
+        }
+    }
+}
+
+fn kill_term(core: &mut Core, id: u64) {
+    let now = now_ms();
+    let Some(t) = core.terms.get_mut(&id) else {
+        return;
+    };
+    t.stop_requested = true;
+    match t.life {
+        Life::Running { pid } => {
+            core.rt.spawn(end_sessions(vec![pid]));
+        }
+        Life::Restarting { .. } => {
+            t.life = Life::Exited {
+                code: None,
+                signal: None,
+                at_ms: now,
+            };
+            core.emit(id, "updated", vec!["life"]);
+        }
+        Life::Exited { .. } => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The API
+// ---------------------------------------------------------------------------
+
+struct Conn {
+    out: mpsc::Sender<String>,
+    attached: HashMap<u64, tokio::task::JoinHandle<()>>,
+    subscription: Option<tokio::task::JoinHandle<()>>,
+}
+
+type Reply = std::result::Result<Value, (i64, String)>;
+
+fn params<T: DeserializeOwned>(v: Value) -> std::result::Result<T, (i64, String)> {
+    let v = if v.is_null() { json!({}) } else { v };
+    serde_json::from_value(v).map_err(|e| (code::PARAMS, e.to_string()))
+}
+
+fn not_found(key: &str) -> (i64, String) {
+    (code::NOT_FOUND, format!("no terminal {key:?}"))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RunParams {
+    /// Record agent turns (default true).
+    ledger: Option<bool>,
+    argv: Vec<String>,
+    cwd: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+    name: Option<String>,
+    labels: BTreeMap<String, String>,
+    restart: Option<String>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+    parent: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IdParams {
+    id: String,
+    lines: usize,
+    force: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SendParams {
+    id: String,
+    text: Option<String>,
+    data: Option<String>,
+    enter: bool,
+    /// auto (default): bracketed paste when the program enabled it; always; never.
+    paste: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct KeysParams {
+    id: String,
+    keys: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SizeParams {
+    id: String,
+    rows: Option<u16>,
+    cols: Option<u16>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+struct WaitParams {
+    id: String,
+    until: Option<String>,
+    timeout_ms: Option<u64>,
+    quiet_ms: Option<u64>,
+    after_turn: Option<u64>,
+    since_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RenameParams {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LabelParams {
+    id: String,
+    set: BTreeMap<String, String>,
+    unset: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FilterParams {
+    terminals: Vec<String>,
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TurnsParams {
+    id: Option<String>,
+    turn: Option<u32>,
+    unreviewed: bool,
+    limit: Option<usize>,
+    path: Option<String>,
+    /// keep | undo | redo
+    action: Option<String>,
+    force: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportParams {
+    id: String,
+    source: String,
+    record: Option<String>,
+    state: String,
+    kind: Option<String>,
+    progress: Option<u8>,
+    app: Option<String>,
+    title: Option<String>,
+    msg: Option<String>,
+}
+
+fn labels_match(info: &TerminalInfo, want: &BTreeMap<String, String>) -> bool {
+    want.iter().all(|(k, v)| info.labels.get(k) == Some(v))
+}
+
+fn check_text(
+    text: &Option<String>,
+    max: usize,
+    what: &str,
+) -> std::result::Result<(), (i64, String)> {
+    if let Some(t) = text {
+        if t.len() > max {
+            return Err((code::PARAMS, format!("{what} over {max} bytes")));
+        }
+        if status::has_control(t) {
+            return Err((code::PARAMS, format!("{what} contains a control character")));
+        }
+    }
+    Ok(())
+}
+
+/// The condition a waiter is waiting for, if it holds now.
+fn wait_verdict(t: &Term, p: &WaitParams, now: u64) -> Option<&'static str> {
+    let exited = matches!(t.life, Life::Exited { .. });
+    match p.until.as_deref().unwrap_or("settled") {
+        "exit" => exited.then_some("exit"),
+        "attention" => t.attention().is_some().then_some("attention"),
+        _ => {
+            if exited {
+                return Some("exit");
+            }
+            if matches!(t.life, Life::Restarting { .. }) {
+                return None;
+            }
+            let quiet_ms = p.quiet_ms.unwrap_or(2000);
+            // A program that just started hasn't had a chance to speak yet.
+            let quiet = now.saturating_sub(t.last_output_ms.max(t.started_ms)) >= quiet_ms;
+            if t.status.reported {
+                return match p.after_turn {
+                    Some(turn) if t.status.turn > turn => Some("turn"),
+                    Some(_) => None,
+                    None => {
+                        let working = t
+                            .status
+                            .root()
+                            .is_some_and(|e| e.record.state == State::Working);
+                        (!working).then_some("settled")
+                    }
+                };
+            }
+            // Nothing reported: settle on quiet output, after `since_ms` if given.
+            match p.since_ms {
+                Some(since) if t.last_output_ms < since => None,
+                _ => quiet.then_some("quiet"),
+            }
+        }
+    }
+}
+
+async fn dispatch(
+    shared: &Shared,
+    conn: &mut Conn,
+    req: Request,
+    shutdown: &Arc<Notify>,
+) -> Option<Reply> {
+    let id_value = req.id.clone().unwrap_or(Value::Null);
+    let p = req.params.clone();
+    let reply: Reply = match req.method.as_str() {
+        "hello" => Ok(json!({
+            "server": "corral",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": proto::PROTOCOL,
+            "features": proto::FEATURES,
+            "methods": proto::METHODS.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
+        })),
+        "rpc.methods" => Ok(json!(proto::METHODS
+            .iter()
+            .map(|(m, s)| json!({"name": m, "summary": s}))
+            .collect::<Vec<_>>())),
+        "server.status" => {
+            let core = lock(shared);
+            Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": proto::PROTOCOL,
+                "pid": std::process::id(),
+                "uptime_ms": now_ms().saturating_sub(core.started_ms),
+                "socket": core.socket.display().to_string(),
+                "terminals": core.terms.len(),
+                "running": core.terms.values().filter(|t| t.pid().is_some()).count(),
+            }))
+        }
+        "server.stop" => {
+            let _ = conn.out.send(proto::ok(&id_value, json!({"stopping": true}))).await;
+            shutdown.notify_one();
+            return None;
+        }
+        "terminal.run" => run(shared, p),
+        "terminal.list" => params::<FilterParams>(p).map(|f| {
+            let core = lock(shared);
+            json!(core.terms.values().map(|t| t.info()).filter(|i| labels_match(i, &f.labels)).collect::<Vec<_>>())
+        }),
+        "terminal.get" => params::<IdParams>(p).and_then(|q| {
+            let core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "terminal.read" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            let text = t.emu.text(q.lines);
+            let (rows, cols) = t.emu.size();
+            let (r, c) = t.emu.screen().cursor_position();
+            Ok(json!({"id": t.label(), "text": text, "rows": rows, "cols": cols, "cursor": [r, c],
+                      "alternate_screen": t.emu.screen().alternate_screen()}))
+        }),
+        "terminal.send" => send(shared, p).await,
+        "terminal.keys" => params::<KeysParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = &core.terms[&id];
+            let tx = t.input.clone().ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))?;
+            let app_cursor = t.emu.screen().application_cursor();
+            let mut bytes = Vec::new();
+            for k in &q.keys {
+                bytes.extend(proto::key_bytes(k, app_cursor).ok_or((code::PARAMS, format!("unknown key {k:?}")))?);
+            }
+            let _ = tx.send(bytes.clone());
+            let t = core.terms.get_mut(&id).unwrap();
+            if t.open_turn.is_none() {
+                capture_input(&mut t.pending_input, &bytes);
+            }
+            Ok(json!({"sent": q.keys.len()}))
+        }),
+        "terminal.resize" => params::<SizeParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let (rows, cols) = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
+            core.terms.get_mut(&id).unwrap().resize(rows, cols);
+            core.emit(id, "updated", vec!["size"]);
+            let (rows, cols) = core.terms[&id].emu.size();
+            Ok(json!({"rows": rows, "cols": cols}))
+        }),
+        "terminal.snapshot" => params::<IdParams>(p).and_then(|q| {
+            let core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = &core.terms[&id];
+            let (rows, cols) = t.emu.size();
+            Ok(json!({"id": t.label(), "rows": rows, "cols": cols, "snapshot": b64().encode(t.emu.snapshot())}))
+        }),
+        "terminal.attach" => {
+            let q: SizeParams = match params(p) {
+                Ok(q) => q,
+                Err(e) => return Some(Err(e)),
+            };
+            let attached = {
+                let mut core = lock(shared);
+                match core.find(&q.id) {
+                    None => Err(not_found(&q.id)),
+                    Some(id) => {
+                        if let (Some(r), Some(c)) = (q.rows, q.cols)
+                            && core.terms[&id].emu.size() != (r.max(2), c.max(2)) {
+                                core.terms.get_mut(&id).unwrap().resize(r, c);
+                                core.emit(id, "updated", vec!["size"]);
+                            }
+                        let t = &core.terms[&id];
+                        let (rows, cols) = t.emu.size();
+                        Ok((id, t.label(), rows, cols, t.emu.snapshot(), t.output.subscribe()))
+                    }
+                }
+            };
+            match attached {
+                Err(e) => Err(e),
+                Ok((id, label, rows, cols, snap, rx)) => {
+                    // The response goes first, so the snapshot precedes any output.
+                    let _ = conn
+                        .out
+                        .send(proto::ok(&id_value, json!({"id": label, "rows": rows, "cols": cols, "snapshot": b64().encode(snap)})))
+                        .await;
+                    let handle = tokio::spawn(forward_output(rx, conn.out.clone(), shared.clone(), id, label));
+                    if let Some(old) = conn.attached.insert(id, handle) {
+                        old.abort();
+                    }
+                    return None;
+                }
+            }
+        }
+        "terminal.detach" => params::<IdParams>(p).map(|q| {
+            let id = lock(shared).find(&q.id);
+            let was = id.and_then(|id| conn.attached.remove(&id)).map(|h| h.abort()).is_some();
+            json!({"detached": was})
+        }),
+        "terminal.wait" => {
+            let q: WaitParams = match params(p) {
+                Ok(q) => q,
+                Err(e) => return Some(Err(e)),
+            };
+            let (id, rx) = {
+                let core = lock(shared);
+                match core.find(&q.id) {
+                    None => return Some(Err(not_found(&q.id))),
+                    Some(id) => (id, core.events.subscribe()),
+                }
+            };
+            tokio::spawn(wait_task(shared.clone(), conn.out.clone(), id_value, id, q, rx));
+            return None;
+        }
+        "terminal.ack" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            let had = t.attention().is_some();
+            t.seen_ms = now_ms();
+            t.bell = false;
+            let has = t.attention().is_some();
+            if had != has {
+                core.emit(id, "updated", vec!["attention"]);
+            }
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "terminal.kill" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            kill_term(&mut core, id);
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "terminal.restart" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            match t.life {
+                Life::Running { .. } => {
+                    kill_term(&mut core, id);
+                    core.terms.get_mut(&id).unwrap().pending_restart = true;
+                }
+                Life::Exited { .. } | Life::Restarting { .. } => {
+                    t.stop_requested = false;
+                    t.life = Life::Restarting { at_ms: now_ms() };
+                    let epoch = t.generation;
+                    drop(core);
+                    respawn(shared, id, epoch);
+                    core = lock(shared);
+                }
+            }
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "terminal.rm" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            if core.terms[&id].pid().is_some() {
+                if !q.force {
+                    return Err((code::NOT_RUNNING, format!("t{id} is running; kill it first or pass force")));
+                }
+                kill_term(&mut core, id);
+            }
+            core.emit(id, "removed", vec![]);
+            let t = core.terms.remove(&id).unwrap();
+            Ok(json!(t.info()))
+        }),
+        "terminal.rename" => params::<RenameParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            if q.name.trim().is_empty() || q.name.starts_with('t') && q.name[1..].parse::<u64>().is_ok() {
+                return Err((code::PARAMS, "names must be non-empty and not look like an id".into()));
+            }
+            let name = core.unique_name(q.name.trim());
+            core.terms.get_mut(&id).unwrap().name = name;
+            core.emit(id, "updated", vec!["name"]);
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "terminal.label" => params::<LabelParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            for k in &q.unset {
+                t.labels.remove(k);
+            }
+            t.labels.extend(q.set.clone());
+            core.emit(id, "updated", vec!["labels"]);
+            Ok(json!(core.terms[&id].info()))
+        }),
+        "turns.list" => params::<TurnsParams>(p).and_then(|q| {
+            let core = lock(shared);
+            let only = match q.id.as_deref().filter(|s| !s.is_empty()) {
+                Some(k) => Some(core.find(k).ok_or_else(|| not_found(k))?),
+                None => None,
+            };
+            let mut out: Vec<TurnInfo> = Vec::new();
+            for t in core.terms.values().filter(|t| only.is_none_or(|o| o == t.id)) {
+                for turn in &t.turns {
+                    if q.unreviewed && turn.review != Review::Unreviewed {
+                        continue;
+                    }
+                    out.push(turn.info(&t.label(), &t.name));
+                }
+            }
+            if only.is_none() {
+                // Across terminals: oldest finished first, open ones last.
+                out.sort_by_key(|x| x.ended_ms.unwrap_or(u64::MAX));
+            }
+            if let Some(limit) = q.limit {
+                let skip = out.len().saturating_sub(limit);
+                out.drain(..skip);
+            }
+            Ok(json!(out))
+        }),
+        "turns.diff" | "turns.review" => {
+            let q: TurnsParams = match params(p) {
+                Ok(q) => q,
+                Err(e) => return Some(Err(e)),
+            };
+            let target = {
+                let core = lock(shared);
+                let key = q.id.clone().unwrap_or_default();
+                match core.find(&key) {
+                    None => Err(not_found(&key)),
+                    Some(id) => {
+                        let t = &core.terms[&id];
+                        // Default: the latest finished turn.
+                        match q.turn.or_else(|| t.turns.iter().rev().find(|x| x.ended_ms.is_some()).map(|x| x.n)) {
+                            Some(n) if (1..=t.turns.len() as u32).contains(&n) => Ok((id, n)),
+                            Some(n) => Err((code::NOT_FOUND, format!("{} has no turn {n}", t.label()))),
+                            None => Err((code::NOT_FOUND, format!("{} has no finished turns", t.label()))),
+                        }
+                    }
+                }
+            };
+            let (term, turn) = match target {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let job = if req.method == "turns.diff" {
+                Job::Diff { term, turn, path: q.path.clone(), reply: tx }
+            } else {
+                Job::Review { term, turn, action: q.action.clone().unwrap_or_default(), force: q.force, reply: tx }
+            };
+            if lock(shared).jobs.send(job).is_err() {
+                return Some(Err((code::STOPPING, "the ledger is not running".into())));
+            }
+            rx.await.unwrap_or_else(|_| Err((code::STOPPING, "the ledger stopped".into())))
+        }
+        "status.report" => report(shared, p),
+        "status.clear" => params::<ReportParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            let before = t.external.len();
+            match q.record.as_deref().filter(|r| !r.is_empty()) {
+                None => t.external.retain(|(s, _), _| *s != q.source),
+                Some(r) => {
+                    let child = format!("{r}/");
+                    t.external.retain(|(s, i), _| !(*s == q.source && (i == r || i.starts_with(&child))));
+                }
+            }
+            let removed = before - t.external.len();
+            if removed > 0 {
+                core.emit(id, "updated", vec!["status"]);
+            }
+            Ok(json!({"removed": removed}))
+        }),
+        "events.subscribe" => {
+            let f: FilterParams = match params(p) {
+                Ok(f) => f,
+                Err(e) => return Some(Err(e)),
+            };
+            let (snapshot, seq, rx, ids) = {
+                let core = lock(shared);
+                let ids: Vec<String> = f.terminals.iter().filter_map(|k| core.find(k)).map(|n| format!("t{n}")).collect();
+                let infos: Vec<TerminalInfo> = core
+                    .terms
+                    .values()
+                    .map(|t| t.info())
+                    .filter(|i| (f.terminals.is_empty() || ids.contains(&i.id)) && labels_match(i, &f.labels))
+                    .collect();
+                (infos, core.seq, core.events.subscribe(), ids)
+            };
+            let _ = conn.out.send(proto::ok(&id_value, json!({"seq": seq, "terminals": snapshot}))).await;
+            let filter = (f.terminals.is_empty(), ids, f.labels);
+            let handle = tokio::spawn(forward_events(rx, conn.out.clone(), shared.clone(), filter));
+            if let Some(old) = conn.subscription.replace(handle) {
+                old.abort();
+            }
+            return None;
+        }
+        other => Err((code::NO_METHOD, format!("unknown method {other:?}"))),
+    };
+    Some(reply)
+}
+
+fn run(shared: &Shared, p: Value) -> Reply {
+    let q: RunParams = params(p)?;
+    let mut core = lock(shared);
+    if core.stopping {
+        return Err((code::STOPPING, "the server is stopping".into()));
+    }
+    let env: Vec<(String, String)> = match q.env {
+        Some(m) => m.into_iter().collect(),
+        None => core.login_env.clone(),
+    };
+    let argv = if q.argv.is_empty() {
+        core.default_shell(&env)
+    } else {
+        q.argv
+    };
+    let cwd = q
+        .cwd
+        .as_deref()
+        .map(paths::expand)
+        .unwrap_or_else(paths::home);
+    if !cwd.is_dir() {
+        return Err((
+            code::PARAMS,
+            format!("cwd {} is not a directory", cwd.display()),
+        ));
+    }
+    let restart = match q.restart.as_deref() {
+        None => Restart::Never,
+        Some(r) => Restart::parse(r).ok_or((
+            code::PARAMS,
+            format!("restart must be never, on-failure or always, not {r:?}"),
+        ))?,
+    };
+    let rows = q.rows.unwrap_or(24).clamp(2, 1000);
+    let cols = q.cols.unwrap_or(80).clamp(2, 1000);
+    let id = core.next_id;
+    core.next_id += 1;
+    let base = q.name.clone().unwrap_or_else(|| {
+        std::path::Path::new(&argv[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "term".into())
+    });
+    let name = core.unique_name(&base);
+    let (output, _) = broadcast::channel(1024);
+    let now = now_ms();
+    core.terms.insert(
+        id,
+        Term {
+            id,
+            name,
+            spec: Spec { argv, cwd, env },
+            labels: q.labels,
+            parent: q.parent.filter(|p| !p.is_empty()),
+            restart,
+            restarts: 0,
+            backoff: Backoff::default(),
+            pending_restart: false,
+            created_ms: now,
+            started: Instant::now(),
+            started_ms: now,
+            life: Life::Exited {
+                code: None,
+                signal: None,
+                at_ms: now,
+            },
+            stop_requested: false,
+            generation: 0,
+            emu: Emulator::new(rows, cols),
+            status: Table::default(),
+            external: BTreeMap::new(),
+            last_output_ms: 0,
+            active: false,
+            bell: false,
+            notice: None,
+            seen_ms: now,
+            title: String::new(),
+            input: None,
+            master: None,
+            output,
+            ledger_on: q.ledger.unwrap_or(true),
+            turns: Vec::new(),
+            open_turn: None,
+            answered_ms: None,
+            last_head: None,
+            pending_input: String::new(),
+        },
+    );
+    match spawn_term(shared, &mut core, id) {
+        Ok(()) => {
+            core.emit(id, "created", vec![]);
+            Ok(json!(core.terms[&id].info()))
+        }
+        Err(e) => {
+            core.terms.remove(&id);
+            Err((code::SPAWN, format!("{e:#}")))
+        }
+    }
+}
+
+async fn send(shared: &Shared, p: Value) -> Reply {
+    let q: SendParams = params(p)?;
+    let (tx, payload, turn) = {
+        let mut core = lock(shared);
+        let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+        let t = &core.terms[&id];
+        let tx = t
+            .input
+            .clone()
+            .ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))?;
+        let mut payload = Vec::new();
+        if let Some(text) = &q.text {
+            let bracket = match q.paste.as_deref() {
+                Some("always") => true,
+                Some("never") => false,
+                _ => t.emu.screen().bracketed_paste(),
+            };
+            if bracket {
+                payload.extend_from_slice(b"\x1b[200~");
+                payload.extend_from_slice(text.as_bytes());
+                payload.extend_from_slice(b"\x1b[201~");
+            } else {
+                payload.extend_from_slice(text.as_bytes());
+            }
+        }
+        if let Some(data) = &q.data {
+            payload.extend(
+                b64()
+                    .decode(data)
+                    .map_err(|e| (code::PARAMS, format!("data is not base64: {e}")))?,
+            );
+        }
+        let turn = t.status.turn;
+        let t = core.terms.get_mut(&id).unwrap();
+        if t.open_turn.is_none() {
+            capture_input(&mut t.pending_input, &payload);
+            if q.enter {
+                t.pending_input.push('\n');
+            }
+        }
+        (tx, payload, turn)
+    };
+    let at_ms = now_ms();
+    let had_text = !payload.is_empty();
+    if had_text {
+        let _ = tx.send(payload);
+    }
+    if q.enter {
+        if had_text {
+            tokio::time::sleep(ENTER_GAP).await;
+        }
+        let _ = tx.send(b"\r".to_vec());
+    }
+    Ok(json!({"turn": turn, "at_ms": at_ms}))
+}
+
+fn report(shared: &Shared, p: Value) -> Reply {
+    let q: ReportParams = params(p)?;
+    if !status::valid_app(&q.source) {
+        return Err((
+            code::PARAMS,
+            "source must match [A-Za-z0-9_.+-]{1,32}".into(),
+        ));
+    }
+    let record_id = q.record.clone().unwrap_or_default();
+    if !record_id.is_empty() && !status::valid_id(&record_id) {
+        return Err((
+            code::PARAMS,
+            "record must be an OSC 7501 id (segments of [A-Za-z0-9_.+-], '/'-separated)".into(),
+        ));
+    }
+    let state =
+        State::parse(&q.state).ok_or((code::PARAMS, format!("unknown state {:?}", q.state)))?;
+    check_text(&q.msg, status::MAX_MSG_DECODED, "msg")?;
+    check_text(&q.title, status::MAX_TITLE_DECODED, "title")?;
+    let app = match q.app {
+        Some(a) if status::valid_app(&a) => Some(a),
+        Some(_) => return Err((code::PARAMS, "app must match [A-Za-z0-9_.+-]{1,32}".into())),
+        None => None,
+    };
+    let record = Record {
+        state,
+        kind: if state == State::Blocked {
+            q.kind.as_deref().and_then(Kind::parse)
+        } else {
+            None
+        },
+        progress: if matches!(state, State::Working | State::Blocked) {
+            q.progress.filter(|p| *p <= 100)
+        } else {
+            None
+        },
+        app,
+        title: q.title,
+        msg: q.msg,
+    };
+    let mut core = lock(shared);
+    let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+    core.terms.get_mut(&id).unwrap().external.insert(
+        (q.source, record_id),
+        Ext {
+            record,
+            at_ms: now_ms(),
+        },
+    );
+    core.emit(id, "updated", vec!["status"]);
+    Ok(json!(core.terms[&id].info()))
+}
+
+async fn forward_output(
+    mut rx: broadcast::Receiver<Out>,
+    out: mpsc::Sender<String>,
+    shared: Shared,
+    id: u64,
+    label: String,
+) {
+    use broadcast::error::RecvError;
+    loop {
+        let line = match rx.recv().await {
+            Ok(Out::Data(d)) => proto::note(
+                "terminal.output",
+                json!({"id": label, "data": b64().encode(&d)}),
+            ),
+            Ok(Out::Snapshot { rows, cols, data }) => proto::note(
+                "terminal.snapshot",
+                json!({"id": label, "rows": rows, "cols": cols, "snapshot": b64().encode(&data)}),
+            ),
+            Err(RecvError::Lagged(_)) => {
+                // The viewer fell behind: replace what it missed with one fresh screen.
+                let snap = {
+                    let core = lock(&shared);
+                    core.terms
+                        .get(&id)
+                        .map(|t| (t.emu.size(), t.emu.snapshot()))
+                };
+                let Some(((rows, cols), data)) = snap else {
+                    break;
+                };
+                proto::note(
+                    "terminal.snapshot",
+                    json!({"id": label, "rows": rows, "cols": cols, "snapshot": b64().encode(&data)}),
+                )
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if out.send(line).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn forward_events(
+    mut rx: broadcast::Receiver<Event>,
+    out: mpsc::Sender<String>,
+    shared: Shared,
+    filter: (bool, Vec<String>, BTreeMap<String, String>),
+) {
+    use broadcast::error::RecvError;
+    let (all, ids, labels) = filter;
+    let wanted = |i: &TerminalInfo| (all || ids.contains(&i.id)) && labels_match(i, &labels);
+    loop {
+        let line = match rx.recv().await {
+            Ok(ev) if wanted(&ev.terminal) => proto::note("event", json!(ev)),
+            Ok(_) => continue,
+            Err(RecvError::Lagged(_)) => {
+                let (seq, infos) = {
+                    let core = lock(&shared);
+                    (
+                        core.seq,
+                        core.terms
+                            .values()
+                            .map(|t| t.info())
+                            .filter(|i| wanted(i))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                proto::note("events.resync", json!({"seq": seq, "terminals": infos}))
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if out.send(line).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn wait_task(
+    shared: Shared,
+    out: mpsc::Sender<String>,
+    req_id: Value,
+    id: u64,
+    q: WaitParams,
+    mut rx: broadcast::Receiver<Event>,
+) {
+    let deadline = q
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        let verdict = {
+            let core = lock(&shared);
+            match core.terms.get(&id) {
+                None => Some(("removed", Value::Null)),
+                Some(t) => wait_verdict(t, &q, now_ms()).map(|r| (r, json!(t.info()))),
+            }
+        };
+        let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+        if let Some((reason, info)) = verdict {
+            let _ = out
+                .send(proto::ok(
+                    &req_id,
+                    json!({"reason": reason, "terminal": info}),
+                ))
+                .await;
+            return;
+        }
+        if timed_out {
+            let info = lock(&shared)
+                .terms
+                .get(&id)
+                .map(|t| json!(t.info()))
+                .unwrap_or(Value::Null);
+            let _ = out
+                .send(proto::ok(
+                    &req_id,
+                    json!({"reason": "timeout", "terminal": info}),
+                ))
+                .await;
+            return;
+        }
+        tokio::select! {
+            r = rx.recv() => if let Err(broadcast::error::RecvError::Closed) = r { return },
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) {
+    let (rd, wr) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let writer = tokio::spawn(async move {
+        let mut wr = tokio::io::BufWriter::new(wr);
+        while let Some(line) = rx.recv().await {
+            if wr.write_all(line.as_bytes()).await.is_err() || wr.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if rx.is_empty() && wr.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut conn = Conn {
+        out: tx,
+        attached: HashMap::new(),
+        subscription: None,
+    };
+    let mut lines = BufReader::new(rd).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn
+                    .out
+                    .send(proto::err(&Value::Null, code::PARSE, e.to_string()))
+                    .await;
+                continue;
+            }
+        };
+        let silent = req.id.is_none();
+        let id = req.id.clone().unwrap_or(Value::Null);
+        if let Some(reply) = dispatch(&shared, &mut conn, req, &shutdown).await {
+            if silent {
+                continue;
+            }
+            let line = match reply {
+                Ok(v) => proto::ok(&id, v),
+                Err((c, m)) => proto::err(&id, c, m),
+            };
+            if conn.out.send(line).await.is_err() {
+                break;
+            }
+        }
+    }
+    for (_, h) in conn.attached.drain() {
+        h.abort();
+    }
+    if let Some(h) = conn.subscription.take() {
+        h.abort();
+    }
+    drop(conn);
+    let _ = writer.await;
+}
+
+/// The ledger thread: snapshots, diffs and restores, one at a time, in order.
+/// It reads what it needs under the lock, runs git without it, then records.
+fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: PathBuf) {
+    let mut repos: HashMap<PathBuf, Option<ledger::Repo>> = HashMap::new();
+    let mut resolve = |cwd: &Path| {
+        repos
+            .entry(cwd.to_path_buf())
+            .or_insert_with(|| ledger::find_repo(cwd))
+            .clone()
+    };
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Open { term, turn, cwd } => {
+                let repo = resolve(&cwd);
+                let snap = repo.as_ref().map(|r| ledger::snapshot(r, &scratch));
+                let mut core = lock(&shared);
+                let Some(t) = core.terms.get_mut(&term) else {
+                    continue;
+                };
+                let last_head = t.last_head.clone();
+                let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
+                    continue;
+                };
+                match (repo, snap) {
+                    (Some(r), Some(Ok(s))) => {
+                        tr.gap = last_head
+                            .as_ref()
+                            .is_some_and(|(root, tree)| *root == r.root && *tree != s.tree);
+                        tr.repo = Some(r.root);
+                        tr.base = Some(s.tree);
+                        tr.skipped = s.skipped;
+                    }
+                    (Some(r), Some(Err(e))) => {
+                        tr.repo = Some(r.root);
+                        tr.error = Some(format!("snapshot failed: {e:#}"));
+                    }
+                    _ => tr.error = Some("not in a git repository".into()),
+                }
+            }
+            Job::Close { term, turn, cwd } => {
+                let repo = resolve(&cwd);
+                let (base, fallback) = {
+                    let core = lock(&shared);
+                    match core.terms.get(&term) {
+                        None => continue,
+                        Some(t) => (
+                            t.turns.get(turn as usize - 1).and_then(|x| x.base.clone()),
+                            t.last_head.clone(),
+                        ),
+                    }
+                };
+                let result = repo.as_ref().map(
+                    |r| -> Result<(ledger::Snapshot, Option<String>, Vec<ledger::FileChange>)> {
+                        let s = ledger::snapshot(r, &scratch)?;
+                        // No start snapshot: fall back to where the previous turn ended.
+                        let base = base.clone().or_else(|| {
+                            fallback
+                                .clone()
+                                .filter(|(root, _)| *root == r.root)
+                                .map(|(_, tree)| tree)
+                        });
+                        let files = match &base {
+                            Some(b) => ledger::diff_files(r, b, &s.tree)?,
+                            None => Vec::new(),
+                        };
+                        Ok((s, base, files))
+                    },
+                );
+                let mut core = lock(&shared);
+                let overlaps =
+                    overlapping(&core, term, turn, repo.as_ref().map(|r| r.root.as_path()));
+                let Some(t) = core.terms.get_mut(&term) else {
+                    continue;
+                };
+                let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
+                    continue;
+                };
+                match (repo, result) {
+                    (Some(r), Some(Ok((s, base, files)))) => {
+                        tr.repo = Some(r.root.clone());
+                        tr.head = Some(s.tree.clone());
+                        if tr.base.is_none() && base.is_some() {
+                            tr.error = Some("no snapshot from the turn's start; diffed from the previous turn's end".into());
+                        }
+                        tr.base = base;
+                        for sk in s.skipped {
+                            if !tr.skipped.contains(&sk) {
+                                tr.skipped.push(sk);
+                            }
+                        }
+                        tr.review = if tr.base.is_some() && !files.is_empty() {
+                            Review::Unreviewed
+                        } else {
+                            Review::Empty
+                        };
+                        tr.files = files;
+                        tr.overlaps = overlaps;
+                        t.last_head = Some((r.root, s.tree));
+                    }
+                    (_, Some(Err(e))) => {
+                        tr.error = Some(format!("snapshot failed: {e:#}"));
+                        tr.review = Review::Empty;
+                    }
+                    _ => {
+                        tr.error
+                            .get_or_insert_with(|| "not in a git repository".into());
+                        tr.review = Review::Empty;
+                    }
+                }
+                core.emit(term, "updated", vec!["turns"]);
+            }
+            Job::Diff {
+                term,
+                turn,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(turn_diff(&shared, term, turn, path.as_deref()));
+            }
+            Job::Review {
+                term,
+                turn,
+                action,
+                force,
+                reply,
+            } => {
+                let _ = reply.send(review_turn(&shared, &scratch, term, turn, &action, force));
+            }
+        }
+    }
+}
+
+/// Other terminals' turns in the same checkout whose time overlapped this one.
+fn overlapping(core: &Core, term: u64, turn: u32, root: Option<&Path>) -> Vec<String> {
+    let (Some(root), Some(me)) = (
+        root,
+        core.terms
+            .get(&term)
+            .and_then(|t| t.turns.get(turn as usize - 1)),
+    ) else {
+        return Vec::new();
+    };
+    let (start, end) = (me.started_ms, me.ended_ms.unwrap_or_else(now_ms));
+    let mut out = Vec::new();
+    for t in core.terms.values().filter(|t| t.id != term) {
+        for o in &t.turns {
+            let same = o.repo.as_deref() == Some(root);
+            if same && o.started_ms < end && o.ended_ms.unwrap_or(u64::MAX) > start {
+                out.push(format!("{} turn {}", t.label(), o.n));
+            }
+        }
+    }
+    out
+}
+
+/// (repo root, base tree, head tree, changed paths, review state)
+type TurnSnapshots = (PathBuf, String, String, Vec<String>, Review);
+
+fn turn_snapshots(
+    core: &Core,
+    term: u64,
+    turn: u32,
+) -> std::result::Result<TurnSnapshots, (i64, String)> {
+    let t = core
+        .terms
+        .get(&term)
+        .ok_or_else(|| not_found(&format!("t{term}")))?;
+    let tr = t
+        .turns
+        .get(turn as usize - 1)
+        .ok_or((code::NOT_FOUND, format!("t{term} has no turn {turn}")))?;
+    if tr.ended_ms.is_none() {
+        return Err((code::PARAMS, format!("t{term} turn {turn} is still open")));
+    }
+    match (&tr.repo, &tr.base, &tr.head) {
+        (Some(repo), Some(base), Some(head)) => Ok((
+            repo.clone(),
+            base.clone(),
+            head.clone(),
+            tr.files.iter().map(|f| f.path.clone()).collect(),
+            tr.review,
+        )),
+        _ => Err((
+            code::PARAMS,
+            tr.error
+                .clone()
+                .unwrap_or_else(|| format!("t{term} turn {turn} has no snapshots")),
+        )),
+    }
+}
+
+fn turn_diff(shared: &Shared, term: u64, turn: u32, path: Option<&str>) -> Reply {
+    let (root, base, head, _, _) = turn_snapshots(&lock(shared), term, turn)?;
+    let repo = ledger::find_repo(&root).ok_or((
+        code::PARAMS,
+        format!("{} is no longer a git repository", root.display()),
+    ))?;
+    let (diff, truncated) = ledger::diff_text(&repo, &base, &head, path)
+        .map_err(|e| (code::SPAWN, format!("{e:#}")))?;
+    Ok(json!({"terminal": format!("t{term}"), "turn": turn, "diff": diff, "truncated": truncated}))
+}
+
+fn review_turn(
+    shared: &Shared,
+    scratch: &Path,
+    term: u64,
+    turn: u32,
+    action: &str,
+    force: bool,
+) -> Reply {
+    let (root, base, head, paths, review) = turn_snapshots(&lock(shared), term, turn)?;
+    let info = |core: &Core| {
+        core.terms.get(&term).and_then(|t| {
+            t.turns
+                .get(turn as usize - 1)
+                .map(|x| x.info(&t.label(), &t.name))
+        })
+    };
+    let set = |review: Review, backup: Option<String>| {
+        let mut core = lock(shared);
+        if let Some(tr) = core
+            .terms
+            .get_mut(&term)
+            .and_then(|t| t.turns.get_mut(turn as usize - 1))
+        {
+            tr.review = review;
+            if backup.is_some() {
+                tr.backup = backup;
+            }
+        }
+        core.emit(term, "updated", vec!["turns"]);
+        json!(info(&core))
+    };
+    match action {
+        "keep" => {
+            if review == Review::Undone {
+                return Err((
+                    code::PARAMS,
+                    "that turn was undone; redo it to keep it".into(),
+                ));
+            }
+            Ok(json!({"applied": true, "turn": set(Review::Kept, None)}))
+        }
+        "undo" | "redo" => {
+            let undo = action == "undo";
+            if undo && review == Review::Undone || !undo && review != Review::Undone {
+                return Err((
+                    code::PARAMS,
+                    format!("can't {action} a turn that is {}", review.as_str()),
+                ));
+            }
+            // Don't edit files under an agent that is working in the same checkout.
+            let busy: Vec<String> = {
+                let core = lock(shared);
+                core.terms
+                    .values()
+                    .filter(|t| {
+                        t.open_turn
+                            .is_some_and(|i| t.turns[i].repo.as_deref().is_none_or(|r| r == root))
+                    })
+                    .map(|t| t.label())
+                    .collect()
+            };
+            if !busy.is_empty() && !force {
+                return Err((
+                    code::PARAMS,
+                    format!(
+                        "{} is working in this checkout; wait, or force",
+                        busy.join(", ")
+                    ),
+                ));
+            }
+            let repo = ledger::find_repo(&root).ok_or((
+                code::PARAMS,
+                format!("{} is no longer a git repository", root.display()),
+            ))?;
+            let (from, expect) = if undo { (&base, &head) } else { (&head, &base) };
+            let r = ledger::restore(&repo, scratch, from, expect, &paths, force)
+                .map_err(|e| (code::SPAWN, format!("{e:#}")))?;
+            let turn_info = if r.applied {
+                set(
+                    if undo { Review::Undone } else { Review::Kept },
+                    Some(r.backup.clone()),
+                )
+            } else {
+                json!(info(&lock(shared)))
+            };
+            Ok(json!({
+                "applied": r.applied, "restored": r.restored, "deleted": r.deleted, "conflicts": r.conflicts,
+                "skipped": r.skipped, "backup": r.backup, "turn": turn_info,
+            }))
+        }
+        other => Err((
+            code::PARAMS,
+            format!("action must be keep, undo or redo, not {other:?}"),
+        )),
+    }
+}
+
+fn start_services(shared: &Shared) {
+    let services = lock(shared).config.services.clone();
+    for svc in services {
+        if svc.argv.is_empty() {
+            eprintln!("service {:?}: argv is empty, skipped", svc.name);
+            continue;
+        }
+        let mut env: BTreeMap<String, String> = lock(shared).login_env.iter().cloned().collect();
+        env.extend(svc.env.clone());
+        let mut labels = svc.labels.clone();
+        labels.insert("role".into(), "service".into());
+        let params = json!({
+            "argv": svc.argv, "cwd": svc.cwd.clone().unwrap_or_else(|| "~".into()), "env": env,
+            "name": svc.name, "labels": labels, "restart": svc.restart.as_str(),
+        });
+        match run(shared, params) {
+            Ok(_) => eprintln!("service {:?} started", svc.name),
+            Err((_, e)) => eprintln!("service {:?} failed to start: {e}", svc.name),
+        }
+    }
+}
+
+/// Run the server in the foreground until `server.stop` or SIGTERM/SIGINT.
+pub async fn run_server(socket: PathBuf) -> Result<()> {
+    let dir = socket.parent().context("socket path has no parent")?;
+    paths::ensure_private_dir(dir)?;
+    if socket.exists() {
+        if UnixStream::connect(&socket).await.is_ok() {
+            anyhow::bail!("a server is already listening on {}", socket.display());
+        }
+        std::fs::remove_file(&socket)?;
+    }
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let config = crate::supervise::load_config(&paths::config_path()).unwrap_or_else(|e| {
+        eprintln!("config: {e:#}; continuing without it");
+        Config::default()
+    });
+    let login_env = if config.services.is_empty() {
+        std::env::vars().collect()
+    } else {
+        tokio::task::spawn_blocking(crate::supervise::login_env).await?
+    };
+    let (events, _) = broadcast::channel(4096);
+    let (jobs, jobs_rx) = std::sync::mpsc::channel::<Job>();
+    let shared: Shared = Arc::new(Mutex::new(Core {
+        terms: BTreeMap::new(),
+        next_id: 1,
+        seq: 0,
+        events,
+        socket: socket.clone(),
+        login_env,
+        config,
+        stopping: false,
+        started_ms: now_ms(),
+        rt: tokio::runtime::Handle::current(),
+        jobs,
+    }));
+    let worker = shared.clone();
+    let scratch = dir.to_path_buf();
+    std::thread::Builder::new()
+        .name("ledger".into())
+        .spawn(move || ledger_worker(worker, jobs_rx, scratch))?;
+    eprintln!(
+        "corral {} listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        socket.display()
+    );
+    start_services(&shared);
+
+    // The inferred fallback: active → quiet after QUIET_AFTER_MS without output.
+    let ticker = shared.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            let mut core = lock(&ticker);
+            let now = now_ms();
+            let quiet: Vec<u64> = core
+                .terms
+                .values()
+                .filter(|t| t.active && now.saturating_sub(t.last_output_ms) >= QUIET_AFTER_MS)
+                .map(|t| t.id)
+                .collect();
+            for id in quiet {
+                core.terms.get_mut(&id).unwrap().active = false;
+                core.emit(id, "updated", vec!["activity"]);
+            }
+            // A prompt was answered (blocked, then clear) and the agent has said and printed
+            // nothing since: the turn is over.
+            let silent: Vec<u64> = core
+                .terms
+                .values()
+                .filter(|t| {
+                    t.open_turn.is_some()
+                        && t.answered_ms.is_some()
+                        && root_state(t).is_none()
+                        && now.saturating_sub(t.last_output_ms.max(t.answered_ms.unwrap_or(0)))
+                            >= ANSWERED_QUIET_MS
+                })
+                .map(|t| t.id)
+                .collect();
+            for id in silent {
+                let jobs = core.jobs.clone();
+                if close_turn(
+                    core.terms.get_mut(&id).unwrap(),
+                    &jobs,
+                    id,
+                    "cleared".into(),
+                    now,
+                ) {
+                    core.emit(id, "updated", vec!["turns"]);
+                }
+            }
+        }
+    });
+
+    let shutdown = Arc::new(Notify::new());
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => { tokio::spawn(handle_conn(shared.clone(), stream, shutdown.clone())); }
+                Err(e) => eprintln!("accept: {e}"),
+            },
+            _ = shutdown.notified() => break,
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+            _ = hup.recv() => {} // detached: a closing terminal must not stop us
+        }
+    }
+    let leaders: Vec<u32> = {
+        let mut core = lock(&shared);
+        core.stopping = true;
+        core.terms
+            .values_mut()
+            .filter_map(|t| {
+                t.stop_requested = true;
+                t.pid()
+            })
+            .collect()
+    };
+    eprintln!("stopping {} running terminal(s)", leaders.len());
+    end_sessions(leaders).await;
+    let _ = std::fs::remove_file(&socket);
+    eprintln!("stopped");
+    Ok(())
+}

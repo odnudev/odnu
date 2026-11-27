@@ -1,0 +1,471 @@
+//! The one protocol: JSON-RPC 2.0, one JSON object per line, over a Unix socket
+//! (or any byte stream, e.g. `ssh host corral connect`). The TUI, the CLI,
+//! agents and services all use exactly this; there is no private client socket.
+//!
+//! Compatibility rules: unknown fields are ignored on both sides, new fields
+//! are optional, and features are advertised in `hello`.
+
+use crate::status::{Kind, Record, State};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const PROTOCOL: u32 = 1;
+
+pub const FEATURES: &[&str] = &[
+    "osc7501",
+    "osc777-notify",
+    "activity-fallback",
+    "status.report",
+    "restart-policy",
+    "attach",
+    "events",
+    "wait.after_turn",
+    "keys",
+    "turns",
+];
+
+/// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
+pub const METHODS: &[(&str, &str)] = &[
+    (
+        "hello",
+        "Handshake: protocol version, server version, features and methods.",
+    ),
+    ("rpc.methods", "Every method with a one-line summary."),
+    (
+        "server.status",
+        "Version, pid, uptime, socket and terminal count.",
+    ),
+    (
+        "server.stop",
+        "Stop every terminal's processes, then the server.",
+    ),
+    (
+        "terminal.run",
+        "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols).",
+    ),
+    (
+        "terminal.list",
+        "All terminals, optionally filtered by labels.",
+    ),
+    ("terminal.get", "One terminal's facts."),
+    ("terminal.read", "Screen text plus `lines` of scrollback."),
+    (
+        "terminal.send",
+        "Type text (bracketed paste when the program asked for it), optionally press Enter.",
+    ),
+    (
+        "terminal.keys",
+        "Press named keys: enter, esc, tab, up, down, left, right, ctrl-c, ...",
+    ),
+    (
+        "terminal.resize",
+        "Resize the terminal; attached viewers get a fresh snapshot.",
+    ),
+    (
+        "terminal.attach",
+        "Snapshot now, then terminal.output notifications until detach.",
+    ),
+    (
+        "terminal.detach",
+        "Stop receiving a terminal's output on this connection.",
+    ),
+    (
+        "terminal.snapshot",
+        "Escape sequences that redraw the current screen.",
+    ),
+    (
+        "terminal.wait",
+        "Wait until settled (status not working, or quiet), attention, or exit.",
+    ),
+    (
+        "terminal.ack",
+        "Mark a terminal as looked at: clears notice/done/error/bell/exit attention.",
+    ),
+    (
+        "terminal.kill",
+        "End the program and its whole session; no restart.",
+    ),
+    (
+        "terminal.restart",
+        "Kill if running, then start the same command again.",
+    ),
+    (
+        "terminal.rm",
+        "Forget a finished terminal (force: kill first).",
+    ),
+    ("terminal.rename", "Give a terminal a new name."),
+    ("terminal.label", "Set or remove labels."),
+    (
+        "status.report",
+        "Report a status record from outside the terminal, under a source name.",
+    ),
+    (
+        "status.clear",
+        "Remove records reported through status.report.",
+    ),
+    (
+        "events.subscribe",
+        "Snapshot of terminals, then every change as an `event` notification.",
+    ),
+    (
+        "turns.list",
+        "Agent turns: what each changed (files, +/-), its input and how it ended; filter by terminal or unreviewed.",
+    ),
+    (
+        "turns.diff",
+        "The unified diff of one turn (optionally one path).",
+    ),
+    (
+        "turns.review",
+        "keep, undo or redo a turn. Undo refuses files changed since unless forced, and keeps a backup.",
+    ),
+];
+
+#[derive(Debug, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+pub fn ok(id: &Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+pub fn err(id: &Value, code: i64, message: impl Into<String>) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
+        .to_string()
+}
+
+pub fn note(method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
+}
+
+pub mod code {
+    pub const PARSE: i64 = -32700;
+    pub const NO_METHOD: i64 = -32601;
+    pub const PARAMS: i64 = -32602;
+    pub const NOT_FOUND: i64 = 1;
+    pub const NOT_RUNNING: i64 = 2;
+    pub const SPAWN: i64 = 3;
+    pub const STOPPING: i64 = 4;
+}
+
+/// A status record as clients see it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RecordInfo {
+    /// "" is the root record.
+    #[serde(default)]
+    pub id: String,
+    /// "osc" for in-band OSC 7501, otherwise the status.report source name.
+    pub via: String,
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Effective app (inherited from an ancestor when the record has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+impl RecordInfo {
+    pub fn from_record(
+        id: &str,
+        via: &str,
+        r: &Record,
+        app: Option<String>,
+        at_ms: u64,
+    ) -> RecordInfo {
+        RecordInfo {
+            id: id.to_string(),
+            via: via.to_string(),
+            state: r.state,
+            kind: r.kind,
+            progress: r.progress,
+            app,
+            title: r.title.clone(),
+            msg: r.msg.clone(),
+            at_ms,
+        }
+    }
+}
+
+/// Why a terminal wants a person, if it does.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Attention {
+    /// blocked | error | exited | notice | done | bell
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// "osc", a status.report source, "bell", "notify" (OSC 777), or "process".
+    pub from: String,
+}
+
+/// A desktop notification a program sent (OSC 777 `notify`), such as Termaxa's
+/// "refused <call>: <reason>".
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NoticeInfo {
+    pub title: String,
+    pub body: String,
+    pub at_ms: u64,
+}
+
+impl NoticeInfo {
+    /// "title: body", or whichever of the two there is.
+    pub fn text(&self) -> String {
+        match (self.title.is_empty(), self.body.is_empty()) {
+            (false, false) => format!("{}: {}", self.title, self.body),
+            (true, _) => self.body.clone(),
+            (false, true) => self.title.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TerminalInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// running | exited | restarting
+    pub life: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<String>,
+    /// never | on-failure | always
+    #[serde(default)]
+    pub restart: String,
+    #[serde(default)]
+    pub restarts: u32,
+    /// When a scheduled restart happens (server clock, ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_at_ms: Option<u64>,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub title: String,
+    /// The program ever sent an OSC 7501 report.
+    #[serde(default)]
+    pub reported: bool,
+    /// Reported records: in-band (via "osc") and from status.report (via its source).
+    #[serde(default)]
+    pub records: Vec<RecordInfo>,
+    /// Inferred from output timing, never from screen text: active | quiet.
+    /// Shown for every terminal; UIs use it only when nothing was reported.
+    #[serde(default)]
+    pub activity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<Attention>,
+    /// One word for UIs: the most urgent reported state, else exited / restarting /
+    /// active / quiet. Reported words (idle, working, done, blocked, error) never
+    /// come from inference.
+    pub summary: String,
+    /// Goes up each time the root record leaves `working`.
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub last_output_ms: u64,
+    /// Finished turns that changed files and wait for review.
+    #[serde(default)]
+    pub turns_unreviewed: u32,
+    /// An agent turn is in progress (prompt → done/idle/error).
+    #[serde(default)]
+    pub turn_open: bool,
+    /// The latest desktop notification (OSC 777), kept after it is acknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<NoticeInfo>,
+}
+
+/// One agent turn: from the moment it starts working until done, idle or error
+/// (permission prompts stay inside the turn), with what it changed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TurnInfo {
+    pub terminal: String,
+    #[serde(default)]
+    pub name: String,
+    pub turn: u32,
+    /// open | finished
+    pub state: String,
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
+    /// What was typed or sent before the turn started, best effort.
+    #[serde(default)]
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// The reported state that ended it (done, idle, error) or "exited".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_msg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Snapshot trees before and after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub files: Vec<crate::ledger::FileChange>,
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub removed: u64,
+    /// Untracked files too big to snapshot.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// Other terminals that had turns in the same checkout at the same time:
+    /// their changes may be mixed into this diff.
+    #[serde(default)]
+    pub overlaps: Vec<String>,
+    /// Files changed between the previous turn and this one (by you or another
+    /// tool). They are not counted in this turn.
+    #[serde(default)]
+    pub gap: bool,
+    /// open | unreviewed | kept | undone | empty (changed nothing, or no repo)
+    pub review: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Snapshot taken before the last undo/redo touched any file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    /// Desktop notifications (OSC 777) that arrived during the turn, such as a
+    /// command Termaxa refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<NoticeInfo>,
+}
+
+impl TurnInfo {
+    /// One line for lists: the agent's closing message, else the prompt. A turn no prompt
+    /// started was started by the agent itself (Claude Code does this when a background
+    /// task it launched ends), and says so.
+    pub fn summary(&self) -> String {
+        let prompt = self.input.lines().find(|l| !l.trim().is_empty());
+        match (self.end_msg.as_deref(), prompt) {
+            (Some(m), Some(_)) => m.to_string(),
+            (None, Some(p)) => p.to_string(),
+            (Some(m), None) => format!("(started by the agent) {m}"),
+            (None, None) => "(started by the agent)".to_string(),
+        }
+    }
+}
+
+impl TerminalInfo {
+    /// The most urgent record, if any.
+    pub fn top_record(&self) -> Option<&RecordInfo> {
+        self.records
+            .iter()
+            .max_by_key(|r| (r.state.urgency(), r.at_ms))
+    }
+
+    pub fn app(&self) -> Option<&str> {
+        self.top_record().and_then(|r| r.app.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    /// created | updated | exited | restarted | removed
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// For `updated`: which facts changed (status, activity, attention, title, labels, name, size).
+    #[serde(default)]
+    pub changes: Vec<String>,
+    pub terminal: TerminalInfo,
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Bytes for a named key. `app_cursor` is DECCKM (application cursor keys).
+pub fn key_bytes(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
+    let lower = name.to_ascii_lowercase();
+    let arrow = |c: u8| {
+        if app_cursor {
+            vec![0x1b, b'O', c]
+        } else {
+            vec![0x1b, b'[', c]
+        }
+    };
+    Some(match lower.as_str() {
+        "enter" | "return" => b"\r".to_vec(),
+        "esc" | "escape" => b"\x1b".to_vec(),
+        "tab" => b"\t".to_vec(),
+        "backtab" | "shift-tab" => b"\x1b[Z".to_vec(),
+        "backspace" | "bs" => b"\x7f".to_vec(),
+        "space" => b" ".to_vec(),
+        "up" => arrow(b'A'),
+        "down" => arrow(b'B'),
+        "right" => arrow(b'C'),
+        "left" => arrow(b'D'),
+        "home" => b"\x1b[H".to_vec(),
+        "end" => b"\x1b[F".to_vec(),
+        "pageup" => b"\x1b[5~".to_vec(),
+        "pagedown" => b"\x1b[6~".to_vec(),
+        "delete" | "del" => b"\x1b[3~".to_vec(),
+        k if k.starts_with("ctrl-") && k.len() == 6 => {
+            let c = k.as_bytes()[5];
+            if c.is_ascii_lowercase() {
+                vec![c - b'a' + 1]
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_respect_application_cursor_mode() {
+        assert_eq!(key_bytes("up", false).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes("up", true).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes("ctrl-c", false).unwrap(), vec![3]);
+        assert_eq!(key_bytes("Enter", false).unwrap(), b"\r");
+        assert!(key_bytes("ctrl-1", false).is_none());
+        assert!(key_bytes("hyper-x", false).is_none());
+    }
+
+    #[test]
+    fn terminal_info_tolerates_unknown_and_missing_fields() {
+        let v = json!({"id": "t1", "name": "x", "life": "running", "summary": "quiet", "from_the_future": true});
+        let info: TerminalInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(info.id, "t1");
+        assert!(info.records.is_empty());
+    }
+}

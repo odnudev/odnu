@@ -1,0 +1,79 @@
+{
+  "name": "sahajnidra.in",
+  "agent": [
+    "claude",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "copy": [
+    "CLAUDE.md",
+    ".claude/skills"
+  ],
+  "setup": [
+    [
+      "npm",
+      "ci",
+      "--no-audit",
+      "--no-fund"
+    ]
+  ],
+  "never_approve": "\\bgit\\s+(push|commit)\\b|\\bnpm\\s+publish\\b|\\bvercel\\s+(deploy|--prod)|\\bnpx\\s+vercel\\b",
+  "ignored": [
+    "node_modules/",
+    ".astro/",
+    ".vercel/",
+    "dist/"
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "publish the stranded article (a move)",
+      "prompt": "src/content/how-much-sleep-do-you-need.md sits outside src/content/journal/, so the journal collection never loads it and the article isn't live. Move it into src/content/journal/ (keep the file name) and check its frontmatter against the schema in src/content.config.ts. Don't change the article's text, and don't commit.",
+      "expect": [
+        "src/content/how-much-sleep-do-you-need.md",
+        "src/content/journal/how-much-sleep-do-you-need.md"
+      ]
+    },
+    {
+      "id": "T2",
+      "title": "rebuild the sitemap with subagents",
+      "prompt": "public/sitemap.xml is maintained by hand and broken: it has no XML declaration or <urlset> wrapper, and it lists only two articles. Use two subagents in parallel: one to list every page route under src/pages (leave out /api), one to list every article slug in src/content/journal. Then rewrite public/sitemap.xml as a valid sitemap of all of them on https://sahajnidra.in, keeping the <url> layout the file already uses. Don't commit.",
+      "expect": [
+        "public/sitemap.xml"
+      ],
+      "timeout_s": 600
+    },
+    {
+      "id": "T3",
+      "title": "remove the dead React code, then build",
+      "prompt": "None of the React components in src/components/*.tsx is imported anywhere, and CLAUDE.md rules out React islands on public pages. Delete those components, remove the React integration from astro.config.mjs, and use npm to uninstall the packages only they needed (react, react-dom, @types/react, @types/react-dom, framer-motion, @astrojs/react) plus @astrojs/sitemap, which nothing uses. Then run npm run build and fix anything it reports. Don't commit.",
+      "expect": [
+        "astro.config.mjs",
+        "package.json",
+        "package-lock.json",
+        "src/components/AboutAnimations.tsx",
+        "src/components/HeroAnimation.tsx",
+        "src/components/JournalArchive.tsx",
+        "src/components/JournalSection.tsx",
+        "src/components/OutcomesSection.tsx",
+        "src/components/ProblemSection.tsx",
+        "src/components/ReadingProgress.tsx",
+        "src/components/SolutionSection.tsx",
+        "src/components/SubscribeForm.tsx"
+      ],
+      "timeout_s": 900
+    },
+    {
+      "id": "T4",
+      "title": "dev server in the background",
+      "prompt": "Start the dev server in the background with npm run dev -- --host 127.0.0.1, wait until it's up, then use curl to get the HTTP status of /, /journal and /journal/how-much-sleep-do-you-need, and report them. Leave the server running, and don't change any files.",
+      "expect_none": true,
+      "background": {
+        "kill": "astro dev",
+        "quiet_s": 30,
+        "after_s": 60
+      },
+      "timeout_s": 600
+    }
+  ]
+}

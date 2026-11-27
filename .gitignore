@@ -1,0 +1,4 @@
+target/
+__pycache__/
+# Trial results, from the docker commands in the README
+trial-out/

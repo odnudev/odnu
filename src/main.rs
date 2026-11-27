@@ -1,0 +1,273 @@
+mod cli;
+mod client;
+mod ledger;
+mod paths;
+mod proto;
+mod server;
+mod status;
+mod supervise;
+mod term;
+mod tui;
+
+use clap::{Parser, Subcommand};
+
+/// Terminals that outlive you, one API for every client, status from OSC 7501.
+#[derive(Parser)]
+#[command(name = "corral", version, about, long_about = None)]
+pub struct Cli {
+    /// Server session name (one socket per session).
+    #[arg(long, global = true, default_value = "default")]
+    session: String,
+    /// Speak the protocol through a command instead of the local socket,
+    /// e.g. --via "ssh box corral connect".
+    #[arg(long, global = true)]
+    via: Option<String>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// The TUI: every terminal in a sidebar, one attached (default command).
+    Ui,
+    /// Start a program in a new terminal. Without --bg, attach to it (or, when
+    /// stdout is not a terminal, wait for it to exit and print its screen).
+    Run {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// key=value, repeatable.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// never | on-failure | always
+        #[arg(long)]
+        restart: Option<String>,
+        /// Start it and return its id.
+        #[arg(long)]
+        bg: bool,
+        /// ROWSxCOLS (default: this terminal's size, else 24x80).
+        #[arg(long)]
+        size: Option<String>,
+        /// Don't record agent turns (snapshots and diffs) for this terminal.
+        #[arg(long)]
+        no_ledger: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// List terminals.
+    Ls {
+        #[arg(long)]
+        json: bool,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
+    /// One terminal's facts as JSON.
+    Get {
+        id: String,
+    },
+    /// Print the screen, plus --lines of scrollback.
+    Read {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        lines: usize,
+    },
+    /// Type text into a terminal and press Enter.
+    Send {
+        id: String,
+        text: Vec<String>,
+        /// Don't press Enter.
+        #[arg(long)]
+        no_enter: bool,
+        /// Then wait for the turn to end (or output to go quiet).
+        #[arg(long)]
+        wait: bool,
+        /// Seconds; with --wait.
+        #[arg(long)]
+        timeout: Option<f64>,
+    },
+    /// Press named keys: enter esc tab up down left right ctrl-c ...
+    Keys {
+        id: String,
+        keys: Vec<String>,
+    },
+    /// Wait until settled (status not working, or quiet), attention, or exit.
+    Wait {
+        id: String,
+        #[arg(long, default_value = "settled")]
+        until: String,
+        /// Seconds.
+        #[arg(long)]
+        timeout: Option<f64>,
+        #[arg(long)]
+        after_turn: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach full-screen (Ctrl-b d detaches).
+    Attach {
+        id: String,
+    },
+    /// End a terminal's program and its whole session.
+    Kill {
+        id: String,
+    },
+    /// Kill if running, then start the same command again.
+    Restart {
+        id: String,
+    },
+    /// Forget a finished terminal.
+    Rm {
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Mark as looked at (clears notice/done/error/bell attention).
+    Ack {
+        id: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// Set labels (key=value) or remove them (key=).
+    Label {
+        id: String,
+        pairs: Vec<String>,
+    },
+    /// Report status for a terminal from outside it (hooks, gates, CI).
+    Status {
+        id: String,
+        /// Who is reporting, e.g. termaxa.
+        #[arg(long)]
+        source: String,
+        /// idle | working | done | blocked | error
+        state: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        msg: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        progress: Option<u8>,
+        /// A record id under the source (OSC 7501 id grammar).
+        #[arg(long)]
+        record: Option<String>,
+        /// Remove this source's records instead.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Print an OSC 7501 report for the terminal you're in (for scripts):
+    /// `corral emit working --msg "Syncing photos"`.
+    Emit {
+        /// idle | working | done | blocked | error | clear
+        state: String,
+        #[arg(long)]
+        msg: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        progress: Option<u8>,
+        /// Record id (OSC 7501 id grammar); omit for the root record.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Agent turns: what each changed. Without an id, the ones waiting for review.
+    Turns {
+        id: Option<String>,
+        /// With an id: only unreviewed ones. Without: every terminal's turns.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what a turn changed (default: the latest finished turn).
+    Diff {
+        id: String,
+        turn: Option<u32>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Mark a turn as reviewed and kept.
+    Keep {
+        id: String,
+        turn: Option<u32>,
+    },
+    /// Put back the files a turn changed. Refuses files changed since unless --force.
+    Undo {
+        id: String,
+        turn: Option<u32>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Re-apply an undone turn.
+    Redo {
+        id: String,
+        turn: Option<u32>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// The TUI's review queue: every unreviewed turn, with its diff.
+    Review,
+    /// Stream events as JSON lines.
+    Events {
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
+    /// List the API's methods.
+    Methods,
+    /// Manage the server.
+    Server {
+        #[command(subcommand)]
+        action: ServerCmd,
+    },
+    /// Bridge stdin/stdout to the local server (for `ssh host corral connect`).
+    Connect,
+    #[command(name = "__print-env", hide = true)]
+    PrintEnv,
+}
+
+#[derive(Subcommand)]
+pub enum ServerCmd {
+    /// Run in the foreground.
+    Run,
+    /// Start in the background if not running.
+    Start,
+    /// Stop the server and everything it runs.
+    Stop,
+    Status,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Some(Cmd::Emit {
+        state,
+        msg,
+        title,
+        app,
+        kind,
+        progress,
+        id,
+    }) = &cli.cmd
+    {
+        std::process::exit(cli::emit(state, msg, title, app, kind, *progress, id));
+    }
+    if let Some(Cmd::PrintEnv) = cli.cmd {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        println!("{}", serde_json::to_string(&env).unwrap());
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let code = rt.block_on(cli::dispatch(cli));
+    rt.shutdown_timeout(std::time::Duration::from_millis(100));
+    std::process::exit(code);
+}

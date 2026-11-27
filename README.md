@@ -1,0 +1,404 @@
+# corral
+
+**A runtime for coding agents.** Terminals that keep running after you leave,
+one API that the TUI, the CLI, your agents and your tools all share, agent
+status that comes from the agents themselves (OSC 7501), never from scraping
+their screens, and **a review queue where every agent turn is a diff you can
+keep or undo.**
+
+```console
+$ corral run --bg --name agent -- sh examples/fake-agent.sh
+t1	agent
+$ corral send agent "delete the cache" --wait
+t1 turn: blocked Allow deleting build/?
+$ corral send agent y --wait
+t1 turn: done Finished: delete the cache
+$ corral ls
+ID    NAME             STATUS       WHAT
+t1    agent            done!        Finished: delete the cache
+t2    build            quiet~       cargo watch -x test
+```
+
+(`examples/fake-agent.sh` stands in for an agent here. Any program that speaks
+OSC 7501 behaves the same way.)
+
+`~` marks a status that was *inferred* from output timing because the program
+reports nothing. Reported words (`idle`, `working`, `blocked`, `done`, `error`)
+only ever come from the program.
+
+## Why it is built this way
+
+corral is a deliberately different take on the agent-multiplexer idea:
+
+| Decision | What corral does | Why |
+|---|---|---|
+| **Runtime first** | A headless server owns the PTYs, the screens and the status. The TUI is one client of the public API, with no private socket and no server-side UI. | Every surface (TUI, CLI, agents, services, a future phone app) sees the same facts, and an API the TUI depends on can't be incomplete. |
+| **Status is a protocol** | [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (rev 0.4), implemented to the letter. Claude Code (2.1.295+), Pi and Crush emit it; Codex has merged support. | No regexes against other vendors' UIs, so no breakage every time an agent changes its spinner. Status arrives in order with the output, so there are no stale or out-of-order hook reports, and it passes through SSH, containers and wrappers. |
+| **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
+| **Tools can report too** | `status.report` lets a hook, a gate or CI attach a record to a terminal under a source name. | Agent hooks can't emit OSC 7501 through the agent itself, so a tool outside the terminal needs another way to say "this pane needs you, and why". |
+| **Desktop notifications need you** | An OSC 777 `notify` from any program raises attention (`notice`) until you look, flashes in the TUI, and is kept on the turn it happened in. | Termaxa refuses a command under Claude Code by sending one through the agent's hook, and the agent keeps working, so no status ever shows the refusal. A notification that only pops up once is easy to miss. |
+| **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
+| **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
+| **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
+| **Small core** | About 6,600 lines of Rust plus about 2,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+
+## Quick start
+
+```sh
+cargo install --path .        # one binary: corral
+corral                        # the TUI; starts the server if needed
+```
+
+In the TUI, press **Ctrl-b** then:
+
+| Key | Action |
+|---|---|
+| `c` | new shell |
+| `n` / `p`, `1`–`9` | next / previous, pick |
+| `a` | jump to the next terminal that needs you |
+| `v` | the review queue (below) |
+| `x` | end the program (again to remove it) |
+| `r` | restart |
+| `s` | toggle the sidebar |
+| `d` | detach (everything keeps running) |
+| `Ctrl-b` | send a literal Ctrl-b |
+
+The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
+◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
+from output timing. `!` means it needs you: blocked, an unseen error or done, a
+failed exit, or the bell. Looking at a terminal clears done, error and the bell.
+
+## Review: every agent turn is a diff you can keep or undo
+
+A **turn** runs from the moment an agent reports `working` until it settles on
+`done`, `idle` or `error`. Permission prompts stay inside the turn, including
+when the agent clears its status once the prompt is answered (Claude Code does)
+and carries on without a fresh `working`. corral
+snapshots the repository when the turn starts and when it ends, so the turn
+becomes exactly what that agent changed in that turn, shell edits included:
+
+```console
+$ corral turns
+t1   alpha          turn 1   unreviewed  2 files  +2    -0    Finished: add the parser
+t2   beta           turn 1   unreviewed  2 files  +2    -1    Finished: write docs
+$ corral diff alpha 1
+$ corral undo beta 1
+t2 turn 1 undone: restored [NOTES.fake.md, fake-out/1.txt] deleted []
+backup of the files as they were: git restore --source=5b56e53f24… -- <path>
+$ corral keep alpha 1
+```
+
+In the TUI, **Ctrl-b v** (or `corral review`) opens the queue: every unreviewed
+turn across all agents, each with its prompt, its result and a colored diff.
+
+| Key | Action |
+|---|---|
+| `y` | keep |
+| `u` | undo (refuses files you edited since; nothing is touched) |
+| `U` | undo anyway (your edits go to a backup snapshot first) |
+| `j` / `k` | move |
+| `J` / `K` | scroll the diff |
+| `o` | open that agent's terminal |
+| `q` | back |
+
+How it stays safe and honest:
+
+- **Your repo is untouched.** Snapshots are tree objects written from a *copy*
+  of the index. Your index, HEAD, branches, refs and `git status` are untouched,
+  and that is tested byte for byte.
+- **Undo checks first.** It only restores files that still match what the turn
+  left. If any was edited since, nothing is touched unless you force it.
+  Forcing first snapshots the current state as a backup.
+- **Undo waits for working agents.** It refuses while an agent is working in
+  the same checkout, because you'd be editing files under it.
+- **Shared checkouts are flagged.** When two agents' turns overlap in time in the
+  same checkout, each turn says so, because their changes can mix. One worktree
+  per agent gives clean turns.
+- **Edits between turns are flagged and left out.** Files changed before a turn
+  started, by you or another tool, are not counted in it, and the turn notes
+  that this happened.
+
+Limits:
+
+- Only agents that report OSC 7501 get turns, and only in a git repository.
+- Ignored files aren't snapshotted. Untracked files over 5 MB are skipped and listed.
+- The ledger lives in the server's memory.
+- Snapshots are unreferenced git objects, so `git gc` may prune them after about
+  two weeks.
+- The prompt shown with a turn is reconstructed from what was typed or sent, so
+  it is best effort.
+
+Measured on herdr's repository (3,113 tracked files): a snapshot takes about
+22 ms with nothing changed, and 32–42 ms with five files changed. A cold first
+run took 175 ms. Snapshots run on a background thread, never under the server
+lock.
+
+## Driving it from agents and scripts
+
+Every terminal gets `CORRAL_SOCKET` and `CORRAL_TERMINAL_ID`, so an agent
+running inside corral can drive corral, and the terminals it starts record it
+as their parent:
+
+```sh
+id=$(corral run --bg --name worker -- claude | cut -f1)
+corral send "$id" "Write tests for src/status.rs" --wait   # returns when the turn ends
+corral read "$id" --lines 200
+corral wait "$id" --until attention --timeout 600          # exit code 124 on timeout
+corral keys "$id" down enter                               # answer a menu
+```
+
+`corral run` without `--bg` attaches when you're at a terminal. In a script, it
+waits for the program to exit, prints the screen, and passes the exit code through.
+
+A script can report its own status in-band:
+
+```sh
+corral emit working --msg "Syncing photos" --app rsync
+rsync -a ~/Photos backup:/photos && corral emit done --msg "Photos synced" || corral emit error --msg "rsync failed"
+```
+
+A desktop notification (`ESC ] 777 ; notify ; <title> ; <body> BEL`) needs you
+until you look at its terminal. Termaxa sends one when it refuses a command under
+Claude Code, so a refusal shows up with no setup:
+
+```text
+$ corral ls
+ID    NAME             STATUS       WHAT
+t2    claude           working!     Termaxa: refused git push --force origin main: Force pushes…
+```
+
+The TUI flashes it in the footer (`⚠ claude t2 · Termaxa: refused …`) and marks the
+terminal until you look. Having the terminal on screen doesn't count, since you may
+be away. Switching to it (Ctrl-b a), typing into it, or `corral ack` does, and
+switching shows the refusal again first. `corral turns` and the review queue mark
+the turn it happened in.
+
+A tool outside the terminal can report through the API:
+
+```sh
+# e.g. from a CI job or a deploy script:
+corral status "$CORRAL_TERMINAL_ID" --source deploy blocked --kind question \
+  --msg "Staging is red: deploy anyway?"
+corral status "$CORRAL_TERMINAL_ID" --source deploy --clear
+```
+
+External records follow the spec's lifetime rules. `working`, `blocked` and
+`idle` records are dropped when the program exits; `done` and `error` records stay.
+
+## Services
+
+`~/.config/corral/config.toml`:
+
+```toml
+# shell = ["zsh"]            # default program for new terminals
+
+[[service]]
+name = "attention"
+argv = ["sh", "/path/to/corral/examples/attention-service.sh"]
+# cwd = "~/code/app"
+# restart = "always"         # always (default) | on-failure | never
+# env = { SLACK_WEBHOOK = "..." }
+```
+
+Services start with the server, get the environment your login shell would
+give, restart with backoff, and are ended (with their whole session) when the
+server stops. `examples/attention-service.sh` is a complete one: it follows
+`corral events` and announces every terminal that starts needing you. Swap its
+`print` for `notify-send`, `osascript`, or a webhook.
+
+## Other machines
+
+The protocol runs over any byte stream:
+
+```sh
+corral --via "ssh box corral connect" ls
+corral --via "ssh box corral connect"        # the TUI, for box's terminals
+```
+
+## The protocol
+
+See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
+`{"jsonrpc":"2.0","id":1,"method":"hello"}`, then use `terminal.*`,
+`status.*` and `events.subscribe`. `corral methods` lists everything.
+
+## What is tested
+
+`cargo test` runs 49 unit tests and 24 end-to-end tests against a real server process:
+
+- **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
+  the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
+  the DA1 sentinel, as the spec's detection scheme requires.
+- **Status, turns and waits:** reports drive status, `send --wait` returns at the end
+  of the turn, a permission prompt raises attention, and answering it finishes the turn.
+  An answered prompt keeps one turn even when the agent clears its status first, and a
+  turn held that way closes if the agent then goes silent. A turn the agent starts
+  without a prompt is recorded and labelled as such.
+- **Inferred activity:** for silent programs, status only ever comes from output
+  timing, and it never creates status records.
+- **External reports:** they raise attention, refuse control characters, and drop on exit.
+- **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
+  reads, `;` inside the body, the field limit, and text that tries to reorder or
+  control the screen. A notice is attention until acked, a permission prompt
+  outranks it and it comes back after, it outranks `done`, it is kept on its turn,
+  and `wait --until attention` returns on it. In the TUI it flashes without being
+  acked, on the terminal you're on as well as on others, and it is acked once you
+  switch to it (also when the TUI starts after it arrived), type into it, or pick
+  it again.
+- **Restarts:** policies back off, and an explicit kill stops them.
+- **Stop:** ends every process in each terminal's session, including `nohup` jobs (Linux).
+- **Services:** start from config, labelled and supervised.
+- **Attach and events:** a snapshot, then ordered output; events are sequenced.
+- **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
+  get JSON-RPC errors.
+- **The TUI:** it runs inside a corral terminal, draws the sidebar, starts a shell on
+  Ctrl-b c, and exits cleanly on Ctrl-b d.
+- **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
+  symlinks, glob characters in paths, repos with no commits, ignored and oversized
+  files. The index, HEAD and refs are verified unchanged.
+- **Turns end to end:** exact files per turn, edits between turns flagged and left
+  out, no commits, refs or staged changes left behind. Undo, redo and the conflict
+  guard (including the forced path and its backup) are covered, as are overlap flags
+  and the guard against editing under a working agent, turns outside git, the
+  ledger switched off, and keep/undo from the TUI's review queue.
+
+Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
+PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
+flood, and server memory stayed at about 21 MB with a client connected that never
+reads (slow viewers get a fresh snapshot instead of a growing queue).
+
+## Tested with Claude Code
+
+`scripts/real-agent-trial.py` runs a real agent inside corral in a scratch repo and
+checks the turn ledger against the disk. With Claude Code 2.1.332 (Docker on a
+Windows laptop, `docker/Dockerfile`) it passed 26 of 26 checks:
+
+- Every prompt became exactly one turn: an edit, a shell command that wrote a file,
+  a new file, an Esc interrupt and a denied prompt. Each turn held exactly the files
+  that changed on disk, and no turn's start snapshot held its own edits.
+- Claude Code reports `working` → `done` per prompt, `idle` when interrupted or
+  denied, and `blocked` (permission) mid-turn with a message naming the tool and
+  command, then `working` again 0.3 s after approval. It uses `clear` only for
+  dialogs outside a turn (folder trust, a login error) and on exit.
+- A shell command's file write is in its turn, which agents' own checkpoints miss.
+
+Then on a real repository, a clone of a production Astro site (46 tracked files,
+`node_modules` installed), with four real tasks. It passed 26 of 26 checks:
+
+- Each task became exactly one turn whose files matched the disk: moving an article
+  (a delete plus an add), rebuilding the sitemap with two subagents, removing dead
+  React code and seven packages with a build (13 files, the lockfile among them,
+  +10/-4628 lines), and starting a dev server in the background. Ignored folders
+  stayed out, and a snapshot of the whole repo took 6-28 ms.
+- Claude Code reports subagents and background tasks as records of their own, each
+  with an id and a title ("List page routes", "Start Astro dev server in background"),
+  cleared by id when they end. Turns follow the agent's own record, so these don't
+  open or close turns.
+- When a background task it started ends, Claude Code starts a turn by itself to say
+  so. corral records that as a turn of its own and labels it "(started by the agent)".
+- Now and then a permission prompt ignores an Enter pressed the moment it appears
+  (seen with subagents' prompts and with the agent's own). Anything that answers
+  prompts for an agent should check the prompt went away; the trial harness answers
+  again if it didn't.
+
+And on a 62,000-line Rust CLI with 801 tests (`docker/Dockerfile.rust`), three long
+turns passed 19 of 19 checks: a cold run of the project's CI gate (95 s, no changes),
+a new test written with two subagents' help (171 s, one file), and an LTO release
+build waited on in the background, then a smoke test (103 s). `target/` grew to
+gigabytes and stayed out of every turn; a snapshot of the whole repo took about 20 ms.
+
+- Dialogs that aren't permission prompts are reported as `blocked` with no `kind`
+  (a plugin recommendation sends `msg=dialog open`). Answer only `kind=permission`
+  automatically: the default option of that recommendation is "Yes, install".
+- Waiting on a background shell keeps the turn open: `working`, with the message
+  "1 shell still running", until the agent reports `done`.
+
+Then a Termaxa refusal (`scripts/tasks/termaxa-refusal.json`), which passed 13 of 13
+checks. Termaxa (d897d24) was built in the container and registered with `termaxa init
+--claude-code`. Asked to run `git push --force origin main` once, Claude Code called
+Bash and Termaxa's hook denied it, so no permission prompt appeared:
+
+- Claude Code showed the call as "Not run · permission denied" with Termaxa's reason,
+  and wrote the hook's notification to the terminal byte for byte, 0.1 s after it
+  reported what it was doing.
+- corral raised it as attention while the agent was still `working`, kept it on the
+  turn, and it was still waiting when the turn ended 3 s later.
+
+The report is in [docs/trials/termaxa-refusal-claude-code-2.1.332.md](docs/trials/termaxa-refusal-claude-code-2.1.332.md).
+
+The scratch-repo report is in [docs/trials/claude-code-2.1.332.md](docs/trials/claude-code-2.1.332.md).
+Things to know when automating Claude Code 2.1.332: the folder-trust dialog defaults
+to "No, exit"; a plain `claude` on some plans starts in auto mode, which never asks
+(`--permission-mode manual` always does); and accept-edits mode runs a `printf > file`
+command without asking. To run the trial yourself:
+
+```sh
+docker build -t corral-trial -f docker/Dockerfile .
+docker run -it --rm -v corral-home:/home/node corral-trial login   # once
+docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial
+```
+
+To run your own prompts on a clone of a real repo, write a task file in `scripts/tasks/`
+(`selftest.json` shows the format: the agent command, untracked files to copy over, setup
+commands, commands never to approve, and the prompts with the files each should change),
+then mount the repo read-only. The trial works on a clone with no remote, so the source
+is only read:
+
+```sh
+docker run --rm -v corral-home:/home/node -v /path/to/repo:/src:ro -v "$PWD/trial-out:/out" corral-trial repo TASKS
+```
+
+For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
+`rust:1-bookworm`, with clippy and rustfmt added (the official image has neither).
+
+`termaxa-refusal` checks a Termaxa refusal under real Claude Code. It builds Termaxa
+from the mounted repo, registers it with `termaxa init --claude-code`, and asks the
+agent to run one command the policy refuses. Each link gets its own check: Termaxa's
+record of the refusal, the notification in the terminal's output, corral's attention
+while the agent keeps working, the turn, and the attention still waiting afterwards.
+`termaxa-refusal-selftest` runs the same with a stand-in for Claude Code
+(`examples/fake-hook-agent.py`) that runs the registered hook, so it needs no login:
+
+```sh
+docker build -t corral-trial-rust -f docker/Dockerfile.rust .
+docker run --rm -v corral-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" corral-trial-rust repo termaxa-refusal
+```
+
+Not covered yet: long turns with compaction, several agents in one checkout on a real
+repository, and other agents (Codex, Gemini CLI).
+
+## Not yet
+
+- **Persistence:** terminals end when the server stops. There is no layout restore
+  and no live handoff on upgrade.
+- **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one
+  (above); not yet with Codex or other agents.
+- **Platforms:** Linux is tested. macOS should work (it uses the process group where
+  Linux uses the session) but is untested. Windows is not supported natively; the
+  Docker image runs it there.
+- **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
+- **Remote:** `--via` is a transport for one machine at a time. There is no combined
+  multi-machine list yet.
+- **Security:** access is the socket's permissions (0600 in a 0700 directory); there
+  is no peer-credential check. The terminal parser buffers a whole OSC before
+  dispatch, so a program can make it allocate.
+- **Notifications:** desktop and phone notifications are left to services (see the example).
+
+## Layout
+
+| File | What |
+|---|---|
+| `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
+| `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
+| `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
+| `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
+| `src/proto.rs` | Wire types and compatibility rules |
+| `src/supervise.rs` | Restart policies, services, login environment |
+| `src/client.rs` | Client used by the CLI and the TUI |
+| `src/cli.rs`, `src/tui.rs` | The two clients |
+| `scripts/real-agent-trial.py` | Runs a real agent inside corral and checks its turns against the disk |
+| `docker/` | Linux image with corral and Claude Code, for the trial (works from Windows and macOS) |
+| `examples/` | A stand-in agent and an example service |
+
+## License
+
+MIT OR Apache-2.0.

@@ -1,0 +1,2 @@
+# LF everywhere, also in Windows checkouts: the shell scripts run inside Linux containers.
+* text=auto eol=lf

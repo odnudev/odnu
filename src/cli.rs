@@ -1,0 +1,656 @@
+//! CLI commands: each is a thin wrapper over one API call.
+
+use crate::client::Client;
+use crate::proto::{self, TerminalInfo};
+use crate::{Cli, Cmd, ServerCmd, paths, server, tui};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::IsTerminal;
+
+pub async fn dispatch(cli: Cli) -> i32 {
+    match run(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("corral: {e:#}");
+            1
+        }
+    }
+}
+
+fn pairs(list: &[String]) -> Result<BTreeMap<String, String>> {
+    list.iter()
+        .map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .ok_or_else(|| anyhow!("expected key=value, got {kv:?}"))
+        })
+        .collect()
+}
+
+fn info(v: Value) -> Result<TerminalInfo> {
+    Ok(serde_json::from_value(v)?)
+}
+
+/// The caller's terminal, when the caller runs inside one (for parent links).
+fn parent() -> Option<String> {
+    std::env::var("CORRAL_TERMINAL_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// `s` on one line, whitespace collapsed, at most `max` characters, a cut marked with `…`.
+fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+fn describe(t: &TerminalInfo) -> String {
+    let what = t
+        .attention
+        .as_ref()
+        .and_then(|a| a.msg.clone())
+        .or_else(|| t.top_record().and_then(|r| r.msg.clone()))
+        .unwrap_or_else(|| t.argv.join(" "));
+    one_line(&what, 60)
+}
+
+async fn run(cli: Cli) -> Result<i32> {
+    let session = cli.session.clone();
+    let via = cli.via.clone();
+    // Over --via the server is on another machine: don't send our environment or cwd.
+    let local = via.is_none();
+    let open = || Client::open(&session, via.as_deref());
+    match cli.cmd.unwrap_or(Cmd::Ui) {
+        Cmd::Ui => {
+            let client = open().await?;
+            tui::run(
+                client,
+                tui::Options {
+                    review: false,
+                    focus: None,
+                    sidebar: true,
+                    exit_with_program: false,
+                    local,
+                },
+            )
+            .await
+        }
+        Cmd::Run {
+            name,
+            cwd,
+            labels,
+            restart,
+            bg,
+            size,
+            no_ledger,
+            argv,
+        } => {
+            let client = open().await?;
+            let cwd = cwd.or_else(|| {
+                local
+                    .then(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|d| d.display().to_string())
+                    })
+                    .flatten()
+            });
+            let (cols, rows) = match size {
+                Some(s) => {
+                    let (r, c) = s
+                        .split_once('x')
+                        .ok_or_else(|| anyhow!("--size is ROWSxCOLS, e.g. 30x100"))?;
+                    (c.parse::<u16>()?, r.parse::<u16>()?)
+                }
+                None => ratatui::crossterm::terminal::size().unwrap_or((80, 24)),
+            };
+            let params = json!({
+                "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
+                "name": name, "labels": pairs(&labels)?, "restart": restart, "parent": parent(),
+                "rows": rows, "cols": cols, "ledger": !no_ledger,
+            });
+            let t = info(client.call("terminal.run", params).await?)?;
+            if bg {
+                println!("{}\t{}", t.id, t.name);
+                return Ok(0);
+            }
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                return tui::run(
+                    client,
+                    tui::Options {
+                        review: false,
+                        focus: Some(t.id),
+                        sidebar: false,
+                        exit_with_program: true,
+                        local,
+                    },
+                )
+                .await;
+            }
+            let done = client
+                .call("terminal.wait", json!({"id": t.id, "until": "exit"}))
+                .await?;
+            let read = client
+                .call("terminal.read", json!({"id": t.id, "lines": 100000}))
+                .await?;
+            println!("{}", read["text"].as_str().unwrap_or(""));
+            Ok(done["terminal"]["exit_code"].as_i64().unwrap_or(1) as i32)
+        }
+        Cmd::Ls { json, labels } => {
+            let client = open().await?;
+            let list = client
+                .call("terminal.list", json!({"labels": pairs(&labels)?}))
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(0);
+            }
+            let terms: Vec<TerminalInfo> = serde_json::from_value(list)?;
+            println!("{:<5} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
+            for t in terms {
+                let mut status = t.summary.clone();
+                if t.attention.is_some() {
+                    status.push('!');
+                }
+                if !t.reported && t.life == "running" {
+                    status.push('~'); // inferred
+                }
+                println!(
+                    "{:<5} {:<16} {:<12} {}",
+                    t.id,
+                    t.name.chars().take(16).collect::<String>(),
+                    status,
+                    describe(&t)
+                );
+            }
+            Ok(0)
+        }
+        Cmd::Get { id } => {
+            let client = open().await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &client.call("terminal.get", json!({"id": id})).await?
+                )?
+            );
+            Ok(0)
+        }
+        Cmd::Read { id, lines } => {
+            let client = open().await?;
+            let r = client
+                .call("terminal.read", json!({"id": id, "lines": lines}))
+                .await?;
+            println!("{}", r["text"].as_str().unwrap_or(""));
+            Ok(0)
+        }
+        Cmd::Send {
+            id,
+            text,
+            no_enter,
+            wait,
+            timeout,
+        } => {
+            let client = open().await?;
+            let text = text.join(" ");
+            let sent = client
+                .call("terminal.send", json!({"id": id, "text": if text.is_empty() { None } else { Some(text) }, "enter": !no_enter}))
+                .await?;
+            if !wait {
+                return Ok(0);
+            }
+            let params = json!({
+                "id": id, "after_turn": sent["turn"], "since_ms": sent["at_ms"],
+                "timeout_ms": timeout.map(|s| (s * 1000.0) as u64),
+            });
+            report_wait(client.call("terminal.wait", params).await?, false)
+        }
+        Cmd::Keys { id, keys } => {
+            let client = open().await?;
+            client
+                .call("terminal.keys", json!({"id": id, "keys": keys}))
+                .await?;
+            Ok(0)
+        }
+        Cmd::Wait {
+            id,
+            until,
+            timeout,
+            after_turn,
+            json,
+        } => {
+            let client = open().await?;
+            let params = json!({"id": id, "until": until, "after_turn": after_turn, "timeout_ms": timeout.map(|s| (s * 1000.0) as u64)});
+            report_wait(client.call("terminal.wait", params).await?, json)
+        }
+        Cmd::Attach { id } => {
+            let client = open().await?;
+            let t = info(client.call("terminal.get", json!({"id": id})).await?)?;
+            tui::run(
+                client,
+                tui::Options {
+                    review: false,
+                    focus: Some(t.id),
+                    sidebar: false,
+                    exit_with_program: false,
+                    local,
+                },
+            )
+            .await
+        }
+        Cmd::Kill { id } => simple(open().await?, "terminal.kill", json!({"id": id})).await,
+        Cmd::Restart { id } => simple(open().await?, "terminal.restart", json!({"id": id})).await,
+        Cmd::Rm { id, force } => {
+            simple(
+                open().await?,
+                "terminal.rm",
+                json!({"id": id, "force": force}),
+            )
+            .await
+        }
+        Cmd::Ack { id } => simple(open().await?, "terminal.ack", json!({"id": id})).await,
+        Cmd::Rename { id, name } => {
+            simple(
+                open().await?,
+                "terminal.rename",
+                json!({"id": id, "name": name}),
+            )
+            .await
+        }
+        Cmd::Label { id, pairs: list } => {
+            let mut set = BTreeMap::new();
+            let mut unset = Vec::new();
+            for (k, v) in pairs(&list)? {
+                if v.is_empty() {
+                    unset.push(k);
+                } else {
+                    set.insert(k, v);
+                }
+            }
+            simple(
+                open().await?,
+                "terminal.label",
+                json!({"id": id, "set": set, "unset": unset}),
+            )
+            .await
+        }
+        Cmd::Status {
+            id,
+            source,
+            state,
+            kind,
+            msg,
+            title,
+            progress,
+            record,
+            clear,
+        } => {
+            let client = open().await?;
+            if clear {
+                let r = client
+                    .call(
+                        "status.clear",
+                        json!({"id": id, "source": source, "record": record}),
+                    )
+                    .await?;
+                println!("removed {}", r["removed"]);
+                return Ok(0);
+            }
+            let state = state.ok_or_else(|| {
+                anyhow!("give a state (idle, working, done, blocked, error) or --clear")
+            })?;
+            let params = json!({"id": id, "source": source, "state": state, "kind": kind, "msg": msg,
+                                "title": title, "progress": progress, "record": record});
+            let t = info(client.call("status.report", params).await?)?;
+            println!("{} {}", t.id, t.summary);
+            Ok(0)
+        }
+        Cmd::Turns { id, all, json } => {
+            let client = open().await?;
+            let params = match &id {
+                Some(id) => json!({"id": id}),
+                None => json!({"unreviewed": !all}),
+            };
+            let list = client.call("turns.list", params).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(0);
+            }
+            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            if turns.is_empty() {
+                println!(
+                    "{}",
+                    if id.is_none() && !all {
+                        "nothing waiting for review"
+                    } else {
+                        "no turns yet"
+                    }
+                );
+            }
+            for t in turns {
+                let mut what = one_line(&t.summary(), 50);
+                if !t.notices.is_empty() {
+                    what = format!("⚠{} {what}", t.notices.len());
+                }
+                println!(
+                    "{:<4} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
+                    t.terminal,
+                    t.name.chars().take(14).collect::<String>(),
+                    t.turn,
+                    t.review,
+                    t.files.len(),
+                    t.added,
+                    t.removed,
+                    what
+                );
+                // Desktop notifications sent during the turn, e.g. Termaxa refusing a command.
+                for n in t.notices.iter().take(3) {
+                    println!("     ⚠ {}", one_line(&n.text(), 200));
+                }
+                if t.notices.len() > 3 {
+                    println!(
+                        "     ⚠ and {} more (corral turns {} --json)",
+                        t.notices.len() - 3,
+                        t.terminal
+                    );
+                }
+                if let Some(e) = &t.error {
+                    println!("     note: {e}");
+                }
+                if !t.overlaps.is_empty() {
+                    println!(
+                        "     shared checkout: may include changes from {}",
+                        t.overlaps.join(", ")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Cmd::Diff { id, turn, path } => {
+            let client = open().await?;
+            let r = client
+                .call("turns.diff", json!({"id": id, "turn": turn, "path": path}))
+                .await?;
+            print!("{}", r["diff"].as_str().unwrap_or(""));
+            if r["truncated"].as_bool() == Some(true) {
+                eprintln!("(diff truncated)");
+            }
+            Ok(0)
+        }
+        Cmd::Keep { id, turn } => review(open().await?, &id, turn, "keep", false).await,
+        Cmd::Undo { id, turn, force } => review(open().await?, &id, turn, "undo", force).await,
+        Cmd::Redo { id, turn, force } => review(open().await?, &id, turn, "redo", force).await,
+        Cmd::Review => {
+            let client = open().await?;
+            tui::run(
+                client,
+                tui::Options {
+                    review: true,
+                    focus: None,
+                    sidebar: true,
+                    exit_with_program: false,
+                    local,
+                },
+            )
+            .await
+        }
+        Cmd::Events { labels } => {
+            let client = open().await?;
+            use std::io::Write;
+            let mut notes = client.take_notes();
+            let snap = client
+                .call("events.subscribe", json!({"labels": pairs(&labels)?}))
+                .await?;
+            let mut out = std::io::stdout().lock();
+            let first =
+                json!({"type": "snapshot", "seq": snap["seq"], "terminals": snap["terminals"]});
+            if writeln!(out, "{first}").and_then(|_| out.flush()).is_err() {
+                return Ok(0); // reader went away
+            }
+            while let Some(n) = notes.recv().await {
+                let line = match n.method.as_str() {
+                    "event" => n.params.to_string(),
+                    "events.resync" => json!({"type": "snapshot", "seq": n.params["seq"], "terminals": n.params["terminals"]}).to_string(),
+                    _ => continue,
+                };
+                if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+                    return Ok(0); // reader went away: a pipe consumer exited
+                }
+            }
+            Ok(0)
+        }
+        Cmd::Methods => {
+            for (m, s) in proto::METHODS {
+                println!("{m:<20} {s}");
+            }
+            Ok(0)
+        }
+        Cmd::Server { action } => match action {
+            ServerCmd::Run => {
+                let socket = std::env::var_os("CORRAL_SERVER_SOCKET")
+                    .map(Into::into)
+                    .unwrap_or_else(|| paths::socket_path(&session));
+                server::run_server(socket).await?;
+                Ok(0)
+            }
+            ServerCmd::Start => {
+                let client = Client::connect_or_start(&session).await?;
+                let s = client.call("server.status", json!({})).await?;
+                println!(
+                    "running: pid {} on {}",
+                    s["pid"],
+                    s["socket"].as_str().unwrap_or("")
+                );
+                Ok(0)
+            }
+            ServerCmd::Stop => match Client::connect(&paths::socket_path(&session)).await {
+                Ok(client) => {
+                    client.call("server.stop", json!({})).await?;
+                    // Wait for the socket to go away, so "stopped" means stopped.
+                    for _ in 0..100 {
+                        if !paths::socket_path(&session).exists() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    println!("stopped");
+                    Ok(0)
+                }
+                Err(_) => {
+                    println!("not running");
+                    Ok(0)
+                }
+            },
+            ServerCmd::Status => match Client::connect(&paths::socket_path(&session)).await {
+                Ok(client) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &client.call("server.status", json!({})).await?
+                        )?
+                    );
+                    Ok(0)
+                }
+                Err(_) => {
+                    println!("not running");
+                    Ok(3)
+                }
+            },
+        },
+        Cmd::Connect => {
+            let socket = paths::socket_path(&session);
+            let stream = match tokio::net::UnixStream::connect(&socket).await {
+                Ok(s) => s,
+                Err(_) => {
+                    crate::client::start_server(&session)?;
+                    let mut found = None;
+                    for _ in 0..200 {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        if let Ok(s) = tokio::net::UnixStream::connect(&socket).await {
+                            found = Some(s);
+                            break;
+                        }
+                    }
+                    found.ok_or_else(|| anyhow!("the server did not start"))?
+                }
+            };
+            let (mut r, mut w) = stream.into_split();
+            let up =
+                tokio::spawn(async move { tokio::io::copy(&mut tokio::io::stdin(), &mut w).await });
+            let mut stdout = tokio::io::stdout();
+            let _ = tokio::io::copy(&mut r, &mut stdout).await;
+            up.abort();
+            Ok(0)
+        }
+        Cmd::PrintEnv | Cmd::Emit { .. } => unreachable!(),
+    }
+}
+
+/// Build and print one OSC 7501 report. Validates locally so a typo fails loudly
+/// here instead of being silently discarded by the terminal.
+pub fn emit(
+    state: &str,
+    msg: &Option<String>,
+    title: &Option<String>,
+    app: &Option<String>,
+    kind: &Option<String>,
+    progress: Option<u8>,
+    id: &Option<String>,
+) -> i32 {
+    use crate::status::{self, Kind, Record, State};
+    use std::io::Write;
+    let id = id.clone().unwrap_or_default();
+    if !id.is_empty() && !status::valid_id(&id) {
+        eprintln!("corral: invalid id {id:?}");
+        return 2;
+    }
+    let bytes = if state == "clear" {
+        let mut s = String::from("\x1b]7501;state=clear");
+        if !id.is_empty() {
+            s.push_str(&format!(":id={id}"));
+        }
+        s.push_str("\x1b\\");
+        s.into_bytes()
+    } else {
+        let Some(st) = State::parse(state) else {
+            eprintln!(
+                "corral: unknown state {state:?} (idle, working, done, blocked, error, clear)"
+            );
+            return 2;
+        };
+        for (what, text, max) in [
+            ("msg", msg, status::MAX_MSG_DECODED),
+            ("title", title, status::MAX_TITLE_DECODED),
+        ] {
+            if let Some(t) = text
+                && (t.len() > max || status::has_control(t))
+            {
+                eprintln!("corral: {what} must be one line of at most {max} bytes");
+                return 2;
+            }
+        }
+        if let Some(a) = app
+            && !status::valid_app(a)
+        {
+            eprintln!("corral: app must match [A-Za-z0-9_.+-]{{1,32}}");
+            return 2;
+        }
+        let mut r = Record::new(st);
+        r.kind = if st == State::Blocked {
+            kind.as_deref().and_then(Kind::parse)
+        } else {
+            None
+        };
+        r.progress = if matches!(st, State::Working | State::Blocked) {
+            progress.filter(|p| *p <= 100)
+        } else {
+            None
+        };
+        r.app = app.clone();
+        r.title = title.clone();
+        r.msg = msg.clone();
+        status::encode(&id, &r)
+    };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(&bytes).and_then(|_| out.flush());
+    0
+}
+
+async fn review(
+    client: Client,
+    id: &str,
+    turn: Option<u32>,
+    action: &str,
+    force: bool,
+) -> Result<i32> {
+    let r = client
+        .call(
+            "turns.review",
+            json!({"id": id, "turn": turn, "action": action, "force": force}),
+        )
+        .await?;
+    let t: proto::TurnInfo = serde_json::from_value(r["turn"].clone())?;
+    let list = |key: &str| {
+        r[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    if r["applied"].as_bool() != Some(true) {
+        println!(
+            "{} turn {}: nothing changed. These files were edited after the turn: {}",
+            t.terminal,
+            t.turn,
+            list("conflicts")
+        );
+        println!("Use --force to {action} anyway (your edits are kept in a backup snapshot).");
+        return Ok(3);
+    }
+    match action {
+        "keep" => println!("{} turn {} kept", t.terminal, t.turn),
+        _ => {
+            println!(
+                "{} turn {} {}: restored [{}] deleted [{}]",
+                t.terminal,
+                t.turn,
+                t.review,
+                list("restored"),
+                list("deleted")
+            );
+            if !list("skipped").is_empty() {
+                println!("skipped: {}", list("skipped"));
+            }
+            if let Some(b) = r["backup"].as_str() {
+                println!("backup of the files as they were: git restore --source={b} -- <path>");
+            }
+        }
+    }
+    Ok(0)
+}
+
+async fn simple(client: Client, method: &str, params: Value) -> Result<i32> {
+    let t = info(client.call(method, params).await?)?;
+    println!("{} {} {}", t.id, t.name, t.summary);
+    Ok(0)
+}
+
+fn report_wait(v: Value, as_json: bool) -> Result<i32> {
+    let reason = v["reason"].as_str().unwrap_or("").to_string();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else if let Ok(t) = serde_json::from_value::<TerminalInfo>(v["terminal"].clone()) {
+        println!("{} {}: {} {}", t.id, reason, t.summary, describe(&t));
+    } else {
+        println!("{reason}");
+    }
+    Ok(if reason == "timeout" { 124 } else { 0 })
+}

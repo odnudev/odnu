@@ -1,0 +1,233 @@
+# The corral protocol
+
+One protocol for every client. The TUI, the CLI, agents and services use exactly
+what is described here; there is no private client channel.
+
+## Transport and framing
+
+- JSON-RPC 2.0. Each message is one JSON object on one line, terminated by `\n`.
+- The default transport is a Unix socket at `$CORRAL_SOCKET`, else
+  `$XDG_RUNTIME_DIR/corral/<session>.sock`, else `/tmp/corral-<uid>/<session>.sock`.
+  The directory is 0700 and the socket is 0600.
+- `corral connect` bridges stdin/stdout to the local socket (starting the server if
+  needed), so `ssh host corral connect` carries the protocol to another machine.
+- Responses can arrive out of order (`terminal.wait` replies when its condition holds);
+  match them by `id`. Requests without an `id` are notifications and get no reply.
+
+## Compatibility rules
+
+- Unknown fields are ignored in both directions. New fields are optional.
+- `hello` returns `protocol` (currently `1`), `features` and `methods`. Check for a
+  feature before relying on it.
+- A breaking change bumps `protocol`. Clients refuse a server whose protocol they
+  don't speak.
+
+## Errors
+
+| code | meaning |
+|---|---|
+| -32700 | parse error |
+| -32601 | unknown method |
+| -32602 | invalid params |
+| 1 | no such terminal |
+| 2 | terminal not running |
+| 3 | spawn failed |
+| 4 | server stopping |
+
+Terminals are addressed by id (`t3`) or by name.
+
+## Methods
+
+### Session
+
+| method | params | result |
+|---|---|---|
+| `hello` | `client?` | `server, version, protocol, features[], methods[]` |
+| `rpc.methods` | — | `[{name, summary}]` |
+| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running` |
+| `server.stop` | — | `{stopping: true}`, then every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and the server exits |
+
+### Terminals
+
+| method | params | result |
+|---|---|---|
+| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?` | TerminalInfo |
+| `terminal.list` | `labels?` (all must match) | `[TerminalInfo]` |
+| `terminal.get` | `id` | TerminalInfo |
+| `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
+| `terminal.send` | `id`, `text?`, `data?` (base64 bytes), `enter?`, `paste?` (`auto` · `always` · `never`) | `turn, at_ms` |
+| `terminal.keys` | `id`, `keys[]` (`enter esc tab backtab backspace space up down left right home end pageup pagedown delete ctrl-a…ctrl-z`) | `sent` |
+| `terminal.resize` | `id`, `rows`, `cols` | `rows, cols` |
+| `terminal.attach` | `id`, `rows?`, `cols?` | `id, rows, cols, snapshot` (base64), then notifications |
+| `terminal.detach` | `id` | `detached` |
+| `terminal.snapshot` | `id` | `id, rows, cols, snapshot` |
+| `terminal.wait` | `id`, `until?` (`settled` · `attention` · `exit`), `timeout_ms?`, `quiet_ms?` (default 2000), `after_turn?`, `since_ms?` | `reason, terminal` |
+| `terminal.ack` | `id` | TerminalInfo |
+| `terminal.kill` | `id` | TerminalInfo |
+| `terminal.restart` | `id` | TerminalInfo |
+| `terminal.rm` | `id`, `force?` | TerminalInfo (the last one) |
+| `terminal.rename` | `id`, `name` | TerminalInfo |
+| `terminal.label` | `id`, `set?`, `unset?` | TerminalInfo |
+
+Notes:
+
+- **`send`** uses bracketed paste when the program has enabled it (`paste: auto`).
+  With `enter`, the Enter key follows the text after a 150 ms pause, so TUI agents
+  submit the text instead of treating Enter as part of the paste.
+- **`wait`** reasons: `settled` (the root status is not `working`), `turn` (the turn
+  counter passed `after_turn`), `quiet` (nothing reported, and no output for
+  `quiet_ms`, counted from the later of the last output and the program's start),
+  `attention`, `exit`, `timeout`, `removed`. To wait for a reply to something you
+  just sent, pass `after_turn` and `since_ms` from the `send` result.
+- **`kill`** ends the whole session, not just the leader, and stops restart policies.
+- **`attach`**: the response carries a snapshot (escape sequences that redraw the
+  screen and its input modes). Output notifications follow, in order. A viewer that
+  falls behind gets a fresh `terminal.snapshot` instead of a backlog.
+
+### Status from outside
+
+| method | params | result |
+|---|---|---|
+| `status.report` | `id`, `source` (`[A-Za-z0-9_.+-]{1,32}`), `state`, `kind?`, `progress?`, `app?`, `title?`, `msg?`, `record?` (OSC 7501 id grammar) | TerminalInfo |
+| `status.clear` | `id`, `source`, `record?` (removes the record and its children; omit for all of the source's records) | `removed` |
+
+These records use the OSC 7501 record model and the same text rules (no control
+characters, `msg` at most 2048 bytes, `title` at most 192). They follow the same
+lifetime rules: `working`, `blocked` and `idle` drop when the program exits.
+
+### Turns
+
+A turn runs from when the terminal's root status enters `working` until it is
+`done`, `idle` or `error`, or the program exits. `blocked` stays inside the turn,
+and so does a `clear` that follows it: that is how an agent says a prompt was
+answered (Claude Code clears the record, then either reports `working` again or
+goes on to `done`). If an agent clears and then reports nothing and prints
+nothing for 5 seconds, the turn ends as `cleared`. A shell prompt (OSC 133) or
+a reset that drops the status ends the turn at once. Turns follow the root
+record only: records with an id of their own (Claude Code reports each subagent
+and background task this way) never open or close a turn. A turn that opens with
+no input sent since the last one was started by the agent itself (Claude Code does
+this when a background task it launched ends); its `input` is empty, and the TUI
+and `corral turns` label it "(started by the agent)".
+The repository is snapshotted at both ends as git tree objects, written from a
+copy of the index, so the repository's own index, HEAD and refs are untouched.
+
+| method | params | result |
+|---|---|---|
+| `turns.list` | `id?` (one terminal: all its turns), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
+| `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
+| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn` |
+
+- **undo** restores the turn's files to how they were before it, and **redo**
+  re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
+  if any of those files changed since. They also refuse, with an error, while any
+  terminal has an open turn in the same checkout. `force` overrides both checks.
+- Every undo or redo first snapshots the current state. Its tree id is `backup`,
+  so `git restore --source=<backup> -- <path>` brings back anything a forced
+  restore overwrote.
+
+TurnInfo:
+
+| field | meaning |
+|---|---|
+| `terminal`, `name`, `turn` | which turn; numbered per terminal from 1 |
+| `state` | `open` · `finished` |
+| `started_ms`, `ended_ms` | server clock |
+| `input` | what was typed or sent while no turn was open (best effort) |
+| `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`) with its message |
+| `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
+| `repo`, `base`, `head` | repository root and the snapshot trees |
+| `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files) |
+| `added`, `removed` | line totals |
+| `skipped[]` | untracked files over 5 MB that were left out |
+| `overlaps[]` | other terminals' turns that overlapped in time in the same checkout |
+| `gap` | files changed between the previous turn and this one; not counted |
+| `review` | `open` · `unreviewed` · `kept` · `undone` · `empty` (no changes, or no repository) |
+| `error` | why there is no diff, e.g. `not in a git repository` |
+| `backup` | the snapshot taken before the last undo or redo |
+
+`terminal.run` takes `ledger: false` to switch turns off for a terminal.
+
+### Events
+
+| method | params | result |
+|---|---|---|
+| `events.subscribe` | `terminals?`, `labels?` | `seq, terminals[]`, then `event` notifications |
+
+## Notifications
+
+| method | params |
+|---|---|
+| `terminal.output` | `id, data` (base64) |
+| `terminal.snapshot` | `id, rows, cols, snapshot` (base64), after a resize or when a viewer fell behind |
+| `event` | `seq, type, changes[], terminal` |
+| `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |
+
+`type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
+`changes` names what changed: `status`, `activity`, `attention`, `notice` (a
+desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `turns`
+(a turn opened, closed, or was reviewed). Every event carries the complete TerminalInfo after the change.
+
+## TerminalInfo
+
+| field | meaning |
+|---|---|
+| `id`, `name`, `argv`, `cwd`, `labels`, `parent` | identity |
+| `life` | `running` · `exited` · `restarting` |
+| `pid`, `exit_code`, `exit_signal` | the process |
+| `restart`, `restarts`, `restart_at_ms` | the restart policy, how many restarts, and when the next one happens |
+| `rows`, `cols`, `title` | the terminal |
+| `reported` | the program ever sent an OSC 7501 report |
+| `records[]` | `id, via, state, kind?, progress?, app?, title?, msg?, at_ms`. `via` is `osc` for in-band reports, otherwise the `status.report` source. `app` is inherited from the nearest ancestor. |
+| `activity` | `active` · `quiet`, inferred from output timing (quiet after 1.5 s) |
+| `attention` | `{reason, kind?, msg?, from}`, or absent. Reasons in priority order: `blocked`, `error` (unseen), `exited` (failed, unseen), `notice` (unseen), `done` (unseen), `bell`. "Unseen" means newer than the last `terminal.ack`. |
+| `notice` | `{title, body, at_ms}`: the latest desktop notification (OSC 777), kept after it is seen; absent if there never was one |
+| `summary` | one word: the most urgent reported state, else `exited` · `restarting` · `active` · `quiet` |
+| `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
+| `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
+| `created_ms`, `last_output_ms` | server clock |
+
+## OSC 7501 inside terminals
+
+corral implements the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status),
+revision 0.4:
+
+- Full replacement per record. `clear` removes a subtree. Records are capped at 256,
+  and the least recently updated record is evicted.
+- Reports that break a limit or the id grammar are discarded in full. So are reports
+  whose base64 fails to decode, or whose text contains a control character. The server
+  log names the rule that discarded each one.
+- On process exit or OSC 133 `A` (a new prompt), `working`, `blocked` and `idle`
+  records are dropped, and `done` and `error` records stay. RIS clears all records.
+- The probe `ESC ] 7501 ; ? ST` is answered with
+  `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ESC \`
+  (without the spaces). corral also answers DA1, DA2 and DSR (5, 6, ?6), so the
+  probe-then-`CSI c` detection scheme works.
+- That reply is the only thing the terminal ever sends back. Ids, titles and messages
+  are never echoed.
+
+## OSC 777 inside terminals
+
+`ESC ] 777 ; notify ; <title> ; <body> BEL` (or `ST`) is a desktop notification.
+corral draws nothing for it. It becomes attention instead (feature `osc777-notify`):
+
+- `attention` is `{reason: "notice", from: "notify", msg: "<title>: <body>"}` until
+  the terminal is acked. It ranks below `blocked`, `error` and a failed exit and
+  above `done` and the bell. A `blocked` prompt that comes after hides it until the
+  prompt is answered; an ack clears it with everything else.
+- The event that carries it lists `notice` (and `attention`) in `changes`.
+  `TerminalInfo.notice` keeps the latest one after it is seen; the open turn, if
+  any, keeps each in `notices`.
+- The body may contain `;`. vte, the parser, keeps the first 16 fields of an OSC,
+  so a body keeps 12 semicolons; when the limit is hit the body ends in `…`.
+- Text is shown on one line: whitespace runs become one space, and control
+  characters and characters that reorder text are dropped. The title is cut at 80
+  characters and the body at 500, a cut marked with `…`.
+- Other OSC 777 commands (`precmd`, `preexec`, …) are ignored, as is a notification
+  with neither title nor body.
+
+Termaxa sends one when it refuses a command under Claude Code: its PreToolUse hook
+answers with `terminalSequence` set to
+`ESC ] 777 ; notify ; Termaxa ; refused <command>: <reason> BEL`, and Claude Code
+writes it to the terminal. The agent goes on working, so this is the only sign of
+the refusal outside the agent's own screen.

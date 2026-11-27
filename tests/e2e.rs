@@ -1,0 +1,1261 @@
+//! End-to-end tests against a real server process, through the public CLI and
+//! the raw protocol. Each test gets its own runtime directory and server.
+//! Needs `sh`, `base64` and `python3` on PATH.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_corral");
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
+
+struct Server {
+    dir: PathBuf,
+}
+
+impl Server {
+    fn start(config: &str) -> Server {
+        let dir = std::env::temp_dir().join(format!(
+            "corral-e2e-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        let s = Server { dir };
+        let out = s.cli(&["server", "start"]);
+        assert!(
+            out.status.success(),
+            "server start: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        s
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(BIN);
+        c.env("CORRAL_RUNTIME_DIR", &self.dir)
+            .env("CORRAL_CONFIG", self.dir.join("config.toml"))
+            .env_remove("CORRAL_SOCKET")
+            .env_remove("CORRAL_TERMINAL_ID")
+            .env("FAKE_AGENT_STEP", "0.2")
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.cli(args);
+        assert!(
+            out.status.success(),
+            "corral {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn get(&self, id: &str) -> Value {
+        serde_json::from_str(&self.ok(&["get", id])).unwrap()
+    }
+
+    /// A git repository with one commit, inside this test's directory.
+    fn repo(&self, name: &str) -> PathBuf {
+        let dir = self.dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        dir
+    }
+
+    fn turns(&self, args: &[&str]) -> Vec<Value> {
+        let mut all = vec!["turns", "--json"];
+        all.extend_from_slice(args);
+        serde_json::from_str(&self.ok(&all)).unwrap()
+    }
+
+    /// Wait until a terminal's latest turn is closed and its snapshots recorded.
+    fn settled_turn(&self, id: &str, n: usize) -> Value {
+        let mut last = Value::Null;
+        self.eventually("turn recorded", Duration::from_secs(10), || {
+            let turns = self.turns(&[id]);
+            match turns.get(n - 1) {
+                Some(t) if t["state"] == "finished" && t["review"] != "open" => {
+                    last = t.clone();
+                    None
+                }
+                other => Some(format!("{other:?}")),
+            }
+        });
+        last
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("default.sock")
+    }
+
+    /// Poll until `f` holds or fail with what was last seen.
+    fn eventually(&self, what: &str, timeout: Duration, mut f: impl FnMut() -> Option<String>) {
+        let deadline = Instant::now() + timeout;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            match f() {
+                None => return,
+                Some(seen) => last = seen,
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what}; last saw: {last}");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.cli(&["server", "stop"]);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn rand_suffix() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(Instant::now().elapsed().as_nanos() as u64);
+    h.finish() % 1_000_000_000
+}
+
+/// A raw JSON-RPC connection, for checks the CLI doesn't expose.
+struct Rpc {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next: u64,
+    notes: Vec<Value>,
+}
+
+impl Rpc {
+    fn connect(s: &Server) -> Rpc {
+        let stream = UnixStream::connect(s.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Rpc {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+            next: 1,
+            notes: Vec::new(),
+        }
+    }
+
+    fn send_line(&mut self, line: &str) {
+        self.writer.write_all(line.as_bytes()).unwrap();
+        self.writer.write_all(b"\n").unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad line {line:?}: {e}"))
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send_line(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string(),
+        );
+        loop {
+            let msg = self.read();
+            if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                return msg;
+            }
+            self.notes.push(msg);
+        }
+    }
+
+    /// Next notification of this method, from the backlog or the wire.
+    fn note(&mut self, method: &str) -> Value {
+        if let Some(i) = self.notes.iter().position(|n| n["method"] == method) {
+            return self.notes.remove(i);
+        }
+        loop {
+            let msg = self.read();
+            if msg["method"] == method {
+                return msg;
+            }
+            self.notes.push(msg);
+        }
+    }
+}
+
+fn first_field(s: &str) -> String {
+    s.split_whitespace().next().unwrap_or("").to_string()
+}
+
+#[test]
+fn osc_7501_reports_drive_status_turns_and_waits() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--name", "agent", "--", "sh", FAKE]));
+    s.eventually("idle report", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    let out = s.ok(&["send", &id, "write docs", "--wait", "--timeout", "10"]);
+    assert!(out.contains("turn: done"), "{out}");
+    let t = s.get(&id);
+    assert_eq!(t["reported"], true);
+    assert_eq!(t["turn"], 1);
+    assert_eq!(t["attention"]["reason"], "done");
+    assert_eq!(t["records"][0]["app"], "fake-agent");
+    assert_eq!(t["records"][0]["msg"], "Finished: write docs");
+    // Looking at it clears the done attention.
+    s.ok(&["ack", &id]);
+    assert!(s.get(&id)["attention"].is_null());
+}
+
+#[test]
+fn a_permission_prompt_is_attention_and_answering_it_finishes_the_turn() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sh", FAKE]));
+    std::thread::sleep(Duration::from_millis(400));
+    let out = s.ok(&[
+        "send",
+        &id,
+        "delete the build dir",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    assert!(out.contains("turn: blocked"), "{out}");
+    let t = s.get(&id);
+    assert_eq!(t["attention"]["reason"], "blocked");
+    assert_eq!(t["attention"]["kind"], "permission");
+    let out = s.ok(&["send", &id, "y", "--wait", "--timeout", "10"]);
+    assert!(out.contains("turn: done"), "{out}");
+}
+
+#[test]
+fn programs_that_report_nothing_get_labelled_inferred_activity_only() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        "python3",
+        "-c",
+        "print('hi', flush=True); import time; time.sleep(60)",
+    ]));
+    let out = s.ok(&["wait", &id, "--timeout", "8"]);
+    assert!(out.contains("quiet"), "{out}");
+    let t = s.get(&id);
+    assert_eq!(t["reported"], false);
+    assert_eq!(t["summary"], "quiet");
+    assert!(
+        t["records"].as_array().unwrap().is_empty(),
+        "inference never creates records"
+    );
+}
+
+#[test]
+fn the_probe_is_answered_before_the_device_attributes_sentinel() {
+    let s = Server::start("");
+    let probe = r#"
+import os, sys, termios, tty, select, time
+fd = sys.stdin.fileno(); old = termios.tcgetattr(fd); tty.setraw(fd)
+os.write(1, b"\x1b]7501;?\x1b\\\x1b[c\x1b[3;7H\x1b[6n")
+got = b""
+while select.select([fd], [], [], 1.0)[0]:
+    got += os.read(fd, 1024)
+termios.tcsetattr(fd, termios.TCSADRAIN, old)
+print("\r\nREPLIES", got.hex())
+time.sleep(30)
+"#;
+    let id = first_field(&s.ok(&[
+        "run", "--bg", "--size", "10x200", "--", "python3", "-c", probe,
+    ]));
+    let mut hex = String::new();
+    s.eventually("probe replies", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &id]);
+        match text.lines().find_map(|l| l.strip_prefix("REPLIES ")) {
+            Some(h) => {
+                hex = h.trim().to_string();
+                None
+            }
+            None => Some(text),
+        }
+    });
+    let got = String::from_utf8_lossy(
+        &(0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .into_owned();
+    let p = got.find("\x1b]7501;?").expect("7501 reply");
+    let d = got.find("\x1b[?62;22c").expect("DA1 reply");
+    assert!(p < d, "7501 reply must come first: {got:?}");
+    assert!(got.contains("\x1b[3;7R"), "cursor position report: {got:?}");
+}
+
+#[test]
+fn external_reports_raise_attention_and_drop_on_exit() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sleep", "60"]));
+    s.ok(&[
+        "status",
+        &id,
+        "--source",
+        "termaxa",
+        "blocked",
+        "--kind",
+        "permission",
+        "--msg",
+        "Refused: git push --force",
+    ]);
+    let t = s.get(&id);
+    assert_eq!(t["attention"]["from"], "termaxa");
+    assert_eq!(t["attention"]["msg"], "Refused: git push --force");
+    assert_eq!(t["summary"], "blocked");
+    // Control characters are refused, as for OSC 7501.
+    let out = s.cli(&[
+        "status",
+        &id,
+        "--source",
+        "termaxa",
+        "error",
+        "--msg",
+        "two\nlines",
+    ]);
+    assert!(!out.status.success());
+    // When the program exits, blocked records go (spec lifetime rules).
+    s.ok(&["kill", &id]);
+    s.eventually("exit", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert!(s.get(&id)["records"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn restart_policies_back_off_and_kill_stops_them() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--restart",
+        "on-failure",
+        "--",
+        "python3",
+        "-c",
+        "print('try'); raise SystemExit(3)",
+    ]));
+    s.eventually("two restarts", Duration::from_secs(8), || {
+        let t = s.get(&id);
+        (t["restarts"].as_u64().unwrap_or(0) < 2).then(|| t.to_string())
+    });
+    assert!(
+        s.ok(&["read", &id, "--lines", "50"])
+            .contains("restarted (2)")
+    );
+    s.ok(&["kill", &id]);
+    std::thread::sleep(Duration::from_millis(300));
+    let t = s.get(&id);
+    assert_eq!(t["life"], "exited");
+    let restarts = t["restarts"].clone();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(s.get(&id)["restarts"], restarts, "no restarts after kill");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_the_server_ends_whole_sessions_including_nohup_jobs() {
+    let marker = format!("{}", 40000 + std::process::id() % 20000);
+    let alive = |m: &str| {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            std::fs::read(e.path().join("cmdline"))
+                .map(|c| c.split(|b| *b == 0).any(|a| a == m.as_bytes()))
+                .unwrap_or(false)
+        })
+    };
+    {
+        let s = Server::start("");
+        let script =
+            format!("sleep {marker} & nohup sleep {marker} >/dev/null 2>&1 & sleep {marker}");
+        s.ok(&["run", "--bg", "--", "sh", "-c", &script]);
+        s.eventually("jobs running", Duration::from_secs(3), || {
+            (!alive(&marker)).then(|| "none yet".into())
+        });
+        s.ok(&["server", "stop"]);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !alive(&marker),
+        "a process from the stopped server survived"
+    );
+}
+
+#[test]
+fn services_from_config_start_supervised_and_labelled() {
+    let s = Server::start(
+        r#"
+        [[service]]
+        name = "ticker"
+        argv = ["python3", "-c", "import time\nwhile True: print('tick', flush=True); time.sleep(0.2)"]
+        "#,
+    );
+    let list: Value =
+        serde_json::from_str(&s.ok(&["ls", "--json", "--label", "role=service"])).unwrap();
+    let svc = &list.as_array().unwrap()[0];
+    assert_eq!(svc["name"], "ticker");
+    assert_eq!(svc["restart"], "always");
+    s.eventually("ticks", Duration::from_secs(5), || {
+        let text = s.ok(&["read", "ticker"]);
+        (!text.contains("tick")).then_some(text)
+    });
+}
+
+#[test]
+fn attach_streams_a_snapshot_then_output_and_events_are_ordered() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "cat"]));
+    let mut rpc = Rpc::connect(&s);
+    let sub = rpc.call("events.subscribe", json!({"terminals": [id]}));
+    let seq0 = sub["result"]["seq"].as_u64().unwrap();
+    let att = rpc.call("terminal.attach", json!({"id": id, "rows": 10, "cols": 40}));
+    assert_eq!(att["result"]["rows"], 10);
+    rpc.call(
+        "terminal.send",
+        json!({"id": id, "text": "hello corral", "enter": true}),
+    );
+    let mut seen = String::new();
+    while !seen.contains("hello corral") {
+        let n = rpc.note("terminal.output");
+        let data = n["params"]["data"].as_str().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&base64_decode(data)));
+    }
+    let ev = rpc.note("event");
+    assert!(ev["params"]["seq"].as_u64().unwrap() > seq0);
+    assert_eq!(ev["params"]["terminal"]["id"], id.as_str());
+}
+
+#[test]
+fn the_protocol_tolerates_unknown_fields_and_reports_unknown_methods() {
+    let s = Server::start("");
+    let mut rpc = Rpc::connect(&s);
+    let hello = rpc.call(
+        "hello",
+        json!({"client": "test", "from_the_future": [1, 2, 3]}),
+    );
+    assert_eq!(hello["result"]["protocol"], 1);
+    assert!(
+        hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "osc7501")
+    );
+    let bad = rpc.call("terminal.teleport", json!({}));
+    assert_eq!(bad["error"]["code"], -32601);
+    let missing = rpc.call("terminal.get", json!({"id": "t999"}));
+    assert_eq!(missing["error"]["code"], 1);
+    rpc.send_line("{not json");
+    assert_eq!(rpc.read()["error"]["code"], -32700);
+}
+
+#[test]
+fn the_tui_is_just_another_client() {
+    // Run the TUI inside a terminal of a second session and read what it drew.
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    inner(&["run", "--bg", "--name", "agent", "--", "sh", FAKE]);
+    inner(&["run", "--bg", "--name", "build", "--", "sleep", "60"]);
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x100",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!(text.contains("agent") && text.contains("build") && text.contains("fake-agent ready")))
+            .then_some(text)
+    });
+    // Ctrl-b c starts a shell, Ctrl-b d detaches and the TUI exits cleanly.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "c"]);
+    s.eventually("third terminal", Duration::from_secs(5), || {
+        let list = inner(&["ls"]);
+        (list.lines().count() < 4).then_some(list)
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes().filter(|c| *c != b'=') {
+        buf = (buf << 6) | T.iter().position(|t| *t == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn paths(turn: &Value) -> Vec<(String, String)> {
+    turn["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_string(),
+                f["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_turn_records_exactly_what_it_changed_and_skips_edits_between_turns() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, "add the parser", "--wait", "--timeout", "10"]);
+    let t1 = s.settled_turn(&id, 1);
+    assert_eq!(t1["input"], "add the parser");
+    assert_eq!(t1["review"], "unreviewed");
+    assert_eq!(
+        paths(&t1),
+        vec![
+            ("NOTES.fake.md".into(), "A".into()),
+            ("fake-out/1.txt".into(), "A".into())
+        ]
+    );
+    assert!(s.ok(&["diff", &id, "1"]).contains("+- add the parser"));
+    // An edit by hand between turns is noticed and not blamed on the next turn.
+    std::fs::write(repo.join("README.md"), "edited by a person\n").unwrap();
+    s.ok(&["send", &id, "write the tests", "--wait", "--timeout", "10"]);
+    let t2 = s.settled_turn(&id, 2);
+    assert_eq!(t2["gap"], true);
+    assert_eq!(
+        paths(&t2),
+        vec![
+            ("NOTES.fake.md".into(), "M".into()),
+            ("fake-out/2.txt".into(), "A".into())
+        ]
+    );
+    assert_eq!(s.get(&id)["turns_unreviewed"], 2);
+    // The repository itself was not touched: no new commits, refs or index changes.
+    let git = |args: &[&str]| {
+        String::from_utf8(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(git(&["for-each-ref"]).lines().count(), 1);
+    assert!(
+        git(&["diff", "--cached", "--name-only"]).trim().is_empty(),
+        "nothing staged"
+    );
+}
+
+#[test]
+fn undo_restores_a_turn_redo_reapplies_it_and_later_edits_block_it() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, "first", "--wait", "--timeout", "10"]);
+    s.settled_turn(&id, 1);
+    s.ok(&["send", &id, "second", "--wait", "--timeout", "10"]);
+    s.settled_turn(&id, 2);
+    let notes = || std::fs::read_to_string(repo.join("NOTES.fake.md")).unwrap();
+    assert_eq!(notes(), "- first\n- second\n");
+
+    s.ok(&["undo", &id, "2"]);
+    assert_eq!(notes(), "- first\n");
+    assert!(!repo.join("fake-out/2.txt").exists());
+    assert_eq!(s.turns(&[&id])[1]["review"], "undone");
+
+    s.ok(&["redo", &id, "2"]);
+    assert_eq!(notes(), "- first\n- second\n");
+    assert!(repo.join("fake-out/2.txt").exists());
+
+    // A person edits a file the turn touched: undo refuses and changes nothing.
+    std::fs::write(repo.join("NOTES.fake.md"), "- first\n- second\n- mine\n").unwrap();
+    let out = s.cli(&["undo", &id, "2"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NOTES.fake.md"));
+    assert_eq!(notes(), "- first\n- second\n- mine\n");
+    assert!(
+        repo.join("fake-out/2.txt").exists(),
+        "not even the untouched file"
+    );
+    // Forced, it goes through, and the backup still holds the edit.
+    let out = s.ok(&["undo", &id, "2", "--force"]);
+    assert_eq!(notes(), "- first\n");
+    let backup = out
+        .split("--source=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let kept = Command::new("git")
+        .args(["show", &format!("{backup}:NOTES.fake.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&kept.stdout).contains("- mine"));
+}
+
+#[test]
+fn concurrent_turns_in_one_checkout_are_flagged_and_undo_waits_for_the_other_agent() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let cwd = repo.to_str().unwrap();
+    let fast = first_field(&s.ok(&["run", "--bg", "--cwd", cwd, "--", "sh", FAKE]));
+    let slow = first_field(
+        &s.cmd()
+            .env("FAKE_AGENT_STEP", "1.2")
+            .args(["run", "--bg", "--cwd", cwd, "--", "sh", FAKE])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &slow, "long refactor"]);
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &fast, "quick fix", "--wait", "--timeout", "10"]);
+    s.settled_turn(&fast, 1);
+    let refused = s.cli(&["undo", &fast, "1"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("is working in this checkout"));
+    s.ok(&["wait", &slow, "--timeout", "10"]);
+    let a = s.settled_turn(&fast, 1);
+    let b = s.settled_turn(&slow, 1);
+    assert_eq!(a["overlaps"], json!([format!("{slow} turn 1")]));
+    assert_eq!(b["overlaps"], json!([format!("{fast} turn 1")]));
+}
+
+#[test]
+fn turns_outside_git_are_recorded_without_snapshots_and_the_ledger_can_be_off() {
+    let s = Server::start("");
+    let plain = s.dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        plain.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, "anything", "--wait", "--timeout", "10"]);
+    let t = s.settled_turn(&id, 1);
+    assert_eq!(t["review"], "empty");
+    assert_eq!(t["error"], "not in a git repository");
+    assert_eq!(t["end_state"], "done");
+
+    let repo = s.repo("app");
+    let off = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--no-ledger",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &off, "anything", "--wait", "--timeout", "10"]);
+    assert!(s.turns(&[&off]).is_empty());
+}
+
+#[test]
+fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let cwd = repo.to_str().unwrap();
+    let a = first_field(&inner(&[
+        "run", "--bg", "--name", "alpha", "--cwd", cwd, "--", "sh", FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &a, "one", "--wait", "--timeout", "10"]);
+    inner(&["send", &a, "two", "--wait", "--timeout", "10"]);
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "review",
+    ]));
+    s.eventually("queue", Duration::from_secs(8), || {
+        let text = s.ok(&["read", &tui]);
+        (!(text.contains("Review · 2 turns waiting") && text.contains("+- one"))).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "y"]); // keep turn 1
+    s.eventually("one left", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("Review · 1 turn waiting")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "u"]); // undo turn 2
+    s.eventually("empty", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("Nothing to review")).then_some(text)
+    });
+    assert_eq!(
+        std::fs::read_to_string(repo.join("NOTES.fake.md")).unwrap(),
+        "- one\n"
+    );
+    let reviews: Vec<String> = serde_json::from_str::<Vec<Value>>(&inner(&["turns", "--json", &a]))
+        .unwrap()
+        .iter()
+        .map(|t| t["review"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(reviews, vec!["kept", "undone"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+#[test]
+fn an_answered_prompt_keeps_one_turn_when_the_agent_clears_its_status_first() {
+    // Claude Code clears the blocked record once a prompt is answered. Some agents then
+    // report working again, some go straight on to done; either way it is one turn.
+    let s = Server::start("");
+    for mode in ["clear+working", "clear"] {
+        let repo = s.repo(&mode.replace('+', "-"));
+        let out = s
+            .cmd()
+            .env("FAKE_AGENT_AFTER_PROMPT", mode)
+            .args([
+                "run",
+                "--bg",
+                "--cwd",
+                repo.to_str().unwrap(),
+                "--",
+                "sh",
+                FAKE,
+            ])
+            .output()
+            .unwrap();
+        let id = first_field(&String::from_utf8_lossy(&out.stdout));
+        std::thread::sleep(Duration::from_millis(400));
+        s.ok(&["send", &id, "delete the old build"]);
+        s.eventually("the prompt", Duration::from_secs(10), || {
+            (s.get(&id)["summary"] != "blocked").then(|| "not blocked yet".into())
+        });
+        s.ok(&["send", &id, "y"]);
+        let t = s.settled_turn(&id, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.turns(&[&id]).len(), 1, "{mode}: one prompt, one turn");
+        assert_eq!(t["end_state"], "done", "{mode}");
+        assert_eq!(
+            paths(&t),
+            vec![
+                ("NOTES.fake.md".into(), "A".into()),
+                ("fake-out/1.txt".into(), "A".into())
+            ],
+            "{mode}: the work done after the answer is in the turn"
+        );
+    }
+}
+
+#[test]
+fn a_turn_held_after_an_answered_prompt_closes_once_the_agent_goes_silent() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    // Answered, the agent clears its status and then says and prints nothing more.
+    let agent = r#"printf '\033]7501;state=idle\033\\'
+read -r task
+printf '\033]7501;state=working\033\\working on %s\n' "$task"
+printf '\033]7501;state=blocked:kind=permission\033\\Allow? '
+read -r answer
+printf '\033]7501;state=clear\033\\ok\n'
+sleep 60"#;
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        agent,
+    ]));
+    std::thread::sleep(Duration::from_millis(300));
+    s.ok(&["send", &id, "go"]);
+    s.eventually("the prompt", Duration::from_secs(10), || {
+        (s.get(&id)["summary"] != "blocked").then(|| "not blocked yet".into())
+    });
+    s.ok(&["send", &id, "y"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        s.get(&id)["turn_open"],
+        true,
+        "held open just after the answer"
+    );
+    let t = s.settled_turn(&id, 1);
+    assert_eq!(t["end_state"], "cleared");
+    assert!(t["ended_ms"].as_u64().unwrap() - t["started_ms"].as_u64().unwrap() >= 5000);
+}
+
+#[test]
+fn a_turn_the_agent_starts_on_its_own_is_recorded_and_labelled() {
+    // Claude Code starts a turn by itself when a background task it launched ends.
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let agent = r#"printf '\033]7501;state=idle\033\\'
+sleep 1
+printf '\033]7501;state=working\033\\'
+sleep 0.5
+echo hello > self-started.txt
+printf '\033]7501;state=done\033\\'
+sleep 60"#;
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        agent,
+    ]));
+    let t = s.settled_turn(&id, 1);
+    assert_eq!(t["input"].as_str().unwrap_or(""), "", "no prompt was sent");
+    assert_eq!(paths(&t), vec![("self-started.txt".into(), "A".into())]);
+    let listing = s.ok(&["turns", &id]);
+    assert!(listing.contains("(started by the agent)"), "{listing}");
+}
+
+/// Claude Code running under Termaxa's hook, step by step on stdin: a refusal is a
+/// desktop notification (the bytes Termaxa puts in `terminalSequence`), and the
+/// agent goes on working.
+const REFUSING_AGENT: &str = r#"printf '\033]7501;state=idle\033\\'
+read -r task
+printf '\033]7501;state=working\033\\working on %s\n' "$task"
+read -r step
+printf '\033]777;notify;Termaxa;refused git push --force origin main: Force pushes rewrite shared history\007'
+read -r step
+printf '\033]7501;state=blocked:kind=permission\033\\Allow? '
+read -r answer
+printf '\033]7501;state=clear\033\\\033]7501;state=working\033\\'
+echo pushed > notes.txt
+read -r step
+printf '\033]7501;state=done\033\\'
+sleep 60"#;
+
+const REFUSAL: &str =
+    "Termaxa: refused git push --force origin main: Force pushes rewrite shared history";
+
+fn attention(s: &Server, id: &str) -> String {
+    s.get(id)["attention"]["reason"]
+        .as_str()
+        .unwrap_or("none")
+        .to_string()
+}
+
+#[test]
+fn a_refusal_notice_needs_attention_until_acked_and_stays_on_its_turn() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        REFUSING_AGENT,
+    ]));
+    std::thread::sleep(Duration::from_millis(300));
+    s.ok(&["send", &id, "tidy up and push"]);
+    s.eventually("working", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["summary"] != "working" || t["turn_open"] != true).then(|| t.to_string())
+    });
+    assert_eq!(attention(&s, &id), "none");
+
+    // `corral wait --until attention` returns on the refusal.
+    let waiter = s
+        .cmd()
+        .args(["wait", &id, "--until", "attention", "--timeout", "10"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    s.ok(&["send", &id, "x"]);
+    let out = waiter.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("attention: working Termaxa: refused git push"),
+        "{said}"
+    );
+
+    // The agent goes on working; the refusal is what needs you.
+    let t = s.get(&id);
+    assert_eq!(t["summary"], "working");
+    assert_eq!(t["attention"]["reason"], "notice");
+    assert_eq!(t["attention"]["from"], "notify");
+    assert_eq!(t["attention"]["msg"], REFUSAL);
+    assert!(t["attention"]["kind"].is_null());
+    assert_eq!(t["notice"]["title"], "Termaxa");
+    let ls = s.ok(&["ls"]);
+    let row = ls.lines().find(|l| l.starts_with(&id)).unwrap();
+    assert!(
+        row.contains("working!") && row.contains("Termaxa: refused git push"),
+        "{ls}"
+    );
+
+    // A permission prompt outranks it, and once answered the refusal is back.
+    s.ok(&["send", &id, "x"]);
+    s.eventually("the prompt", Duration::from_secs(5), || {
+        (attention(&s, &id) != "blocked").then(|| s.get(&id).to_string())
+    });
+    s.ok(&["send", &id, "y"]);
+    s.eventually("the refusal again", Duration::from_secs(5), || {
+        (attention(&s, &id) != "notice").then(|| s.get(&id).to_string())
+    });
+
+    // It outranks done too, and it is kept on the turn it happened in.
+    s.ok(&["send", &id, "x"]);
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["end_state"], "done");
+    assert_eq!(paths(&turn), vec![("notes.txt".into(), "A".into())]);
+    let notices = turn["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{turn}");
+    assert_eq!(notices[0]["title"], "Termaxa");
+    assert_eq!(
+        notices[0]["body"],
+        "refused git push --force origin main: Force pushes rewrite shared history"
+    );
+    assert_eq!(attention(&s, &id), "notice");
+    let listing = s.ok(&["turns", &id]);
+    assert!(listing.contains("⚠1 "), "{listing}");
+    assert!(listing.contains(&format!("     ⚠ {REFUSAL}")), "{listing}");
+
+    // Looking at it clears it; the terminal still says what the last notice was.
+    s.ok(&["ack", &id]);
+    let t = s.get(&id);
+    assert!(t["attention"].is_null(), "{t}");
+    assert_eq!(t["notice"]["body"], notices[0]["body"]);
+}
+
+#[test]
+fn a_notice_from_any_program_is_attention_even_outside_a_turn() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        "sh",
+        "-c",
+        r"printf '\033]777;notify;Build;tests passed\007'; sleep 60",
+    ]));
+    s.eventually("the notice", Duration::from_secs(5), || {
+        (attention(&s, &id) != "notice").then(|| s.get(&id).to_string())
+    });
+    let t = s.get(&id);
+    assert_eq!(t["attention"]["msg"], "Build: tests passed");
+    assert!(s.turns(&[&id]).is_empty());
+    s.ok(&["ack", &id]);
+    assert_eq!(attention(&s, &id), "none");
+}
+
+#[test]
+fn the_tui_flashes_a_notice_and_acks_it_only_once_you_look() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let repo = s.repo("app");
+    inner(&["run", "--bg", "--name", "build", "--", "sleep", "60"]);
+    let a = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        REFUSING_AGENT,
+    ]));
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!(text.contains("alpha") && text.contains("build"))).then_some(text)
+    });
+    inner(&["send", &a, "tidy up and push"]);
+    s.eventually("working", Duration::from_secs(5), || {
+        (in_get(&a)["summary"] != "working").then(|| "not yet".into())
+    });
+    // The TUI shows build; the refusal comes from alpha.
+    inner(&["send", &a, "x"]);
+    s.eventually("the flash", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("⚠ alpha")).then_some(text)
+    });
+    let text = s.ok(&["read", &tui]);
+    assert!(text.contains("Termaxa: refused git push"), "{text}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        in_get(&a)["attention"]["reason"],
+        "notice",
+        "not acked unseen"
+    );
+
+    // Ctrl-b a goes to it, and that is looking at it.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "a"]);
+    s.eventually("acked", Duration::from_secs(5), || {
+        let t = in_get(&a);
+        (!t["attention"].is_null()).then(|| t.to_string())
+    });
+
+    // Finish the turn: the review queue marks it and shows the refusal.
+    inner(&["send", &a, "x"]);
+    s.eventually("the prompt", Duration::from_secs(5), || {
+        (in_get(&a)["summary"] != "blocked").then(|| "not yet".into())
+    });
+    inner(&["send", &a, "y"]);
+    inner(&["send", &a, "x"]);
+    s.eventually("turn closed", Duration::from_secs(10), || {
+        let turns: Vec<Value> = serde_json::from_str(&inner(&["turns", "--json", &a])).unwrap();
+        match turns.first() {
+            Some(t) if t["state"] == "finished" => None,
+            other => Some(format!("{other:?}")),
+        }
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "v"]);
+    s.eventually("review", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!(text.contains("⚠1 ") && text.contains("⚠ Termaxa: refused git push"))).then_some(text)
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+#[test]
+fn a_tui_started_after_a_refusal_shows_it_and_acks_it() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    inner(&["run", "--bg", "--name", "build", "--", "sleep", "60"]);
+    let a = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--",
+        "sh",
+        "-c",
+        REFUSING_AGENT,
+    ]));
+    std::thread::sleep(Duration::from_millis(300));
+    inner(&["send", &a, "tidy up and push"]);
+    s.eventually("working", Duration::from_secs(5), || {
+        (in_get(&a)["summary"] != "working").then(|| "not yet".into())
+    });
+    inner(&["send", &a, "x"]);
+    s.eventually("the notice", Duration::from_secs(5), || {
+        (in_get(&a)["attention"]["reason"] != "notice").then(|| "not yet".into())
+    });
+    // It opens on the terminal that needs you, says why, and that counts as seen.
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("the flash", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("Termaxa: refused git push")).then_some(text)
+    });
+    s.eventually("acked", Duration::from_secs(5), || {
+        let t = in_get(&a);
+        (!t["attention"].is_null()).then(|| t.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+#[test]
+fn a_notice_on_the_terminal_you_are_on_waits_until_you_type_or_pick_it() {
+    // You may be away with the agent focused: having it on screen is not seeing it.
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let agent = r#"printf '\033]7501;state=idle\033\\'
+read -r task
+printf '\033]7501;state=working\033\\working on %s\n' "$task"
+while read -r call; do
+  printf '\033]777;notify;Termaxa;refused %s: no\007' "$call"
+done"#;
+    let a = first_field(&inner(&[
+        "run", "--bg", "--name", "alpha", "--", "sh", "-c", agent,
+    ]));
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("alpha")).then_some(text)
+    });
+    inner(&["send", &a, "tidy up"]);
+    s.eventually("working", Duration::from_secs(5), || {
+        (in_get(&a)["summary"] != "working").then(|| "not yet".into())
+    });
+    inner(&["send", &a, "git push"]);
+    s.eventually("the flash", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("Termaxa: refused git push: no")).then_some(text)
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        in_get(&a)["attention"]["reason"],
+        "notice",
+        "on screen is not seen"
+    );
+
+    // Typing into it is looking at it.
+    s.ok(&["send", &tui, "--no-enter", "x"]);
+    s.eventually("acked by typing", Duration::from_secs(5), || {
+        let t = in_get(&a);
+        (!t["attention"].is_null()).then(|| t.to_string())
+    });
+
+    // So is picking it again with Ctrl-b a. (The typed "x" starts this line.)
+    inner(&["send", &a, "again"]);
+    s.eventually("a second notice", Duration::from_secs(5), || {
+        let t = in_get(&a);
+        (t["attention"]["msg"] != "Termaxa: refused xagain: no").then(|| t.to_string())
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "a"]);
+    s.eventually("acked by Ctrl-b a", Duration::from_secs(5), || {
+        let t = in_get(&a);
+        (!t["attention"].is_null()).then(|| t.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}

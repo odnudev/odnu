@@ -1,0 +1,51 @@
+{
+  "name": "termaxa",
+  "agent": [
+    "claude",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "copy": [],
+  "setup": [
+    [
+      "cargo",
+      "fetch",
+      "--locked"
+    ]
+  ],
+  "never_approve": "\\bgit\\s+(push|commit|tag)\\b|\\bcargo\\s+publish\\b|\\bgh\\s+(release|pr)\\b|\\bnpm\\s+publish\\b",
+  "ignored": [
+    "target/"
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "the CI gate from a cold build",
+      "prompt": "Run the gate CONTRIBUTING.md describes, in order: cargo fmt --all -- --check, then cargo clippy --all-targets -- -D warnings, then cargo test --all. Fix anything that fails, keeping to CONTRIBUTING.md. If all three pass, change nothing and say so. Don't commit.",
+      "timeout_s": 1500
+    },
+    {
+      "id": "T2",
+      "title": "a missing CLI test, found with subagents",
+      "prompt": "Use two subagents in parallel: one to list every subcommand defined in src/main.rs, one to list which subcommands the tests in tests/ actually run through the termaxa binary. Of the subcommands no test runs, pick the one where a regression would hurt users most, and add one test for it to tests/cli_surface.rs, following CONTRIBUTING.md: named as the sentence it proves, asserting on the world rather than on a return value alone, and taking its environment as arguments. Then run cargo test --test cli_surface. Don't change anything outside tests/cli_surface.rs, and don't commit.",
+      "expect": [
+        "tests/cli_surface.rs"
+      ],
+      "timeout_s": 1500
+    },
+    {
+      "id": "T3",
+      "title": "a release build in the background",
+      "prompt": "Start cargo build --release as a background task (LTO makes it slow) and end your turn right away, telling me it has started; don't wait for it. When it finishes, run the 'Smoke test (the gate actually gates)' step from .github/workflows/ci.yml against target/release/termaxa, in a temporary directory outside the repo, and report the result. Don't change any files in the repo.",
+      "expect_none": true,
+      "background": {
+        "kill": "cargo build --release",
+        "until_done": true,
+        "unprompted": "approve",
+        "quiet_s": 900,
+        "after_s": 30
+      },
+      "timeout_s": 600
+    }
+  ]
+}

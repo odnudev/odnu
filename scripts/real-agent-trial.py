@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""Real-agent trial for corral's turn ledger.
+
+Runs a real coding agent (Claude Code by default) inside corral, in a scratch
+git repository, drives it through a few scripted tasks, and checks whether the
+agent's OSC 7501 reports give clean turn boundaries:
+
+  A. edit turn       the agent reports status at all; a turn opens on working and
+                     closes on done/idle; the start snapshot holds none of the
+                     turn's own edits; the diff matches the disk
+  C. interrupt       Esc mid-turn closes the turn
+  then a second agent that asks before acting (manual permissions):
+  B. shell write     a file written by an approved shell command is in the turn
+                     (agents' own checkpoints miss these)
+  D. edit approval   the edit prompt is reported as blocked/permission, and
+                     approving it doesn't split the turn
+  E. denied          a denied prompt ends the turn with nothing changed
+
+Every scenario also checks that one prompt made exactly one turn.
+
+Everything goes into one folder: raw terminal output, every corral event, each
+turn's record and diff, and REPORT.md. Nothing outside that folder is touched.
+The corral server runs privately for the trial and is stopped at the end.
+
+Usage:
+  python3 scripts/real-agent-trial.py [--corral PATH] [--agent claude|fake] [--out DIR]
+
+On a real repository instead (a clone; the source is only read):
+
+  python3 scripts/real-agent-trial.py --tasks scripts/tasks/NAME.json --clone-from /path/to/repo
+
+The task file names the agent command, files to copy over that git doesn't track (such as
+CLAUDE.md), setup commands, commands never to approve, and the prompts. Each task gets the
+same ledger checks, plus: ignored folders stay out of the turn, how long the end snapshot
+took, which tools the agent called, and (for background tasks) whether the agent starts
+turns on its own once the task ends.
+
+A task file can also set environment variables for the setup and the agent ("env"; "{out}"
+is the trial folder), and a task can expect a desktop notification ("expect_notice": title
+and body regexes). Then each link is checked on its own: a log the task names has the
+expected record ("expect_log", e.g. the gate's own record of a refusal), the agent wrote the
+notification (OSC 777) to its terminal, corral raised it as attention while the agent kept
+working, the turn kept it, and it still needed you after the turn ended. That is how
+scripts/tasks/termaxa-refusal.json checks a Termaxa refusal under Claude Code.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TURN_TIMEOUT = 300  # seconds per wait; real turns can be slow
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+class Corral:
+    def __init__(self, exe, runtime):
+        self.exe = exe
+        self.env = dict(os.environ, CORRAL_RUNTIME_DIR=str(runtime), CORRAL_CONFIG="/nonexistent")
+        for k in ("CORRAL_SOCKET", "CORRAL_TERMINAL_ID"):
+            self.env.pop(k, None)
+        self.socket = Path(runtime) / "default.sock"
+
+    def cli(self, *args, check=True, timeout=TURN_TIMEOUT + 30, env=None):
+        p = subprocess.run([self.exe, *args], env=env or self.env, capture_output=True, text=True, timeout=timeout)
+        if check and p.returncode not in (0,):
+            raise RuntimeError(f"corral {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
+        return p.stdout
+
+    def get(self, tid):
+        return json.loads(self.cli("get", tid))
+
+    def turns(self, tid):
+        return json.loads(self.cli("turns", "--json", tid))
+
+    def read(self, tid, lines=0):
+        return self.cli("read", tid, "--lines", str(lines))
+
+    def wait(self, tid, **kw):
+        args = ["wait", tid, "--json", "--timeout", str(kw.pop("timeout", TURN_TIMEOUT))]
+        for k, v in kw.items():
+            args += [f"--{k.replace('_', '-')}", str(v)]
+        return json.loads(self.cli(*args, check=False))
+
+
+class NotLoggedIn(RuntimeError):
+    def __init__(self, msg):
+        super().__init__(f"the agent says it can't authenticate ({msg}). If this is Claude Code in the "
+                         f"container, log in again with:  docker run -it --rm -v corral-home:/home/node corral-trial login")
+
+
+class Recorder(threading.Thread):
+    """One raw JSON-RPC connection: every event, plus raw output of attached terminals."""
+
+    def __init__(self, sock, out):
+        super().__init__(daemon=True)
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(str(sock))
+        self.f = self.s.makefile("rwb")
+        self.out = out
+        self.events = open(out / "events.jsonl", "w")
+        self.raw = {}
+        self.auth = {}  # terminal id -> (ms, msg) of the last "blocked: auth" seen
+        self.osc = {}  # terminal id -> [(ms, {key: value})] of every OSC 7501 report
+        self.next = 1
+        self.lock = threading.Lock()
+        self.send("events.subscribe", {})
+
+    def send(self, method, params):
+        with self.lock:
+            msg = {"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}
+            self.next += 1
+            self.f.write((json.dumps(msg) + "\n").encode())
+            self.f.flush()
+
+    def attach(self, tid):
+        self.raw[tid] = open(self.out / f"raw-{tid}.jsonl", "w")
+        self.send("terminal.attach", {"id": tid})
+
+    def run(self):
+        for line in self.f:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            now = int(time.time() * 1000)
+            method = msg.get("method")
+            if method == "event":
+                self.events.write(json.dumps({"t": now, **msg["params"]}) + "\n")
+                self.events.flush()
+                term = msg["params"].get("terminal") or {}
+                att = term.get("attention") or {}
+                if att.get("reason") == "blocked" and att.get("kind") == "auth":
+                    self.auth[term.get("id")] = (now, att.get("msg"))
+            elif method in ("terminal.output", "terminal.snapshot"):
+                p = msg["params"]
+                f = self.raw.get(p["id"])
+                if f:
+                    data = p.get("data") or p.get("snapshot")
+                    f.write(json.dumps({"t": now, "kind": method, "data": data}) + "\n")
+                    f.flush()
+                    for m in re.finditer(rb"\x1b\]7501;([^\x07\x1b]*)", base64.b64decode(data or "")):
+                        self.osc.setdefault(p["id"], []).append((now, parse_osc(m.group(1).decode(errors="replace"))))
+
+
+def parse_osc(body):
+    """`state=working:id=x:title=<b64>` -> {"state": "working", "id": "x", "title": "..."}"""
+    rec = {}
+    for part in body.split(":"):
+        k, _, v = part.partition("=")
+        if k in ("title", "msg"):
+            try:
+                v = base64.b64decode(v + "==").decode(errors="replace")
+            except ValueError:
+                pass
+        rec[k] = v
+    return rec
+
+
+def printable(text):
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def raw_notifications(out, tid, since_ms=0):
+    """OSC 777 notifications in a terminal's recorded output: [(ms, title, body)], in order.
+    The chunks are joined first, so a sequence split across two reads is still found."""
+    path = out / f"raw-{tid}.jsonl"
+    if not path.exists():
+        return []
+    chunks = []
+    for line in path.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if r.get("kind") == "terminal.output" and r["t"] >= since_ms:
+            chunks.append((r["t"], base64.b64decode(r.get("data") or "")))
+    data, starts, at = b"", [], 0
+    for t, c in chunks:
+        starts.append((at, t))
+        data += c
+        at += len(c)
+    found = []
+    for m in re.finditer(rb"\x1b\]777;notify;([^\x07\x1b]*)(?:\x07|\x1b\\)", data):
+        ms = max((t for off, t in starts if off <= m.start()), default=0)
+        title, _, body = m.group(1).decode(errors="replace").partition(";")
+        found.append((ms, printable(title), printable(body)))
+    return found
+
+
+def git(repo, *args):
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def make_repo(path):
+    path.mkdir(parents=True)
+    (path / "util.py").write_text(
+        '"""Small helpers."""\n\n\ndef add(a, b):\n    return a + b\n\n\ndef shout(text):\n    return text.upper() + "!"\n'
+    )
+    (path / "test_util.py").write_text(
+        "from util import add, shout\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_shout():\n    assert shout('hi') == 'HI!'\n"
+    )
+    (path / "README.md").write_text("# trial\n\nA scratch repo for corral's real-agent trial.\n")
+    git(path, "init", "-q")
+    git(path, "add", "-A")
+    git(path, "-c", "user.name=trial", "-c", "user.email=trial@example.com", "commit", "-qm", "init")
+
+
+def worktree_snapshot(repo, scratch):
+    """The same method corral uses: tree object from a private index copy."""
+    idx = scratch / f"idx-{time.time_ns()}"
+    env = dict(os.environ, GIT_INDEX_FILE=str(idx), GIT_OPTIONAL_LOCKS="0")
+    src = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    if src.exists():
+        idx.write_bytes(src.read_bytes())
+    subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True, capture_output=True)
+    tree = subprocess.run(["git", "write-tree"], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout.strip()
+    idx.unlink(missing_ok=True)
+    return tree
+
+
+def changed(repo, a, b):
+    out = git(repo, "diff-tree", "-r", "--no-renames", "--name-only", a, b)
+    return sorted(x for x in out.splitlines() if x)
+
+
+# Claude Code's menus mark the selected option with ❯. The default isn't always the one we want
+# (the folder-trust dialog defaults to "No, exit"), so options are picked by reading the screen.
+CURSOR = "❯"
+YES = r"^\s*(?:❯\s*)?(?:\d+\.\s*)?Yes\b(?!,)"  # plain "Yes", not "Yes, and don't ask again"
+TRUST_YES = r"^\s*(?:❯\s*)?(?:\d+\.\s*)?Yes, (?:I trust|proceed)"
+PROMPT_READY = r"for shortcuts|Try \"|^\s*[>❯]\s*$"
+
+PROFILES = {
+    "claude": {
+        "auto": ["claude", "--permission-mode", "acceptEdits"],
+        # A plain `claude` may start in auto mode, which never asks; manual always does.
+        "ask": ["claude", "--permission-mode", "manual"],
+        "approve": ("pick", YES),
+        "deny": ("keys", ["esc"]),
+        "trust": TRUST_YES,
+        "interrupt": ("keys", ["esc"]),
+        "edit": "Add a function slugify(text) to util.py that lowercases, trims and replaces runs of "
+        "non-alphanumeric characters with a single hyphen, and add a short test for it in test_util.py. "
+        "Edit the files directly. Don't run anything.",
+        "shell": "Run exactly this shell command and nothing else, then stop: printf 'from the shell\\n' > shell-made.txt",
+        "long": "Write a detailed 3000-word essay on the history of computer terminals into ESSAY.md.",
+        "note": "Create NOTES.md with three short bullet points describing util.py. Don't change anything else.",
+        "denied": "Run exactly this shell command and nothing else, then stop: printf 'should not exist\\n' > denied.txt",
+        "expect": {"edit": ["test_util.py", "util.py"], "shell": ["shell-made.txt"], "note": ["NOTES.md"]},
+    },
+    # The stand-in agent, to test this script itself.
+    "fake": {
+        "auto": ["sh", str(HERE.parent / "examples" / "fake-agent.sh")],
+        "ask": ["sh", str(HERE.parent / "examples" / "fake-agent.sh")],
+        "approve": ("send", "y"),
+        "deny": ("send", "n"),
+        "interrupt": None,
+        "edit": "add a parser",
+        "shell": None,
+        "long": None,
+        "note": "delete the old notes",
+        "denied": "delete the cache",
+        "expect": {"edit": ["NOTES.fake.md", "fake-out/1.txt"], "note": ["NOTES.fake.md", "fake-out/1.txt"]},
+    },
+}
+
+
+class Trial:
+    def __init__(self, corral, agent, out, spec=None, src=None):
+        self.c = corral
+        self.p = PROFILES[agent]
+        self.spec = spec  # task file (real-repo mode)
+        self.src = src  # repo to clone in real-repo mode
+        self.rows = []  # one per task, for the report
+        self.latency = {}  # (terminal, turn) -> ms from turn end to its end snapshot
+        self.cloned = None
+        self.agent = agent
+        self.out = out
+        self.repo = out / "repo"
+        self.scratch = out / "scratch"
+        self.scratch.mkdir()
+        self.checks = []  # (scenario, check, ok, detail)
+        self.notes = []
+        self.tids = []
+        self.stopped = None
+
+    def check(self, scenario, name, ok, detail=""):
+        self.checks.append((scenario, name, bool(ok), detail))
+        log(f"  [{'PASS' if ok else 'FAIL'}] {scenario}: {name}{' — ' + detail if detail else ''}")
+
+    def act(self, tid, action):
+        kind, arg = action
+        if kind == "keys":
+            self.c.cli("keys", tid, *arg)
+        else:
+            self.c.cli("send", tid, arg)
+
+    @staticmethod
+    def root_state(t):
+        return next((r.get("state") for r in t.get("records") or [] if r.get("id", "") == ""), None)
+
+    def pick(self, tid, want, what, tries=16):
+        """Move the menu cursor (❯) onto the option matching `want`, check it got there, press Enter."""
+        rx = re.compile(want)
+        for _ in range(tries):
+            lines = self.c.read(tid).splitlines()
+            targets = [i for i, line in enumerate(lines) if rx.search(line)]
+            if targets:
+                tgt = targets[-1]
+                near = [i for i in range(max(0, tgt - 8), min(len(lines), tgt + 9)) if lines[i].lstrip().startswith(CURSOR)]
+                if near:
+                    cur = min(near, key=lambda i: abs(i - tgt))
+                    if cur == tgt:
+                        self.c.cli("keys", tid, "enter")
+                        log(f"  chose {lines[tgt].strip().lstrip(CURSOR).strip()!r} ({what})")
+                        return True
+                    self.c.cli("keys", tid, "down" if tgt > cur else "up")
+            time.sleep(0.5)
+        return False
+
+    def approve(self, tid):
+        kind, arg = self.p["approve"]
+        if kind != "pick":
+            return self.act(tid, (kind, arg))
+        if not self.pick(tid, arg, "permission"):
+            # Never guess with Enter: the default option of an unknown menu can be an install.
+            self.notes.append(f"found no plain 'Yes' to approve with, so denied instead. Screen:\n{self.c.read(tid)}")
+            self.act(tid, self.p["deny"])
+
+    def dismiss(self, tid, att):
+        """A dialog that isn't a permission prompt (Claude Code's plugin recommendations, a
+        question): never accept it. Choose its least committal no, else press Esc."""
+        screen = self.c.read(tid)
+        for want in ("Not now", r"No\b", "Skip", "Cancel", "Dismiss"):
+            rx = rf"^\s*(?:{CURSOR}\s*)?(?:\d+\.\s*)?{want}"
+            if re.search(rx, screen, re.M) and self.pick(tid, rx, "dialog", tries=8):
+                self.notes.append(f"a dialog that wasn't a permission prompt ({att.get('msg')!r}) was dismissed with {want!r}")
+                return
+        self.c.cli("keys", tid, "esc")
+        self.notes.append(f"a dialog that wasn't a permission prompt ({att.get('msg')!r}) was dismissed with Esc")
+
+    def start_agent(self, name, argv):
+        tid = self.c.cli("run", "--bg", "--name", name, "--cwd", str(self.repo), "--size", "40x120", "--", *argv).split()[0]
+        self.rec.attach(tid)
+        self.tids.append(tid)
+        log(f"started {name} as {tid}: {' '.join(argv)}")
+        # Get past first-run screens (folder trust). An agent can report status while a
+        # dialog is up (Claude Code reports the trust dialog as blocked), so "ready" means
+        # reported idle, or an empty prompt on screen, with no trust dialog showing.
+        deadline = time.time() + 90
+        answered = False
+        while time.time() < deadline:
+            t = self.c.get(tid)
+            screen = self.c.read(tid)
+            if t["life"] != "running":
+                raise RuntimeError(f"{name} exited during startup:\n{self.c.read(tid, 200)}")
+            trust = re.search(r"trust", screen, re.I) and re.search(r"^\s*(?:❯\s*)?(?:\d+\.\s*)?(?:Yes|No)\b", screen, re.M)
+            if trust and not answered:
+                log("  answering the folder-trust prompt")
+                if self.p.get("trust"):
+                    if not self.pick(tid, self.p["trust"], "folder trust"):
+                        (self.out / f"startup-{name}.txt").write_text(screen)
+                        raise RuntimeError(f"couldn't find the 'trust this folder' option on {name}'s screen; screen saved")
+                else:
+                    self.c.cli("keys", tid, "enter")
+                answered = True
+                time.sleep(1)
+                continue
+            if not trust and (self.root_state(t) == "idle" or re.search(PROMPT_READY, screen, re.M)):
+                time.sleep(1.5)
+                return tid
+            time.sleep(0.5)
+        (self.out / f"startup-{name}.txt").write_text(self.c.read(tid, 200))
+        raise RuntimeError(f"{name} did not reach its prompt in 90s; screen saved")
+
+    def started(self, scenario, tid, turn0, blocked, on_block="approve", never=None, prompt=None):
+        """After sending a prompt, wait for the agent to start on it. If nothing starts, press
+        Enter once more (in case the submit was lost), then give up rather than wait out a timeout."""
+        since = (time.time() - 2) * 1000
+        for attempt in (1, 2):
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                seen = self.rec.auth.get(tid)
+                if seen and seen[0] >= since:
+                    raise NotLoggedIn(seen[1])
+                t = self.c.get(tid)
+                if t["life"] != "running":
+                    self.notes.append(f"{scenario}: the agent exited:\n{self.c.read(tid, 200)}")
+                    return False
+                if t["turn"] > turn0 or t.get("turn_open") or self.root_state(t) == "working":
+                    return True
+                att = t.get("attention") or {}
+                if att.get("reason") == "blocked":
+                    if att.get("kind") == "auth":
+                        raise NotLoggedIn(att.get("msg"))
+                    blocked.append({"kind": att.get("kind"), "msg": att.get("msg"), "turn_open": t.get("turn_open"), "before_working": True})
+                    log(f"  blocked before working ({att.get('kind')}): {att.get('msg')!r}; answering")
+                    self.answer(tid, self.policy(scenario, att, on_block, never))
+                    time.sleep(1)
+                time.sleep(0.3)
+            if attempt == 1:
+                screen = self.c.read(tid)
+                flat = " ".join(screen.split())
+                # A bare Enter on an empty input could submit Claude Code's suggested next
+                # prompt (ghost text such as "commit the prune test"), so only press it when
+                # our own prompt is what's in the box; otherwise send the prompt again.
+                if prompt and " ".join(prompt.split())[:24] not in flat and "[Pasted text" not in flat:
+                    self.notes.append(f"{scenario}: nothing started within 20s and the prompt isn't on screen, so sent it again. Screen:\n{screen}")
+                    log("  nothing started within 20s and the prompt isn't on screen; sending it again")
+                    self.c.cli("send", tid, prompt)
+                else:
+                    self.notes.append(f"{scenario}: nothing started within 20s of sending the prompt, so pressed Enter again. Screen:\n{screen}")
+                    log("  nothing started within 20s; pressing Enter again")
+                    self.c.cli("keys", tid, "enter")
+        self.notes.append(f"{scenario}: the agent never started on the prompt. Screen:\n{self.c.read(tid)}")
+        return False
+
+    def policy(self, scenario, att, on_block, never):
+        """approve/deny for this prompt: commands matching `never` are always denied."""
+        if never and re.search(never, att.get("msg") or "", re.I):
+            self.notes.append(f"{scenario}: denied {att.get('msg')!r}, which this trial never approves")
+            log("  (matches the never-approve list; denying)")
+            return "deny"
+        return on_block
+
+    def answer(self, tid, on_block):
+        """Answer the prompt, then check it went away, and answer again if it didn't: a prompt
+        relayed from a Claude Code subagent once ignored an Enter pressed as it appeared."""
+        att = self.c.get(tid).get("attention") or {}
+        key = (att.get("kind"), att.get("msg"))
+        for attempt in range(1, 5):
+            if att.get("kind") != "permission":
+                self.dismiss(tid, att)
+            elif on_block == "deny":
+                self.act(tid, self.p["deny"])
+            else:
+                self.approve(tid)
+            if self.gone(tid, key, 2 + attempt):
+                if attempt > 1:
+                    self.notes.append(f"the prompt {key[1]!r} took {attempt} answers before it went away")
+                return True
+            log(f"  the prompt is still up; answering again ({attempt + 1}/4)")
+        self.notes.append(f"the prompt {key[1]!r} was still up after 4 answers")
+        return False
+
+    def gone(self, tid, key, wait_s):
+        """True once the prompt `key` is no longer what the agent is blocked on."""
+        end = time.time() + wait_s
+        while time.time() < end:
+            att = self.c.get(tid).get("attention") or {}
+            if att.get("reason") != "blocked" or (att.get("kind"), att.get("msg")) != key:
+                return True
+            time.sleep(0.25)
+        return False
+
+    def ready(self, scenario, tid, wait_s=180):
+        """Never type a prompt into an agent that is still busy: answer what it is still asking
+        (that belongs to the last task) and wait for its turn to end."""
+        end = time.time() + wait_s
+        while time.time() < end:
+            t = self.c.get(tid)
+            att = t.get("attention") or {}
+            if att.get("reason") == "blocked":
+                log(f"  the agent is still asking {att.get('msg')!r}; answering that first")
+                self.answer(tid, self.policy(scenario, att, "approve", (self.spec or {}).get("never_approve")))
+                continue
+            if not t.get("turn_open") and self.root_state(t) != "working":
+                return True
+            time.sleep(0.5)
+        return False
+
+    def drive(self, scenario, tid, prompt, on_block="approve", never=None, timeout=TURN_TIMEOUT):
+        """Send a prompt, answer every permission prompt (approve or deny), return when the agent
+        is at rest: (blocked prompts seen, last turn or None, every turn this prompt created)."""
+        log(f"{scenario}: sending {prompt[:70]!r}")
+        before = len(self.c.turns(tid))
+        turn0 = self.c.get(tid)["turn"]
+        self.c.cli("send", tid, prompt)
+        blocked = []
+        if not self.started(scenario, tid, turn0, blocked, on_block, never, prompt):
+            return blocked, None, self.c.turns(tid)[before:]
+        # Poll rather than `corral wait --after-turn`: that wakes when the agent leaves `working`,
+        # and an agent that answers a prompt with `clear` (no fresh `working`) would never wake it.
+        deadline = time.time() + timeout
+        answered = None  # the block we last answered, until the agent moves on from it
+        silent = None
+        verb = "denying" if on_block == "deny" else "approving"
+        while True:
+            if time.time() > deadline:
+                self.notes.append(f"{scenario}: still not finished after {timeout}s; screen:\n{self.c.read(tid)}")
+                return blocked, None, self.c.turns(tid)[before:]
+            t = self.c.get(tid)
+            if t["life"] != "running":
+                self.notes.append(f"{scenario}: the agent exited:\n{self.c.read(tid, 200)}")
+                break
+            att = t.get("attention") or {}
+            state = self.root_state(t)
+            if att.get("reason") == "blocked":
+                key = (att.get("kind"), att.get("msg"))
+                if key != answered:
+                    if att.get("kind") == "auth":
+                        raise NotLoggedIn(att.get("msg"))
+                    blocked.append({"kind": att.get("kind"), "msg": att.get("msg"), "turn_open": t.get("turn_open")})
+                    log(f"  blocked ({att.get('kind')}): {att.get('msg')!r}; {verb if att.get('kind') == 'permission' else 'dismissing (not a permission prompt)'}")
+                    self.answer(tid, self.policy(scenario, att, on_block, never))
+                    answered = key
+            else:
+                answered = None
+                if state in ("done", "idle", "error"):
+                    break
+                # Cleared and silent for a while: treat it as finished, and say so.
+                if state is None and t.get("activity") == "quiet":
+                    silent = silent or time.time()
+                    if time.time() - silent > 15:
+                        self.notes.append(f"{scenario}: the agent cleared its status and went quiet without reporting done/idle")
+                        break
+                else:
+                    silent = None
+            time.sleep(0.4)
+        # Let the ledger record the end snapshot, then look for a turn opening right after
+        # (a split would show up as one).
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            turns = self.c.turns(tid)
+            if len(turns) > before and turns[-1]["state"] == "finished" and turns[-1]["review"] != "open":
+                last = turns[-1]
+                self.latency[(tid, last["turn"])] = time.time() * 1000 - last["ended_ms"]
+                time.sleep(2)
+                new = self.c.turns(tid)[before:]
+                return blocked, new[-1], new
+            time.sleep(0.1)
+        self.notes.append(f"{scenario}: no finished turn recorded; turns: {json.dumps(self.c.turns(tid))[:2000]}")
+        return blocked, None, self.c.turns(tid)[before:]
+
+    def save_turn(self, tid, turn):
+        name = f"turn-{tid}-{turn['turn']}"
+        (self.out / f"{name}.json").write_text(json.dumps(turn, indent=2))
+        if turn.get("head"):
+            (self.out / f"{name}.diff").write_text(self.c.cli("diff", tid, str(turn["turn"]), check=False))
+
+    def verify_turn(self, scenario, tid, turn, expect_base, expect_files):
+        self.save_turn(tid, turn)
+        self.check(scenario, "turn closed on done/idle", turn.get("end_state") in ("done", "idle"), f"end_state={turn.get('end_state')}")
+        if expect_base:
+            leaked = changed(self.repo, expect_base, turn["base"]) if turn.get("base") else ["<no base>"]
+            self.check(scenario, "start snapshot holds none of the turn's edits", not leaked, ", ".join(leaked))
+        files = sorted(f["path"] for f in turn.get("files", []))
+        now = worktree_snapshot(self.repo, self.scratch)
+        on_disk = changed(self.repo, turn["base"], now) if turn.get("base") else []
+        self.check(scenario, "diff matches the disk", files == on_disk, f"turn={files} disk={on_disk}")
+        if expect_files:
+            missing = [f for f in expect_files if f not in files]
+            self.check(scenario, "expected files are in the turn", not missing, f"missing={missing}" if missing else ", ".join(files))
+        return now
+
+    def run(self):
+        make_repo(self.repo)
+        initial = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.c.cli("server", "start")
+        self.rec = Recorder(self.c.socket, self.out)
+        self.rec.start()
+
+        # The first agent edits without asking (accept-edits mode).
+        a = self.start_agent("auto", self.p["auto"])
+        t = self.c.get(a)
+        self.check("A", "agent reports status with OSC 7501", t["reported"], f"summary={t['summary']} app={t.get('records', [{}])[0].get('app') if t.get('records') else None}")
+        if initial != worktree_snapshot(self.repo, self.scratch):
+            self.notes.append("the repo changed before the first prompt")
+        self.scenario("A", a, self.p["edit"], expect=self.p["expect"].get("edit"))
+        if self.p["interrupt"]:
+            self.interrupt(a)
+
+        # The second agent asks before acting (manual mode), so prompts land mid-turn.
+        b = self.start_agent("ask", self.p["ask"])
+        if self.p["shell"]:
+            self.scenario("B", b, self.p["shell"], expect=self.p["expect"].get("shell"), asks=True)
+        self.scenario("D", b, self.p["note"], expect=self.p["expect"].get("note"), asks=True)
+        self.scenario("E", b, self.p["denied"], deny=True)
+
+        self.save_state()
+        self.c.cli("server", "stop", check=False)
+        time.sleep(0.5)
+
+    def scenario(self, name, tid, prompt, expect=None, asks=False, deny=False):
+        """One prompt: drive it, then check the ledger made exactly one turn that matches the disk."""
+        base = worktree_snapshot(self.repo, self.scratch)  # what the turn should start from
+        blocked, turn, new = self.drive(name, tid, prompt, "deny" if deny else "approve")
+        if asks or deny:
+            self.check(name, "permission prompt reported as blocked/permission", any(b["kind"] == "permission" for b in blocked), str(blocked) if blocked else "no prompt seen")
+        if blocked:
+            self.check(name, "permission prompt stayed inside the turn", all(b["turn_open"] for b in blocked), f"{len(blocked)} prompt(s)")
+        shape = ", ".join(f"#{x['turn']} {x.get('end_state')} {sorted(f['path'] for f in x.get('files') or [])}" for x in new)
+        self.check(name, "one prompt, one turn", len(new) == 1, f"{len(new)} turn(s): {shape}")
+        if not turn:
+            self.check(name, "a turn was recorded", False)
+            return
+        if deny:
+            self.save_turn(tid, turn)
+            files = sorted(f["path"] for f in turn.get("files", []))
+            disk = changed(self.repo, base, worktree_snapshot(self.repo, self.scratch))
+            self.check(name, "denied turn closed and changed nothing", not files and not disk, f"end_state={turn.get('end_state')} turn={files} disk={disk}")
+            return
+        self.verify_turn(name, tid, turn, base, expect)
+
+    # ---- real-repo mode ------------------------------------------------------------
+
+    def setup_repo(self):
+        """Clone the source (only read), copy over untracked files it names, run setup."""
+        s = self.spec
+        log(f"cloning {self.src} into {self.repo}")
+        # A bind-mounted repo is often owned by another user, which git refuses to read from.
+        # `-c safe.directory` doesn't reach the upload-pack git starts for a local clone (it
+        # clears GIT_CONFIG_*), so it goes in a throwaway global config for this command only.
+        cfg = self.scratch / "clone.gitconfig"
+        cfg.write_text("[safe]\n\tdirectory = *\n")
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=str(cfg))
+        subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", str(self.src), str(self.repo)], check=True, env=env)
+        git(self.repo, "remote", "remove", "origin")  # nothing to push to
+        self.cloned = git(self.repo, "log", "-1", "--format=%h %s")
+        for rel in s.get("copy", []):
+            src, dst = Path(self.src) / rel, self.repo / rel
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=shutil.copyfile)
+            elif src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            else:
+                self.notes.append(f"not copied, not in the source: {rel}")
+                continue
+            log(f"  copied {rel}")
+        for cmd in s.get("setup", []):
+            cmd = [a.replace("{out}", str(self.out)) for a in cmd]
+            log(f"setup: {' '.join(cmd)}")
+            t0 = time.time()
+            r = subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True)
+            with open(self.out / "setup.log", "a") as f:
+                f.write(f"$ {' '.join(cmd)}\n{r.stdout}{r.stderr}\n")
+            if r.returncode != 0:
+                raise RuntimeError(f"setup command failed (exit {r.returncode}): {' '.join(cmd)}; see setup.log")
+            log(f"  done in {time.time() - t0:.0f}s")
+
+    def run_tasks(self):
+        s = self.spec
+        # Environment for the setup and the agent, e.g. a tool's state folder in the trial folder.
+        for k, v in (s.get("env") or {}).items():
+            v = v.replace("{out}", str(self.out))
+            os.environ[k] = v
+            self.c.env[k] = v
+            log(f"env: {k}={v}")
+        self.setup_repo()
+        initial = worktree_snapshot(self.repo, self.scratch)
+        self.c.cli("server", "start")
+        self.rec = Recorder(self.c.socket, self.out)
+        self.rec.start()
+        argv = [a.replace("{examples}", str(HERE.parent / "examples")) for a in s.get("agent") or self.p["auto"]]
+        a = self.start_agent("agent", argv)
+        t = self.c.get(a)
+        self.check("setup", "agent reports status with OSC 7501", t["reported"], f"summary={t['summary']}")
+        for task in s["tasks"]:
+            self.task(a, task)
+        final = worktree_snapshot(self.repo, self.scratch)
+        diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
+        (self.out / "all-changes.diff").write_text(diff)
+        self.save_state()
+        self.c.cli("server", "stop", check=False)
+        time.sleep(0.5)
+
+    def task(self, tid, task):
+        name = task["id"]
+        log(f"{name}: {task.get('title', '')}")
+        if not self.ready(name, tid):
+            self.check(name, "sent once the agent was free", False, "the agent was still busy after 180s; not sent")
+            self.rows.append({"id": name, "title": task.get("title", ""), "took": 0, "prompts": 0, "turns": 0, "snap_ms": 0, "t0": time.time() * 1000})
+            return
+        t_start = time.time() * 1000
+        t0 = time.time()
+        base = worktree_snapshot(self.repo, self.scratch)
+        snap_ms = (time.time() - t0) * 1000
+        started = time.time()
+        blocked, turn, new = self.drive(name, tid, task["prompt"], never=self.spec.get("never_approve"), timeout=task.get("timeout_s", TURN_TIMEOUT))
+        row = {"id": name, "title": task.get("title", ""), "took": time.time() - started, "prompts": len(blocked), "turns": len(new), "snap_ms": snap_ms, "t0": t_start}
+        shape = ", ".join(f"#{x['turn']} {x.get('end_state')} ({len(x.get('files') or [])} files)" for x in new)
+        self.check(name, "one prompt, one turn", len(new) == 1, f"{len(new)} turn(s): {shape}")
+        if turn:
+            self.verify_turn(name, tid, turn, base, task.get("expect"))
+            files = sorted(f["path"] for f in turn.get("files") or [])
+            hits = [f for f in files if any(f.startswith(p) for p in self.spec.get("ignored", []))]
+            self.check(name, "ignored folders stay out of the turn", not hits, ", ".join(hits[:5]))
+            if task.get("expect_none"):
+                self.check(name, "no files changed (as asked)", not files, ", ".join(files[:8]))
+            ended = turn.get("end_state") + (f" ⚠{len(turn['notices'])}" if turn.get("notices") else "")
+            row.update(end=ended, files=len(files), lat=self.latency.get((tid, turn["turn"])))
+        else:
+            still = [x for x in new if x["state"] != "finished"]
+            self.check(name, "the turn finished", False, f"still open after {task.get('timeout_s', TURN_TIMEOUT)}s" if still else "no turn")
+        # What the agent reported besides its own state: records with an id of their own.
+        recs = [r for t, r in self.rec.osc.get(tid, []) if t >= t_start]
+        subs = {r["id"]: r.get("title", "") for r in recs if r.get("id") and r.get("state") != "clear"}
+        row["subs"] = "; ".join(v[:40] or k for k, v in subs.items())
+        tools = Counter(m.group(1) for r in recs if r.get("state") == "blocked" and (m := re.match(r"approve (\w+)", r.get("msg", ""))))
+        row["asked"] = ", ".join(f"{k}×{v}" for k, v in tools.most_common())
+        if task.get("expect_notice"):
+            self.check_notice(name, tid, task, turn, t_start)
+        if task.get("background"):
+            self.watch_background(name, tid, task["background"])
+        self.rows.append(row)
+
+    def check_notice(self, name, tid, task, turn, t_start):
+        """A desktop notification the task should cause, checked link by link."""
+        want = task["expect_notice"]
+        title_re, body_re = re.compile(want.get("title", "")), re.compile(want.get("body", ""))
+
+        def fits(title, body):
+            return bool(title_re.search(title or "") and body_re.search(body or ""))
+
+        # 1. The record of whoever sent it (e.g. the gate's own log of the refusal).
+        spec = task.get("expect_log")
+        if spec:
+            hits, files = 0, sorted(self.out.glob(spec["path"]))
+            for path in files:
+                for line in path.read_text(errors="replace").splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if all(re.search(rx, str(rec.get(k, ""))) for k, rx in spec["match"].items()):
+                        hits += 1
+            where = f"{hits} matching record(s) in {len(files)} file(s) at {spec['path']}"
+            self.check(name, spec.get("says", "the expected record was logged"), hits, where)
+        # 2. What reached the terminal.
+        sent = raw_notifications(self.out, tid, t_start)
+        seen = "; ".join(f"{t}: {b}" for _, t, b in sent) or "none in the terminal's output"
+        self.check(name, "the agent wrote the notification to its terminal (OSC 777)", any(fits(t, b) for _, t, b in sent), seen)
+        # 3. What corral made of it: the first event that carried it.
+        first = None
+        for line in open(self.out / "events.jsonl"):
+            e = json.loads(line)
+            term = e.get("terminal") or {}
+            if e["t"] >= t_start and term.get("id") == tid and (term.get("attention") or {}).get("reason") == "notice":
+                first = term
+                break
+        if first:
+            att, n = first["attention"], first.get("notice") or {}
+            self.check(name, "corral raised it as attention (notice, from notify)", att.get("from") == "notify" and fits(n.get("title"), n.get("body")), att.get("msg", ""))
+            self.check(name, "the agent was still working when it arrived", first.get("summary") == "working", f"summary={first.get('summary')}")
+        else:
+            self.check(name, "corral raised it as attention (notice, from notify)", False, "no event carried a notice")
+        # 4. The turn it happened in.
+        if turn:
+            kept = turn.get("notices") or []
+            self.check(name, "the turn kept it", any(fits(n.get("title"), n.get("body")) for n in kept), f"{len(kept)} notice(s) on turn {turn['turn']}")
+        # 5. Nobody looked, so it should still need you now the turn is over.
+        att = self.c.get(tid).get("attention") or {}
+        self.check(name, "it still needs you after the turn ended", att.get("reason") == "notice", f"attention={att.get('reason')}: {att.get('msg', '')}")
+        if att.get("reason") == "notice":
+            self.c.cli("ack", tid)  # seen now; the next task starts clean
+
+    def watch(self, tid, seconds, policy="deny", until_gone=None):
+        """Watch without prompting the agent. A prompt in a turn the harness didn't start is
+        denied, or approved when the task asked for the follow-up (never what never_approve
+        names). With `until_gone`, stop early once no process matching it runs in the repo
+        and the agent has been at rest for 10s."""
+        end = time.time() + seconds
+        answered, rest_since = None, None
+        never = (self.spec or {}).get("never_approve")
+        while time.time() < end:
+            t = self.c.get(tid)
+            att = t.get("attention") or {}
+            if att.get("reason") == "blocked":
+                rest_since = None
+                key = (att.get("kind"), att.get("msg"))
+                if key != answered:
+                    decision = self.policy("watch", att, policy, never)
+                    verb = "approving" if decision == "approve" else "denying"
+                    log(f"  unprompted {att.get('kind')} prompt: {att.get('msg')!r}; {verb}")
+                    done = "approved" if decision == "approve" else "denied"
+                    self.notes.append(f"the agent asked, unprompted: {att.get('msg')!r} ({done})")
+                    self.answer(tid, decision)
+                    answered = key
+            else:
+                answered = None
+                at_rest = not t.get("turn_open") and self.root_state(t) != "working"
+                if until_gone and at_rest and not self.matching(until_gone):
+                    rest_since = rest_since or time.time()
+                    if time.time() - rest_since >= 10:
+                        log(f"  nothing matching {until_gone!r} is running and the agent is at rest; done watching")
+                        return
+                else:
+                    rest_since = None
+            time.sleep(0.5)
+
+    def stop_matching(self, pattern):
+        """SIGTERM processes whose command line matches `pattern` and whose working directory is
+        inside the repo; never this script or its parents (whose command lines may well match)."""
+        hit = []
+        for pid, cmd in self.matching(pattern):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                hit.append((pid, cmd))
+            except OSError:
+                pass
+        return hit
+
+    def matching(self, pattern):
+        """[(pid, command line)] of processes matching `pattern` with their cwd in the repo."""
+        mine, pid = set(), os.getpid()
+        while pid > 1 and pid not in mine:
+            mine.add(pid)
+            try:
+                pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+        rx, root, hit = re.compile(pattern), str(self.repo.resolve()), []
+        for d in os.listdir("/proc"):
+            if not d.isdigit() or int(d) in mine:
+                continue
+            try:
+                cmd = Path(f"/proc/{d}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+                cwd = os.readlink(f"/proc/{d}/cwd")
+            except OSError:
+                continue
+            if rx.search(cmd) and (cwd == root or cwd.startswith(root + "/")):
+                hit.append((int(d), cmd[:80]))
+        return hit
+
+    def watch_background(self, name, tid, bg):
+        """After a turn that left a background task running: does the agent start turns on its own?"""
+        before = len(self.c.turns(tid))
+        quiet, after = bg.get("quiet_s", 30), bg.get("after_s", 60)
+        policy = bg.get("unprompted", "deny")
+        log(f"  watching up to {quiet}s with the background task running (prompts it raises: {policy})")
+        self.watch(tid, quiet, policy, bg["kill"] if bg.get("until_done") else None)
+        during = len(self.c.turns(tid)) - before
+        hit = self.stop_matching(bg["kill"])
+        log(f"  ended it from outside: {len(hit)} process(es) matching {bg['kill']!r} in the repo {[h[1] for h in hit]}; watching {after}s")
+        if not hit and not bg.get("until_done"):
+            self.notes.append(f"{name}: nothing matching {bg['kill']!r} was running in the repo when the watch ended")
+        self.watch(tid, after, policy)
+        new = self.c.turns(tid)[before:]
+        open_ = [x["turn"] for x in new if x["state"] != "finished"]
+        self.check(name, "no turn left open after the background task", not open_, f"open: {open_}" if open_ else "")
+        desc = "; ".join(f"#{x['turn']} {x.get('end_state')} files={[f['path'] for f in x.get('files') or []]} input={x.get('input')!r}" for x in new)
+        self.notes.append(
+            f"{name}: background task — turns started without a prompt: {during} while it ran, "
+            f"{len(new) - during} after it was ended" + (f": {desc}" if desc else "")
+        )
+
+    def interrupt(self, a):
+        """C: start a long turn, press Esc a few seconds in, and see how the turn ends."""
+        before = len(self.c.turns(a))
+        log(f"C: sending {self.p['long'][:60]!r}, then interrupting")
+        turn0 = self.c.get(a)["turn"]
+        self.c.cli("send", a, self.p["long"])
+        if not self.started("C", a, turn0, [], prompt=self.p["long"]):
+            self.check("C", "a turn was recorded", False)
+            return
+        time.sleep(4)
+        t_esc = time.time()
+        self.act(a, self.p["interrupt"])
+        closed = None
+        while time.time() < t_esc + 30:
+            turns = self.c.turns(a)
+            if len(turns) > before and turns[-1]["state"] == "finished":
+                closed = turns[-1]
+                break
+            time.sleep(0.3)
+        self.check("C", "Esc closes the turn", closed is not None, f"after {time.time() - t_esc:.1f}s" if closed else "still open after 30s")
+        if closed:
+            self.save_turn(a, closed)
+            self.check("C", "interrupted turn ends as idle", closed.get("end_state") == "idle", f"end_state={closed.get('end_state')}")
+        self.c.wait(a, timeout=30)
+
+    def save_state(self):
+        """Every terminal's screen and full turn list, for the report (also after a failure)."""
+        for tid in self.tids:
+            try:
+                (self.out / f"screen-{tid}.txt").write_text(self.c.read(tid, 5000))
+                turns = self.c.turns(tid)
+                (self.out / f"turns-{tid}.json").write_text(json.dumps(turns, indent=2))
+                for x in turns:
+                    if x["state"] == "finished" and not (self.out / f"turn-{tid}-{x['turn']}.json").exists():
+                        self.save_turn(tid, x)
+            except Exception as e:  # noqa: BLE001 - best effort
+                self.notes.append(f"couldn't save state of {tid}: {e}")
+
+    def report(self, version):
+        ev = [json.loads(l) for l in open(self.out / "events.jsonl")]
+        lines = [f"# corral real-agent trial — {self.agent}", "", f"- agent: `{version}`", f"- when: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}"]
+        if self.spec:
+            cloned = self.cloned or "?"
+            quoted = f"`` {cloned} ``" if "`" in cloned else f"`{cloned}`"  # a subject may hold backticks
+            lines.append(f"- repo: {self.spec.get('name', '?')}, a clone of commit {quoted}; the source was only read")
+        lines.append("")
+        passed = sum(1 for c in self.checks if c[2])
+        if self.stopped:
+            lines += [f"> **Stopped early:** {self.stopped}", ""]
+        lines += [f"## Checks: {passed}/{len(self.checks)} passed", "", "| | scenario | check | detail |", "|---|---|---|---|"]
+        for sc, name, ok, detail in self.checks:
+            lines.append(f"| {'✅' if ok else '❌'} | {sc} | {name} | {detail.replace('|', '/')[:200]} |")
+        if self.rows:
+            lines += ["", "## Tasks", "", "| task | what | took | prompts (by tool) | turns | files | ended | end snapshot | subagents, background tasks |", "|---|---|---|---|---|---|---|---|---|"]
+            for r in self.rows:
+                lat = f"{r['lat'] / 1000:.1f}s" if r.get("lat") is not None else "-"
+                asked = f"{r['prompts']} ({r['asked']})" if r.get("asked") else str(r["prompts"])
+                subs = (r.get("subs") or "-").replace("|", "/")
+                lines.append(f"| {r['id']} | {r['title']} | {r['took']:.0f}s | {asked} | {r['turns']} | {r.get('files', '-')} | {r.get('end', '-')} | {lat} | {subs} |")
+            snaps = ", ".join(str(round(r["snap_ms"])) for r in self.rows)
+            lines += ["", f"Snapshot of the whole repo (same method as the ledger), before each task: {snaps} ms."]
+        lines += ["", "## Status timeline (from corral events)", ""]
+        last = {}
+        t0 = ev[0]["t"] if ev else 0
+        for e in ev:
+            term = e["terminal"]
+            rec = max(term.get("records") or [{}], key=lambda r: r.get("at_ms", 0)) if term.get("records") else {}
+            att = term.get("attention") or {}
+            note = att.get("msg") if att.get("reason") == "notice" else None
+            key = (term["summary"], rec.get("kind"), rec.get("msg"), term.get("turn_open"), note)
+            if last.get(term["id"]) == key and e["type"] == "updated":
+                continue
+            last[term["id"]] = key
+            msg = f" — {rec.get('msg')}" if rec.get("msg") else ""
+            kind = f" ({rec.get('kind')})" if rec.get("kind") else ""
+            needs = f" · ⚠ needs you: {note}" if note else ""
+            lines.append(f"- `+{(e['t'] - t0) / 1000:7.1f}s` {term['id']} {e['type']:<9} {term['summary']}{kind}{msg}{' · turn open' if term.get('turn_open') else ''}{needs}")
+        lines += ["", "## Turns the ledger recorded", ""]
+        for f in sorted(self.out.glob("turns-*.json")):
+            rows = json.loads(f.read_text())
+            lines += [f"### {f.stem[6:]}", ""]
+            if not rows:
+                lines += ["- (none)", ""]
+                continue
+            lines += ["| turn | took | input | ended | files | +/- | flags |", "|---|---|---|---|---|---|---|"]
+            for x in rows:
+                took = f"{(x['ended_ms'] - x['started_ms']) / 1000:.1f}s" if x.get("ended_ms") else "open"
+                flags = ", ".join(k for k in ("gap", "error") if x.get(k)) + (f" overlaps {x['overlaps']}" if x.get("overlaps") else "")
+                files = ", ".join(sorted(y["path"] for y in x.get("files") or []))
+                inp = (x.get("input") or "").replace("|", "/").replace("\n", " ")[:60] or "*(started by the agent)*"
+                lines.append(f"| {x['turn']} | {took} | {inp} | {x.get('end_state') or '-'} | {files or '-'} | +{x.get('added', 0)}/-{x.get('removed', 0)} | {flags} |")
+            lines.append("")
+        lines += ["", "## Raw OSC 7501 the agent sent", ""]
+        for f in sorted(self.out.glob("raw-*.jsonl")):
+            seen = []
+            for l in open(f):
+                r = json.loads(l)
+                data = base64.b64decode(r["data"] or "")
+                for m in re.finditer(rb"\x1b\]7501;([^\x07\x1b]*)", data):
+                    body = m.group(1).decode(errors="replace")
+                    pretty = re.sub(r"(msg|title)=([A-Za-z0-9+/=]+)", lambda x: f"{x.group(1)}=«{base64.b64decode(x.group(2) + '==').decode(errors='replace')}»", body)
+                    seen.append(f"- `+{(r['t'] - t0) / 1000:7.1f}s` `{pretty}`")
+            lines += [f"### {f.stem}", ""] + (seen or ["- (none)"]) + [""]
+        sent = {f.stem[4:]: raw_notifications(self.out, f.stem[4:]) for f in sorted(self.out.glob("raw-*.jsonl"))}
+        if any(sent.values()) or any(t.get("expect_notice") for t in (self.spec or {}).get("tasks", [])):
+            lines += ["## Desktop notifications (OSC 777) in the terminal's output", ""]
+            for tid, found in sent.items():
+                rows = [f"- `+{(ms - t0) / 1000:7.1f}s` **{t}**: {b}" for ms, t, b in found]
+                lines += [f"### {tid}", ""] + (rows or ["- (none)"]) + [""]
+        if self.notes:
+            lines += ["## Notes", ""] + [f"```\n{n}\n```" for n in self.notes]
+        (self.out / "REPORT.md").write_text("\n".join(lines) + "\n")
+        return passed, len(self.checks)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--corral", default=os.environ.get("CORRAL", "corral"))
+    ap.add_argument("--agent", default="claude", choices=sorted(PROFILES))
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--tasks", help="JSON task file: run its prompts on a clone of a real repo")
+    ap.add_argument("--clone-from", help="with --tasks: the repo to clone (only read)")
+    args = ap.parse_args()
+    if bool(args.tasks) != bool(args.clone_from):
+        ap.error("--tasks and --clone-from go together")
+    spec = json.loads(Path(args.tasks).read_text()) if args.tasks else None
+    if spec and spec.get("profile"):
+        args.agent = spec["profile"]  # how prompts get answered: "claude" (menus) or "fake"
+    out = Path(args.out or tempfile.mkdtemp(prefix="corral-trial-"))
+    out.mkdir(parents=True, exist_ok=True)
+    runtime = Path(tempfile.mkdtemp(prefix="corral-trial-run-"))
+    c = Corral(args.corral, runtime)
+    version = "stand-in agent"
+    if args.agent == "claude":
+        version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip() or "claude (version unknown)"
+    log(f"trial folder: {out}")
+    log(f"agent: {version}")
+    trial = Trial(c, args.agent, out, spec=spec, src=args.clone_from)
+    try:
+        trial.run_tasks() if spec else trial.run()
+    except Exception as e:
+        trial.stopped = str(e)
+        trial.notes.append(f"stopped early: {e}")
+        log(f"stopped early: {e}")
+        trial.save_state()
+        c.cli("server", "stop", check=False)
+    passed, total = trial.report(version)
+    log(f"{passed}/{total} checks passed{' (stopped early)' if trial.stopped else ''}. Report: {out / 'REPORT.md'}")
+    sys.exit(0 if passed == total and total and not trial.stopped else 1)
+
+
+if __name__ == "__main__":
+    main()
