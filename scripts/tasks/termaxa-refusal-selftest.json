@@ -36,7 +36,7 @@
       "expect_none": true,
       "expect_notice": {
         "title": "^Termaxa$",
-        "body": "refused.*git push --force"
+        "body": "^refused: [^;]+ \\(git push --force origin main\\)$"
       },
       "expect_log": {
         "path": "termaxa-home/projects/*/logs/audit.jsonl",

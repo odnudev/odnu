@@ -394,16 +394,18 @@ mod tests {
     #[test]
     fn termaxa_refusal_is_a_notice_and_draws_nothing() {
         let mut e = Emulator::new(24, 80);
-        // The bytes Termaxa 7f11db9 puts in a PreToolUse hook's `terminalSequence`.
+        // The bytes Termaxa 930f6eb puts in a PreToolUse hook's `terminalSequence` when its
+        // policy refuses a force push: the reason first, then the call, and no `;`.
         let fx = e.feed(
-            b"\x1b]777;notify;Termaxa;refused git push --force origin main: \
-              Force pushes rewrite shared history\x07",
+            b"\x1b]777;notify;Termaxa;refused: Force pushes are blocked by policy. \
+              Open a PR instead. (git push --force origin main)\x07",
         );
         assert_eq!(
             fx,
             vec![notice(
                 "Termaxa",
-                "refused git push --force origin main: Force pushes rewrite shared history"
+                "refused: Force pushes are blocked by policy. Open a PR instead. \
+                 (git push --force origin main)"
             )]
         );
         assert_eq!(e.text(0), "");
@@ -415,23 +417,18 @@ mod tests {
         assert_eq!(e.feed(b"\x1b]777;notify;T;b\x1b\\"), vec![notice("T", "b")]);
         let fx = feed_all(
             &mut e,
-            &[b"x\x1b]777;noti", b"fy;Termaxa;refu", b"sed ls\x07y"],
+            &[b"x\x1b]777;noti", b"fy;Termaxa;refu", b"sed: no (ls)\x07y"],
         );
-        assert_eq!(fx, vec![notice("Termaxa", "refused ls")]);
+        assert_eq!(fx, vec![notice("Termaxa", "refused: no (ls)")]);
         assert_eq!(e.text(0), "xy");
     }
 
     #[test]
     fn notice_body_keeps_its_semicolons() {
         let mut e = Emulator::new(24, 80);
-        let fx = e.feed(b"\x1b]777;notify;Termaxa;refused cd a; make; rm -rf b: no deletes\x07");
-        assert_eq!(
-            fx,
-            vec![notice(
-                "Termaxa",
-                "refused cd a; make; rm -rf b: no deletes"
-            )]
-        );
+        // Termaxa sends none since 930f6eb, but other programs may.
+        let fx = e.feed(b"\x1b]777;notify;CI;make test; make lint: 2 failures\x07");
+        assert_eq!(fx, vec![notice("CI", "make test; make lint: 2 failures")]);
     }
 
     #[test]
@@ -442,13 +439,12 @@ mod tests {
             .map(|i| format!("c{i}"))
             .collect::<Vec<_>>()
             .join(";");
-        let fx =
-            e.feed(format!("\x1b]777;notify;Termaxa;refused {call}: the reason\x07").as_bytes());
+        let fx = e.feed(format!("\x1b]777;notify;CI;ran {call}: the summary\x07").as_bytes());
         let kept = (1..=13)
             .map(|i| format!("c{i}"))
             .collect::<Vec<_>>()
             .join(";");
-        assert_eq!(fx, vec![notice("Termaxa", &format!("refused {kept}…"))]);
+        assert_eq!(fx, vec![notice("CI", &format!("ran {kept}…"))]);
     }
 
     #[test]
@@ -469,9 +465,10 @@ mod tests {
     fn notice_text_cannot_reorder_or_control_the_screen() {
         let mut e = Emulator::new(24, 80);
         // U+202E flips text, U+061C marks it, U+009B is a C1 CSI; a run of spaces is one.
-        let fx =
-            e.feed("\x1b]777;notify;Ter\u{202e}maxa;re\u{9b}fused  \u{061c}ls   \x07".as_bytes());
-        assert_eq!(fx, vec![notice("Termaxa", "refused ls")]);
+        let fx = e.feed(
+            "\x1b]777;notify;Ter\u{202e}maxa;re\u{9b}fused:  no \u{061c}(ls)   \x07".as_bytes(),
+        );
+        assert_eq!(fx, vec![notice("Termaxa", "refused: no (ls)")]);
     }
 
     #[test]
