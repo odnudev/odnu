@@ -164,10 +164,10 @@ Claude Code, so a refusal shows up with no setup:
 ```text
 $ corral ls
 ID    NAME             STATUS       WHAT
-t2    claude           working!     Termaxa: refused git push --force origin main: Force pushes…
+t2    claude           working!     Termaxa: refused: Force pushes are blocked by policy. Open…
 ```
 
-The TUI flashes it in the footer (`⚠ claude t2 · Termaxa: refused …`) and marks the
+The TUI flashes it in the footer (`⚠ claude t2 · Termaxa: refused: …`) and marks the
 terminal until you look. Having the terminal on screen doesn't count, since you may
 be away. Switching to it (Ctrl-b a), typing into it, or `corral ack` does, and
 switching shows the refusal again first. `corral turns` and the review queue mark

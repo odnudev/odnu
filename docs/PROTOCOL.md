@@ -228,6 +228,8 @@ corral draws nothing for it. It becomes attention instead (feature `osc777-notif
 
 Termaxa sends one when it refuses a command under Claude Code: its PreToolUse hook
 answers with `terminalSequence` set to
-`ESC ] 777 ; notify ; Termaxa ; refused <command>: <reason> BEL`, and Claude Code
-writes it to the terminal. The agent goes on working, so this is the only sign of
-the refusal outside the agent's own screen.
+`ESC ] 777 ; notify ; Termaxa ; refused: <reason> (<command>) BEL`, and Claude Code
+writes it to the terminal. Since Termaxa 930f6eb the reason comes first and the text
+carries no `;` (Termaxa shows one as `,`), so the field limit above never cuts it.
+The agent goes on working, so this is the only sign of the refusal outside the
+agent's own screen.

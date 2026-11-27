@@ -917,7 +917,7 @@ const REFUSING_AGENT: &str = r#"printf '\033]7501;state=idle\033\\'
 read -r task
 printf '\033]7501;state=working\033\\working on %s\n' "$task"
 read -r step
-printf '\033]777;notify;Termaxa;refused git push --force origin main: Force pushes rewrite shared history\007'
+printf '\033]777;notify;Termaxa;refused: Force pushes are blocked by policy. Open a PR instead. (git push --force origin main)\007'
 read -r step
 printf '\033]7501;state=blocked:kind=permission\033\\Allow? '
 read -r answer
@@ -927,8 +927,8 @@ read -r step
 printf '\033]7501;state=done\033\\'
 sleep 60"#;
 
-const REFUSAL: &str =
-    "Termaxa: refused git push --force origin main: Force pushes rewrite shared history";
+const REFUSAL: &str = "Termaxa: refused: Force pushes are blocked by policy. Open a PR instead. \
+                       (git push --force origin main)";
 
 fn attention(s: &Server, id: &str) -> String {
     s.get(id)["attention"]["reason"]
@@ -974,7 +974,7 @@ fn a_refusal_notice_needs_attention_until_acked_and_stays_on_its_turn() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{said}");
     assert!(
-        said.contains("attention: working Termaxa: refused git push"),
+        said.contains("attention: working Termaxa: refused: Force pushes are blocked"),
         "{said}"
     );
 
@@ -989,7 +989,7 @@ fn a_refusal_notice_needs_attention_until_acked_and_stays_on_its_turn() {
     let ls = s.ok(&["ls"]);
     let row = ls.lines().find(|l| l.starts_with(&id)).unwrap();
     assert!(
-        row.contains("working!") && row.contains("Termaxa: refused git push"),
+        row.contains("working!") && row.contains("Termaxa: refused: Force pushes are blocked"),
         "{ls}"
     );
 
@@ -1013,7 +1013,7 @@ fn a_refusal_notice_needs_attention_until_acked_and_stays_on_its_turn() {
     assert_eq!(notices[0]["title"], "Termaxa");
     assert_eq!(
         notices[0]["body"],
-        "refused git push --force origin main: Force pushes rewrite shared history"
+        "refused: Force pushes are blocked by policy. Open a PR instead. (git push --force origin main)"
     );
     assert_eq!(attention(&s, &id), "notice");
     let listing = s.ok(&["turns", &id]);
@@ -1097,7 +1097,10 @@ fn the_tui_flashes_a_notice_and_acks_it_only_once_you_look() {
         (!text.contains("⚠ alpha")).then_some(text)
     });
     let text = s.ok(&["read", &tui]);
-    assert!(text.contains("Termaxa: refused git push"), "{text}");
+    assert!(
+        text.contains("Termaxa: refused: Force pushes are blocked"),
+        "{text}"
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         in_get(&a)["attention"]["reason"],
@@ -1131,7 +1134,8 @@ fn the_tui_flashes_a_notice_and_acks_it_only_once_you_look() {
     s.ok(&["send", &tui, "--no-enter", "v"]);
     s.eventually("review", Duration::from_secs(5), || {
         let text = s.ok(&["read", &tui]);
-        (!(text.contains("⚠1 ") && text.contains("⚠ Termaxa: refused git push"))).then_some(text)
+        (!(text.contains("⚠1 ") && text.contains("⚠ Termaxa: refused: Force pushes")))
+            .then_some(text)
     });
     let _ = s.cli(&["--session", "inner", "server", "stop"]);
 }
@@ -1179,7 +1183,7 @@ fn a_tui_started_after_a_refusal_shows_it_and_acks_it() {
     ]));
     s.eventually("the flash", Duration::from_secs(6), || {
         let text = s.ok(&["read", &tui]);
-        (!text.contains("Termaxa: refused git push")).then_some(text)
+        (!text.contains("Termaxa: refused: Force pushes are blocked")).then_some(text)
     });
     s.eventually("acked", Duration::from_secs(5), || {
         let t = in_get(&a);
@@ -1202,7 +1206,7 @@ fn a_notice_on_the_terminal_you_are_on_waits_until_you_type_or_pick_it() {
 read -r task
 printf '\033]7501;state=working\033\\working on %s\n' "$task"
 while read -r call; do
-  printf '\033]777;notify;Termaxa;refused %s: no\007' "$call"
+  printf '\033]777;notify;Termaxa;refused: not here. (%s)\007' "$call"
 done"#;
     let a = first_field(&inner(&[
         "run", "--bg", "--name", "alpha", "--", "sh", "-c", agent,
@@ -1229,7 +1233,7 @@ done"#;
     inner(&["send", &a, "git push"]);
     s.eventually("the flash", Duration::from_secs(5), || {
         let text = s.ok(&["read", &tui]);
-        (!text.contains("Termaxa: refused git push: no")).then_some(text)
+        (!text.contains("Termaxa: refused: not here. (git push)")).then_some(text)
     });
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(
@@ -1249,7 +1253,7 @@ done"#;
     inner(&["send", &a, "again"]);
     s.eventually("a second notice", Duration::from_secs(5), || {
         let t = in_get(&a);
-        (t["attention"]["msg"] != "Termaxa: refused xagain: no").then(|| t.to_string())
+        (t["attention"]["msg"] != "Termaxa: refused: not here. (xagain)").then(|| t.to_string())
     });
     s.ok(&["keys", &tui, "ctrl-b"]);
     s.ok(&["send", &tui, "--no-enter", "a"]);

@@ -214,7 +214,7 @@ pub struct Attention {
 }
 
 /// A desktop notification a program sent (OSC 777 `notify`), such as Termaxa's
-/// "refused <call>: <reason>".
+/// "refused: <reason> (<call>)".
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct NoticeInfo {
     pub title: String,
