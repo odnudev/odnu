@@ -119,6 +119,13 @@ feeds the server a terminal for it (feature `wrap`):
 - `terminal.restart` is refused. `terminal.kill` signals the program's session.
 - If the connection closes without `wrap.exit`, the program has lost its terminal.
   The terminal exits with signal `Hangup`, and an open turn closes.
+- The server never answers the program's queries (`CSI c`, DSR, the OSC 7501
+  probe): the terminal it runs in does. That terminal may not know OSC 7501, so the
+  wrapper answers the probe itself, in order with the terminal's other answers.
+  `corral wrap` sends a `CSI c` in the probe's place and passes the terminal's
+  answer to that one back as the probe's.
+- `wrap.typed` may carry the terminal's answers as well as keys. Strings such as an
+  OSC or DCS answer are left out of the prompt it records.
 
 ### Turns
 

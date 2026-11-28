@@ -292,19 +292,33 @@ fn capture_input(buf: &mut String, bytes: &[u8]) {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.peek() {
+            '\x1b' => match chars.next() {
+                // Keys and short answers: up to the final byte.
                 Some('[') => {
-                    chars.next();
                     for n in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&n) {
                             break;
                         }
                     }
                 }
-                Some(_) => {
+                // A string (OSC, DCS, APC, PM, SOS), such as a terminal's answer to a
+                // colour query: up to BEL or ST.
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                // SS3: F1 to F4, and arrows in application mode.
+                Some('O') => {
                     chars.next();
                 }
-                None => {}
+                _ => {}
             },
             '\x7f' | '\x08' => {
                 buf.pop();
@@ -737,8 +751,13 @@ impl Core {
         }
         for fx in effects {
             match fx {
+                // A wrapped program's own terminal answers its queries, and corral
+                // wrap answers the status probe, so an answer from here would be a
+                // second one.
                 Effect::Reply(bytes) => {
-                    if let Some(tx) = &t.input {
+                    if !t.wrapped
+                        && let Some(tx) = &t.input
+                    {
                         let _ = tx.send(bytes);
                     }
                 }
@@ -2622,4 +2641,20 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     eprintln!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_input;
+
+    #[test]
+    fn typed_input_keeps_the_text_and_drops_keys_and_terminal_answers() {
+        let mut buf = String::new();
+        capture_input(
+            &mut buf,
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c\x1bP>|tmux 3.4\x1b\\\x1b]7501;?:states=idle\x07",
+        );
+        capture_input(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
+        assert_eq!(buf, "fix the bug\n");
+    }
 }

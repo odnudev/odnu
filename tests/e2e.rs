@@ -1535,3 +1535,107 @@ fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
     );
     let _ = s.cli(&["--session", "inner", "server", "stop"]);
 }
+
+/// The answers to `CSI c` and to the status probe in `data`, in order.
+fn answers(data: &[u8]) -> Vec<&'static str> {
+    let mut seen = Vec::new();
+    for (i, _) in data.iter().enumerate().filter(|(_, b)| **b == 0x1b) {
+        let rest = &data[i..];
+        if rest.starts_with(b"\x1b]7501;?") {
+            seen.push("probe");
+        } else if let Some(params) = rest.strip_prefix(b"\x1b[?") {
+            let n = params
+                .iter()
+                .position(|b| !matches!(b, b'0'..=b'9' | b';'))
+                .unwrap_or(params.len());
+            if params.get(n) == Some(&b'c') {
+                seen.push("csi c");
+            }
+        }
+    }
+    seen
+}
+
+/// Inside tmux, which doesn't know OSC 7501, a wrapped program asking the usual way
+/// gets the probe's answer from corral, in its place among tmux's own answers, and
+/// every answer exactly once. Skipped where tmux isn't installed.
+#[test]
+fn corral_wrap_answers_the_status_probe_in_order_inside_tmux() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("skipped: tmux isn't installed");
+        return;
+    }
+    let s = Server::start("");
+    let out = s.dir.join("answers");
+    // What Claude Code asks first: background colour, kitty keyboard, the status
+    // probe, each followed by CSI c.
+    let script = s.dir.join("ask.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import os, select, tty
+tty.setraw(0)
+os.write(1, b"\x1b]11;?\x07\x1b[c\x1b[?u\x1b[c\x1b]7501;?\x07\x1b[c")
+got = b""
+while select.select([0], [], [], 1.5)[0]:
+    got += os.read(0, 1024)
+open({out:?} + ".part", "wb").write(got)
+os.rename({out:?} + ".part", {out:?})
+"#,
+            out = out.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let socket = format!("corral-e2e-{}", rand_suffix());
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .args(["-L", &socket, "-f", "/dev/null"])
+            .args(args)
+            .env("CORRAL_RUNTIME_DIR", &s.dir)
+            .env("CORRAL_CONFIG", s.dir.join("config.toml"))
+            .env_remove("CORRAL_SOCKET")
+            .env_remove("CORRAL_TERMINAL_ID")
+            .env_remove("TMUX")
+            .output()
+            .unwrap()
+    };
+    let started = tmux(&[
+        "new-session",
+        "-d",
+        "-x",
+        "100",
+        "-y",
+        "30",
+        &format!("{BIN} wrap --name ask -- python3 {}", script.display()),
+    ]);
+    assert!(
+        started.status.success(),
+        "tmux: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let mut got = Vec::new();
+    s.eventually(
+        "the answers",
+        Duration::from_secs(15),
+        || match std::fs::read(&out) {
+            Ok(b) => {
+                got = b;
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        },
+    );
+    let _ = tmux(&["kill-server"]);
+    assert_eq!(
+        answers(&got),
+        ["csi c", "csi c", "probe", "csi c"],
+        "{:?}",
+        String::from_utf8_lossy(&got)
+    );
+    let list: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    assert!(
+        list.iter()
+            .any(|t| t["name"] == "ask" && t["wrapped"] == true),
+        "{list:?}"
+    );
+}
