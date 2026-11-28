@@ -95,6 +95,31 @@ These records use the OSC 7501 record model and the same text rules (no control
 characters, `msg` at most 2048 bytes, `title` at most 192). They follow the same
 lifetime rules: `working`, `blocked` and `idle` drop when the program exits.
 
+### Wrapping a program that runs elsewhere
+
+`corral wrap` runs a program in another terminal (tmux, herdr, a plain window) and
+feeds the server a terminal for it (feature `wrap`):
+
+| method | params | result |
+|---|---|---|
+| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?` | TerminalInfo with `wrapped: true` |
+| `wrap.started` | `id`, `pid` | `ok` |
+| `wrap.output` (notification) | `id`, `data` (base64): what the program wrote | |
+| `wrap.typed` (notification) | `id`, `data` (base64): what was typed in the outer terminal, kept for the next turn's prompt | |
+| `wrap.resize` | `id`, `rows`, `cols`: the outer terminal's size | `ok` |
+| `wrap.exit` | `id`, `code?`, `signal?` | `ok` |
+
+- The terminal gets the same emulator, status, attention and turns as one corral
+  runs.
+- Only the connection that opened it can feed it.
+- Input for the program, from `terminal.send`, `terminal.keys` or a TUI, arrives on
+  that connection as `wrap.input` notifications.
+- Its size is the outer terminal's: `terminal.resize` and `terminal.attach` sizes
+  leave it alone.
+- `terminal.restart` is refused. `terminal.kill` signals the program's session.
+- If the connection closes without `wrap.exit`, the program has lost its terminal.
+  The terminal exits with signal `Hangup`, and an open turn closes.
+
 ### Turns
 
 A turn runs from when the terminal's root status enters `working` until it is
@@ -162,6 +187,7 @@ TurnInfo:
 | `terminal.snapshot` | `id, rows, cols, snapshot` (base64), after a resize or when a viewer fell behind |
 | `event` | `seq, type, changes[], terminal` |
 | `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |
+| `wrap.input` | `id, data` (base64), to a `corral wrap` connection: input for its program |
 
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
 `changes` names what changed: `status`, `activity`, `attention`, `notice` (a
@@ -186,6 +212,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
 | `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
 | `created_ms`, `last_output_ms` | server clock |
+| `wrapped` | its program runs in another terminal through `corral wrap` (absent otherwise) |
 
 ## OSC 7501 inside terminals
 

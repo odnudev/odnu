@@ -8,6 +8,7 @@ mod status;
 mod supervise;
 mod term;
 mod tui;
+mod wrap;
 
 use clap::{Parser, Subcommand};
 
@@ -53,6 +54,24 @@ pub enum Cmd {
         #[arg(long)]
         no_ledger: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// Run a program in this terminal (a tmux or herdr pane, any window) and record
+    /// it like one of corral's own: status, attention, and its turns in the ledger.
+    /// Every byte passes through unchanged. If no server can be reached, or this is
+    /// already one of its terminals, the program just runs.
+    Wrap {
+        /// Its name in corral (default: the program's name).
+        #[arg(long)]
+        name: Option<String>,
+        /// key=value, repeatable.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Don't record its turns (snapshots and diffs).
+        #[arg(long)]
+        no_ledger: bool,
+        /// The program and its arguments, e.g. `-- claude`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
     },
     /// List terminals.

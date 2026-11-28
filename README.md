@@ -40,7 +40,7 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 6,600 lines of Rust plus about 2,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 7,200 lines of Rust plus about 2,500 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -133,6 +133,35 @@ Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 run took 175 ms. Snapshots run on a background thread, never under the server
 lock.
 
+## Alongside herdr, tmux, or any terminal
+
+Keep the multiplexer you use. `corral wrap` records an agent that runs in a tmux
+pane, a herdr pane or a plain window, with the same status, attention and review
+queue as corral's own terminals:
+
+```sh
+# in a tmux pane, a herdr pane, or any terminal
+corral wrap -- claude
+```
+
+- **Nothing changes on screen.** The agent gets a PTY of its own, and every byte
+  reaches your terminal unchanged.
+- **corral keeps a copy.** It holds the agent's screen and records its turns.
+  `corral ls` lists the agent, `corral turns` and the review queue show its turns,
+  and input from `corral send` or the TUI reaches it.
+- **Your terminal owns it.** The terminal it runs in decides its size, and corral
+  can't restart it.
+- **It never gets in the agent's way:**
+  - With no server to reach, the agent runs anyway, with a one-line note.
+  - Inside one of corral's own terminals, it runs directly, since that terminal
+    already records it.
+  - If the server goes away mid-run, the agent carries on.
+  - When the pane closes, the agent gets the hangup a terminal would give it. If the
+    wrapper itself is killed, corral records a hangup and closes the open turn.
+
+Tested in tmux: typing in the pane, `corral send`, resizing the window and closing
+the session all come through.
+
 ## Driving it from agents and scripts
 
 Every terminal gets `CORRAL_SOCKET` and `CORRAL_TERMINAL_ID`, so an agent
@@ -223,7 +252,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 49 unit tests and 24 end-to-end tests against a real server process:
+`cargo test` runs 49 unit tests and 27 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -236,6 +265,17 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 - **Inferred activity:** for silent programs, status only ever comes from output
   timing, and it never creates status records.
 - **External reports:** they raise attention, refuse control characters, and drop on exit.
+- **`corral wrap`:**
+  - The API feeds a terminal whose program runs elsewhere. Status comes from its
+    output, and what's typed becomes the turn's prompt.
+  - Input sent through corral comes back to the wrapper. The outer terminal decides
+    the size, and restart is refused.
+  - Only the opening connection may feed it, and a wrapper that vanishes means a
+    hangup that closes the open turn.
+  - The real wrapper, inside a terminal, records typed input and input sent through
+    corral as two turns with their files.
+  - It passes on the program's exit code, and it runs the program directly when it
+    can't record.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, and text that tries to reorder or
   control the screen. A notice is attention until acked, a permission prompt
@@ -381,6 +421,9 @@ repository, and other agents (Codex, Gemini CLI).
 - **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
+- **herdr:** `corral wrap` is tested in tmux, not yet in herdr. herdr detects agents
+  from process names and terminal output. A wrapped agent's output reaches herdr
+  unchanged, but its process is `corral`.
 - **Security:** access is the socket's permissions (0600 in a 0700 directory); there
   is no peer-credential check. The terminal parser buffers a whole OSC before
   dispatch, so a program can make it allocate.

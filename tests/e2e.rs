@@ -160,7 +160,11 @@ struct Rpc {
 
 impl Rpc {
     fn connect(s: &Server) -> Rpc {
-        let stream = UnixStream::connect(s.socket()).unwrap();
+        Rpc::connect_to(&s.socket())
+    }
+
+    fn connect_to(socket: &std::path::Path) -> Rpc {
+        let stream = UnixStream::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1261,5 +1265,273 @@ done"#;
         let t = in_get(&a);
         (!t["attention"].is_null()).then(|| t.to_string())
     });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+fn wrap_note(method: &str, id: &str, data: &[u8]) -> String {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(data);
+    json!({"jsonrpc": "2.0", "method": method, "params": {"id": id, "data": data}}).to_string()
+}
+
+fn decoded(note: &Value) -> String {
+    use base64::Engine;
+    let data = note["params"]["data"].as_str().unwrap();
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_wrap_api_feeds_a_terminal_whose_program_runs_elsewhere() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    let id = opened["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened["result"]["wrapped"], true);
+    w.call("wrap.started", json!({"id": id, "pid": 0}));
+
+    // The program reports, the person types a task in the other terminal, files change.
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=idle:app=fake\x1b\\> ",
+    ));
+    w.send_line(&wrap_note("wrap.typed", &id, b"fix the bug\r"));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    // Edit once the turn's start snapshot exists, as an agent does after reading.
+    s.eventually("the turn's start snapshot", Duration::from_secs(5), || {
+        let turns = s.turns(&[&id]);
+        (turns.first().is_none_or(|t| t["base"].is_null())).then(|| format!("{turns:?}"))
+    });
+    std::fs::write(repo.join("fix.txt"), "fixed\n").unwrap();
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=done:app=fake\x1b\\",
+    ));
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "fix the bug");
+    assert_eq!(paths(&turn), vec![("fix.txt".into(), "A".into())]);
+
+    // Input sent through corral goes back to the wrapper, for the program.
+    s.ok(&["send", &id, "--no-enter", "hello"]);
+    assert_eq!(decoded(&w.note("wrap.input")), "hello");
+
+    // The terminal it runs in decides its size: other clients can't change it.
+    let mut other = Rpc::connect(&s);
+    let r = other.call("terminal.resize", json!({"id": id, "rows": 10, "cols": 40}));
+    assert_eq!(
+        (r["result"]["rows"].clone(), r["result"]["cols"].clone()),
+        (json!(20), json!(90))
+    );
+    w.call("wrap.resize", json!({"id": id, "rows": 30, "cols": 100}));
+    assert_eq!(
+        (s.get(&id)["rows"].clone(), s.get(&id)["cols"].clone()),
+        (json!(30), json!(100))
+    );
+
+    // Only the wrapper feeds it, and it can't be restarted from here.
+    let r = other.call("wrap.output", json!({"id": id, "data": ""}));
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not wrapped by this connection"),
+        "{r}"
+    );
+    let out = s.cli(&["restart", &id]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("corral wrap"));
+
+    // A wrapper that disappears took the program's terminal: a hangup ends the turn.
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    s.eventually("second turn", Duration::from_secs(5), || {
+        (s.get(&id)["turn_open"] != true).then(|| s.get(&id).to_string())
+    });
+    drop(w);
+    s.eventually("hangup", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["life"] != "exited" || t["exit_signal"] != "Hangup").then(|| t.to_string())
+    });
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["end_state"], "exited");
+}
+
+#[test]
+fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    // The outer terminal stands in for a tmux or herdr pane.
+    let pane = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "pane",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--size",
+        "20x90",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "wrap",
+        "--name",
+        "agent",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let mut id = String::new();
+    s.eventually("the wrapped agent", Duration::from_secs(10), || {
+        let list: Vec<Value> = serde_json::from_str(&inner(&["ls", "--json"])).ok()?;
+        match list.iter().find(|t| t["name"] == "agent") {
+            Some(t) if t["summary"] == "idle" && t["wrapped"] == true => {
+                id = t["id"].as_str().unwrap().to_string();
+                None
+            }
+            other => Some(format!("{other:?}")),
+        }
+    });
+    assert_eq!(in_get(&id)["cwd"], repo.to_str().unwrap());
+    assert!(in_get(&id)["pid"].as_u64().unwrap() > 0);
+
+    // Typed in the pane: the agent works, the pane shows it, corral records the turn.
+    s.ok(&["send", &pane, "fix the bug"]);
+    let inner_turn = |n: usize| {
+        let mut last = Value::Null;
+        s.eventually("turn recorded", Duration::from_secs(10), || {
+            let turns: Vec<Value> =
+                serde_json::from_str(&inner(&["turns", "--json", &id])).unwrap();
+            match turns.get(n - 1) {
+                Some(t) if t["state"] == "finished" && t["review"] != "open" => {
+                    last = t.clone();
+                    None
+                }
+                other => Some(format!("{other:?}")),
+            }
+        });
+        last
+    };
+    let t1 = inner_turn(1);
+    assert_eq!(t1["input"], "fix the bug");
+    assert_eq!(
+        paths(&t1),
+        vec![
+            ("NOTES.fake.md".into(), "A".into()),
+            ("fake-out/1.txt".into(), "A".into())
+        ]
+    );
+    s.eventually("passthrough", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &pane]);
+        (!text.contains("Done: fix the bug")).then_some(text)
+    });
+
+    // Sent through corral instead: it reaches the agent in the pane.
+    inner(&["send", &id, "second task"]);
+    let t2 = inner_turn(2);
+    assert_eq!(t2["input"], "second task");
+
+    // Ctrl-D in the pane ends the agent; both sides see its exit code.
+    s.ok(&["keys", &pane, "ctrl-d"]);
+    s.eventually("exited", Duration::from_secs(10), || {
+        let (a, p) = (in_get(&id), s.get(&pane));
+        (a["life"] != "exited"
+            || a["exit_code"] != 0
+            || p["life"] != "exited"
+            || p["exit_code"] != 0)
+            .then(|| format!("{a} {p}"))
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+#[test]
+fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
+    let s = Server::start("");
+    let exited = |id: &str, code: i64| {
+        s.eventually("exit", Duration::from_secs(10), || {
+            let t = s.get(id);
+            (t["life"] != "exited" || t["exit_code"] != code).then(|| t.to_string())
+        });
+    };
+    // The program's exit code is the wrapper's, and corral records it too.
+    let pane = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "wrap",
+        "--name",
+        "three",
+        "--",
+        "sh",
+        "-c",
+        "exit 3",
+    ]));
+    exited(&pane, 3);
+    let list: Vec<Value> =
+        serde_json::from_str(&s.ok(&["--session", "inner", "ls", "--json"])).unwrap();
+    let three = list.iter().find(|t| t["name"] == "three").unwrap();
+    assert_eq!(
+        (three["life"].clone(), three["exit_code"].clone()),
+        (json!("exited"), json!(3))
+    );
+
+    // Inside one of corral's own terminals the server records it anyway: no second terminal.
+    let before = s.ok(&["ls"]).lines().count();
+    let pane = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        BIN,
+        "wrap",
+        "--",
+        "sh",
+        "-c",
+        "echo plain; exit 4",
+    ]));
+    exited(&pane, 4);
+    assert!(s.ok(&["read", &pane]).contains("plain"));
+    assert_eq!(
+        s.ok(&["ls"]).lines().count(),
+        before + 1,
+        "only the pane itself"
+    );
+
+    // No server can be reached: say so once, and run the program anyway.
+    let script = format!(
+        "CORRAL_RUNTIME_DIR=/proc/nope {BIN} --session nope wrap -- sh -c 'echo still runs; exit 5'"
+    );
+    let pane = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", &script]));
+    exited(&pane, 5);
+    let text = s.ok(&["read", &pane]);
+    assert!(
+        text.contains("without recording it") && text.contains("still runs"),
+        "{text}"
+    );
     let _ = s.cli(&["--session", "inner", "server", "stop"]);
 }
