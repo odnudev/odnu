@@ -40,7 +40,7 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 7,200 lines of Rust plus about 2,500 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 7,400 lines of Rust plus about 2,700 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -151,6 +151,12 @@ corral wrap -- claude
   and input from `corral send` or the TUI reaches it.
 - **Your terminal owns it.** The terminal it runs in decides its size, and corral
   can't restart it.
+- **Your terminal answers the agent's questions,** as it would without corral, all
+  but one. Agents ask whether status is supported with the OSC 7501 probe followed
+  by `CSI c`, and take whichever answer arrives first. tmux doesn't know OSC 7501, so
+  `corral wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
+  to it into the probe's answer, in the right place. Without that, Claude Code in
+  tmux reported no status at all.
 - **It never gets in the agent's way:**
   - With no server to reach, the agent runs anyway, with a one-line note.
   - Inside one of corral's own terminals, it runs directly, since that terminal
@@ -160,7 +166,7 @@ corral wrap -- claude
     wrapper itself is killed, corral records a hangup and closes the open turn.
 
 Tested in tmux: typing in the pane, `corral send`, resizing the window and closing
-the session all come through.
+the session all come through, and Claude Code reports its status.
 
 ## Driving it from agents and scripts
 
@@ -252,7 +258,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 49 unit tests and 27 end-to-end tests against a real server process:
+`cargo test` runs 53 unit tests and 28 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -276,6 +282,12 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
     corral as two turns with their files.
   - It passes on the program's exit code, and it runs the program directly when it
     can't record.
+  - Inside tmux, a program that asks what Claude Code asks first (background colour,
+    kitty keyboard, the status probe, each followed by `CSI c`) gets each answer
+    exactly once, with the probe's answer in its place. Sequences split between
+    reads are put back together, and a key is never held back.
+  - Answers from the terminal (colour, version, the probe's) never end up in a
+    turn's prompt.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, and text that tries to reorder or
   control the screen. A notice is attention until acked, a permission prompt
@@ -368,6 +380,15 @@ appeared:
 The reports are in [docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md](docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md)
 and [docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md](docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md).
 
+Under `corral wrap` in a tmux pane (tmux 3.3a in the trial image), Claude Code 2.1.332
+reported its status once corral answered the probe in tmux's place, and never before,
+in four runs each. `corral-trial wrap` runs the scratch-repo trial that way: each agent
+runs with `corral wrap` in a pane of its own tmux server, and prompts are typed into the
+pane. On top of the usual checks, each prompt must be its turn's input, the pane must
+show what corral shows, a resize must reach corral, and closing the pane must end the
+agent with no turn left open. The stand-in agent passes all 31 checks
+(`corral-trial fake-wrap`).
+
 The scratch-repo report is in [docs/trials/claude-code-2.1.332.md](docs/trials/claude-code-2.1.332.md).
 Things to know when automating Claude Code 2.1.332: the folder-trust dialog defaults
 to "No, exit"; a plain `claude` on some plans starts in auto mode, which never asks
@@ -378,6 +399,7 @@ command without asking. To run the trial yourself:
 docker build -t corral-trial -f docker/Dockerfile .
 docker run -it --rm -v corral-home:/home/node corral-trial login   # once
 docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial
+docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial wrap   # in tmux panes
 ```
 
 To run your own prompts on a clone of a real repo, write a task file in `scripts/tasks/`
