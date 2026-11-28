@@ -157,6 +157,10 @@ corral wrap -- claude
   `corral wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
   to it into the probe's answer, in the right place. Without that, Claude Code in
   tmux reported no status at all.
+- **It goes by the agent's name.** herdr picks the agent in a pane by the name of
+  the pane's program, so on Linux the wrapper takes the agent's name (`claude`).
+  herdr then tracks it as it would without corral. The full command line still
+  says `corral wrap`.
 - **It never gets in the agent's way:**
   - With no server to reach, the agent runs anyway, with a one-line note.
   - Inside one of corral's own terminals, it runs directly, since that terminal
@@ -289,6 +293,8 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
     reads are put back together, and a key is never held back.
   - Answers from the terminal (colour, version, the probe's) never end up in a
     turn's prompt.
+  - The wrapper goes by the agent's name, so herdr can see the agent. Its command
+    line stays corral's.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, and text that tries to reorder or
   control the screen. A notice is attention until acked, a permission prompt
@@ -422,6 +428,11 @@ docker run --rm -v corral-home:/home/node -v /path/to/repo:/src:ro -v "$PWD/tria
 For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
 `rust:1-bookworm`, with clippy and rustfmt added (the official image has neither).
 
+`docker/Dockerfile.herdr` adds herdr, built from source, to the trial image, and
+`corral-trial herdr` runs the scratch-repo trial with each agent in a herdr pane. On top
+of the tmux checks, herdr must see the pane's program as the agent, know the agent, and
+show Claude Code at rest after each turn.
+
 Neither image pins Claude Code. A rebuilt image gets the newest version, so a release
 that breaks something shows up in the next trial, and each report names the version
 it ran.
@@ -454,9 +465,10 @@ repository, and other agents (Codex, Gemini CLI).
 - **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
-- **herdr:** `corral wrap` is tested in tmux, not yet in herdr. herdr detects agents
-  from process names and terminal output. A wrapped agent's output reaches herdr
-  unchanged, but its process is `corral`.
+- **herdr:** `corral wrap` takes the agent's name, which is how herdr picks the agent
+  in a pane (read from herdr 0.9.5's source), but it hasn't run in real herdr yet.
+  `corral-trial herdr`, in the image from `docker/Dockerfile.herdr`, runs the trial in
+  herdr panes.
 - **Security:** access is the socket's permissions (0600 in a 0700 directory); there
   is no peer-credential check. The terminal parser buffers a whole OSC before
   dispatch, so a program can make it allocate.

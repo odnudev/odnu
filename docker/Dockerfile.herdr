@@ -1,0 +1,20 @@
+# The trial image plus herdr, for the trial with each agent in a herdr pane.
+# Build docker/Dockerfile as corral-trial first:
+#
+#   docker build -t corral-trial -f docker/Dockerfile .
+#   docker build -t corral-trial-herdr -f docker/Dockerfile.herdr .
+#   docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial-herdr herdr
+#
+# herdr is built from source. Its rust-toolchain.toml picks the Rust version, and its
+# terminal library needs Zig 0.16.0, taken from PyPI's ziglang package.
+FROM rust:1-bookworm AS herdr
+ARG HERDR_VERSION=v0.9.5
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --break-system-packages --target /opt/zig ziglang==0.16.0
+RUN git clone --quiet --depth 1 --branch "$HERDR_VERSION" https://github.com/ogulcancelik/herdr /src/herdr
+WORKDIR /src/herdr
+RUN ZIG=/opt/zig/ziglang/zig cargo build --release --locked
+
+FROM corral-trial
+COPY --from=herdr /src/herdr/target/release/herdr /usr/local/bin/herdr

@@ -7,6 +7,8 @@
 #   fake         run the scratch-repo trial against the stand-in agent (no login needed)
 #   wrap         the scratch-repo trial with Claude Code run by `corral wrap` in tmux panes
 #   fake-wrap    the same with the stand-in agent (no login needed)
+#   herdr        the same in herdr panes (in the corral-trial-herdr image)
+#   fake-herdr   that with the stand-in agent (no login needed)
 #   shell        a shell, to poke around
 set -u
 out_root="${CORRAL_TRIAL_OUT:-/out}"
@@ -71,6 +73,13 @@ case "${1:-trial}" in
   fake-wrap)
     FAKE_AGENT_STEP=0.3 run_trial fake fake-wrap --wrap-in tmux
     ;;
+  herdr)
+    need_login
+    run_trial claude claude-herdr --wrap-in herdr
+    ;;
+  fake-herdr)
+    FAKE_AGENT_STEP=0.3 run_trial fake fake-herdr --wrap-in herdr
+    ;;
   repo)
     tasks="${2:-}"
     spec="$opt/scripts/tasks/$tasks.json"
@@ -91,7 +100,7 @@ case "${1:-trial}" in
     run_trial claude "repo-$tasks" --tasks "$spec" --clone-from "$src"
     ;;
   *)
-    echo "usage: corral-trial [trial|wrap|login|repo TASKS|fake|fake-wrap|shell]" >&2
+    echo "usage: corral-trial [trial|wrap|herdr|login|repo TASKS|fake|fake-wrap|fake-herdr|shell]" >&2
     exit 64
     ;;
 esac
