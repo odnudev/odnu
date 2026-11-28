@@ -165,8 +165,9 @@ corral wrap -- claude
   - When the pane closes, the agent gets the hangup a terminal would give it. If the
     wrapper itself is killed, corral records a hangup and closes the open turn.
 
-Tested in tmux: typing in the pane, `corral send`, resizing the window and closing
-the session all come through, and Claude Code reports its status.
+Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
+prompt became one turn with the right files, and `corral send`, resizing and closing
+the pane all came through (42 of 42 checks, [report](docs/trials/wrap-tmux-claude-code-2.1.332.md)).
 
 ## Driving it from agents and scripts
 
@@ -380,14 +381,20 @@ appeared:
 The reports are in [docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md](docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md)
 and [docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md](docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md).
 
-Under `corral wrap` in a tmux pane (tmux 3.3a in the trial image), Claude Code 2.1.332
-reported its status once corral answered the probe in tmux's place, and never before,
-in four runs each. `corral-trial wrap` runs the scratch-repo trial that way: each agent
-runs with `corral wrap` in a pane of its own tmux server, and prompts are typed into the
-pane. On top of the usual checks, each prompt must be its turn's input, the pane must
-show what corral shows, a resize must reach corral, and closing the pane must end the
-agent with no turn left open. The stand-in agent passes all 31 checks
-(`corral-trial fake-wrap`).
+Then the same scratch-repo trial under `corral wrap` (`corral-trial wrap`): each Claude
+Code ran in a tmux pane (tmux 3.3a), and the prompts were typed into the pane. It passed
+42 of 42 checks:
+
+- Every prompt became exactly one turn holding the files that changed on disk, as in
+  corral's own terminals. Each turn's input was the prompt typed in the pane, and the
+  pane showed what corral showed.
+- Permission answers and Esc went through corral and reached the agent. A resize in
+  tmux reached corral, and closing the pane ended the agent (exit code 129) with no
+  turn left open.
+- Claude Code reports status there only because corral answers the probe in tmux's
+  place. Without that, it reported nothing in four runs out of four.
+
+The report is in [docs/trials/wrap-tmux-claude-code-2.1.332.md](docs/trials/wrap-tmux-claude-code-2.1.332.md).
 
 The scratch-repo report is in [docs/trials/claude-code-2.1.332.md](docs/trials/claude-code-2.1.332.md).
 Things to know when automating Claude Code 2.1.332: the folder-trust dialog defaults
