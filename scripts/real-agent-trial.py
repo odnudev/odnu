@@ -487,7 +487,7 @@ class Trial:
         deadline = time.time() + 5
         names = []
         while want not in names and time.time() < deadline:
-            names = found(self.herdr("pane", "process-info", pane, check=False), "name")
+            names = found(self.herdr("pane", "process-info", "--pane", pane, check=False), "name")
             time.sleep(0.2)
         self.check("wrap", f"herdr sees {name}'s pane running {want}", want in names, f"foreground processes: {names}")
 
@@ -496,7 +496,7 @@ class Trial:
             rows, cols = self.tmux("display-message", "-p", "-t", pane, "#{pane_height} #{pane_width}").split()
         else:
             # herdr names the pane's shell; its terminal is the pane's.
-            shell = (found(self.herdr("pane", "process-info", pane), "shell_pid") or [None])[0]
+            shell = (found(self.herdr("pane", "process-info", "--pane", pane), "shell_pid") or [None])[0]
             tty = os.readlink(f"/proc/{shell}/fd/0")
             rows, cols = subprocess.run(["stty", "-F", tty, "size"], capture_output=True, text=True, check=True).stdout.split()
         return int(rows), int(cols)
