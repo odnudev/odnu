@@ -174,7 +174,10 @@ prompt became one turn with the right files, and `corral send`, resizing and clo
 the pane all came through (42 of 42 checks, [report](docs/trials/wrap-tmux-claude-code-2.1.332.md)).
 And in herdr 0.9.5: herdr saw each wrapped pane as Claude Code and showed it idle after
 every turn, while corral recorded the same turns (50 of 50 checks,
-[report](docs/trials/wrap-herdr-claude-code-2.1.332.md)).
+[report](docs/trials/wrap-herdr-claude-code-2.1.332.md)). With herdr's interface
+attached and the prompts typed through it, its sidebar showed each agent at rest after
+every turn, and resizing its window reached both agents and corral (57 of 57,
+[report](docs/trials/wrap-herdr-interface-claude-code-2.1.332.md)).
 
 ## Driving it from agents and scripts
 
@@ -436,7 +439,15 @@ For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
 of the tmux checks, herdr must see the pane's program as the agent, know the agent, and
 show Claude Code at rest after each turn. With Claude Code 2.1.332 and herdr 0.9.5 it
 passed 50 of 50. herdr's headless server didn't resize a pane's terminal when it split
-the pane, so that run had no resize for corral to follow; the tmux run covers that.
+the pane, so that run had no resize for corral to follow.
+
+`corral-trial herdr-interface` attaches herdr's own interface as well, in a tmux
+window, and types each prompt through it after focusing the agent's pane with
+`herdr agent focus`. Enter is pressed only once the text shows in that pane. It also
+checks that the interface sizes the panes, that its sidebar shows each agent at rest
+after each turn, and that resizing its window reaches every wrapped agent and corral.
+herdr gets a config of the trial's own: no first-run screens or update checks, and
+sidebar rows that read "pane agent state". With Claude Code 2.1.332 it passed 57 of 57.
 
 Neither image pins Claude Code. A rebuilt image gets the newest version, so a release
 that breaks something shows up in the next trial, and each report names the version
@@ -470,9 +481,8 @@ repository, and other agents (Codex, Gemini CLI).
 - **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
-- **herdr:** tested with herdr 0.9.5's headless server, driven through its CLI, not
-  with its TUI attached. A resize in herdr wasn't tested, since the headless server
-  didn't resize the pane.
+- **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
+  in a tmux window rather than a terminal app.
 - **Security:** access is the socket's permissions (0600 in a 0700 directory); there
   is no peer-credential check. The terminal parser buffers a whole OSC before
   dispatch, so a program can make it allocate.
