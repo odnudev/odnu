@@ -560,11 +560,19 @@ class Trial:
                 self.tmux("resize-window", "-t", pane, "-x", "100", "-y", "30")
                 resized[tid] = ((30, 100), before)
         else:
-            # A new pane below the first agent's pane makes that pane shorter.
+            # A new pane below the first agent's pane should make that pane shorter. With
+            # no client attached, herdr 0.9.5 leaves an existing pane's terminal at its old
+            # size, and then there's no resize for corral to follow.
             tid, pane = next(iter(self.panes.items()))
             before = self.pane_size(pane)
             self.herdr("pane", "split", pane, "--direction", "down", "--no-focus")
-            resized[tid] = (None, before)
+            deadline = time.time() + 5
+            while self.pane_size(pane) == before and time.time() < deadline:
+                time.sleep(0.2)
+            if self.pane_size(pane) != before:
+                resized[tid] = (None, before)
+            else:
+                self.notes.append(f"herdr didn't resize the pane's terminal when it split the pane (still {before[0]}x{before[1]}), so there was no resize for corral to follow. Following a resize is checked in tmux.")
         for tid, (size, before) in resized.items():
             pane, t = self.panes[tid], self.c.get(tid)
             want = self.pane_size(pane)
