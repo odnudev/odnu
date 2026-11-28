@@ -17,8 +17,9 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update && apt-get install -y --no-install-recommends python3 procps curl \
  && rm -rf /var/lib/apt/lists/*
-# Pinned so a run on this image compares with the runs on docker/Dockerfile.
-RUN npm install -g @anthropic-ai/claude-code@2.1.332 && npm cache clean --force
+# Not pinned, like docker/Dockerfile: a rebuilt image gets the newest Claude Code,
+# so a version that breaks something shows up in the next trial. Reports name it.
+RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
 # The official image installs a minimal toolchain: no clippy, no rustfmt.
 RUN rustup component add clippy rustfmt
 # After the agent's layer, like docker/Dockerfile: tmux for the trials in a tmux pane.

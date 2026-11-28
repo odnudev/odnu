@@ -422,6 +422,10 @@ docker run --rm -v corral-home:/home/node -v /path/to/repo:/src:ro -v "$PWD/tria
 For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
 `rust:1-bookworm`, with clippy and rustfmt added (the official image has neither).
 
+Neither image pins Claude Code. A rebuilt image gets the newest version, so a release
+that breaks something shows up in the next trial, and each report names the version
+it ran.
+
 `termaxa-refusal` checks a Termaxa refusal under real Claude Code. It builds Termaxa
 from the mounted repo, registers it with `termaxa init --claude-code`, and asks the
 agent to run one command the policy refuses. Each link gets its own check: Termaxa's
