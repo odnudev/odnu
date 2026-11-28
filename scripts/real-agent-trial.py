@@ -42,6 +42,13 @@ expected record ("expect_log", e.g. the gate's own record of a refusal), the age
 notification (OSC 777) to its terminal, corral raised it as attention while the agent kept
 working, the turn kept it, and it still needed you after the turn ended. That is how
 scripts/tasks/termaxa-refusal.json checks a Termaxa refusal under Claude Code.
+
+With --wrap-in tmux, each agent runs the way someone who lives in tmux would use corral:
+`corral wrap -- AGENT` in a tmux pane (a tmux server of the trial's own). Prompts are typed
+into the pane; permission answers and Esc still go through corral. On top of every other
+check: the agent shows in corral as wrapped, each prompt typed in the pane is its turn's
+input, the pane shows what corral shows, a resize in tmux reaches corral, and closing the
+pane ends the agent in corral too, with no turn left open.
 """
 
 import argparse
@@ -49,6 +56,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -282,11 +290,14 @@ PROFILES = {
 
 
 class Trial:
-    def __init__(self, corral, agent, out, spec=None, src=None):
+    def __init__(self, corral, agent, out, spec=None, src=None, wrap=None):
         self.c = corral
         self.p = PROFILES[agent]
         self.spec = spec  # task file (real-repo mode)
         self.src = src  # repo to clone in real-repo mode
+        self.wrap = wrap  # "tmux": each agent runs with `corral wrap` in a tmux pane
+        self.tmux_socket = f"corral-trial-{os.getpid()}"
+        self.panes = {}  # terminal id -> its tmux session
         self.rows = []  # one per task, for the report
         self.latency = {}  # (terminal, turn) -> ms from turn end to its end snapshot
         self.cloned = None
@@ -355,11 +366,91 @@ class Trial:
         self.c.cli("keys", tid, "esc")
         self.notes.append(f"a dialog that wasn't a permission prompt ({att.get('msg')!r}) was dismissed with Esc")
 
+    # ---- wrap mode: the agent in a tmux pane --------------------------------------
+
+    def tmux(self, *args, check=True):
+        env = dict(self.c.env)
+        env.pop("TMUX", None)
+        p = subprocess.run(["tmux", "-L", self.tmux_socket, "-f", "/dev/null", *args], env=env, capture_output=True, text=True, timeout=30)
+        if check and p.returncode:
+            raise RuntimeError(f"tmux {' '.join(args)} failed: {p.stderr.strip()}")
+        return p.stdout
+
+    def launch(self, name, argv):
+        """Start an agent: in corral, or with `corral wrap` in a tmux pane (--wrap-in tmux)."""
+        if not self.wrap:
+            return self.c.cli("run", "--bg", "--name", name, "--cwd", str(self.repo), "--size", "40x120", "--", *argv).split()[0]
+        exe = os.path.abspath(shutil.which(self.c.exe) or self.c.exe)  # the pane starts in the repo
+        self.tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40", "-c", str(self.repo), shlex.join([exe, "wrap", "--name", name, "--", *argv]))
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            for t in json.loads(self.c.cli("ls", "--json")):
+                if t.get("name") == name and t.get("wrapped") and t.get("pid"):
+                    self.panes[t["id"]] = name
+                    rows, cols = self.pane_size(name)
+                    self.check("wrap", f"{name} runs wrapped in a tmux pane, at the pane's size", (t["rows"], t["cols"]) == (rows, cols), f"corral {t['rows']}x{t['cols']}, pane {rows}x{cols}, pid {t['pid']}")
+                    return t["id"]
+            time.sleep(0.2)
+        raise RuntimeError(f"{name} never showed up in corral after `corral wrap` in tmux. The pane:\n{self.tmux('capture-pane', '-p', '-t', name, check=False)}")
+
+    def pane_size(self, name):
+        rows, cols = self.tmux("display-message", "-p", "-t", name, "#{pane_height} #{pane_width}").split()
+        return int(rows), int(cols)
+
+    def type(self, tid, text):
+        """A prompt: typed into the agent's tmux pane in wrap mode, else sent through corral."""
+        name = self.panes.get(tid)
+        if not name:
+            self.c.cli("send", tid, text)
+            return
+        self.tmux("send-keys", "-t", name, "-l", "--", text)
+        time.sleep(0.3)
+        self.tmux("send-keys", "-t", name, "Enter")
+
+    def typed(self, scenario, tid, turn, prompt):
+        """Wrap mode: the prompt typed in the pane is the turn's input, and the pane shows
+        what corral shows once the agent is done."""
+        if not self.panes.get(tid):
+            return
+        got = " ".join((turn.get("input") or "").split())
+        self.check(scenario, "the prompt typed in the pane is the turn's input", got == " ".join(prompt.split()), f"input={got[:80]!r}")
+        pane = {line.rstrip() for line in self.tmux("capture-pane", "-p", "-t", self.panes[tid]).splitlines()}
+        mine = [line.rstrip() for line in self.c.read(tid).splitlines() if line.strip()]
+        shown = sum(1 for line in mine if line in pane)
+        self.check(scenario, "the pane shows what corral shows", mine and shown >= 0.8 * len(mine), f"{shown} of {len(mine)} lines of corral's screen are on the pane")
+
+    def wrap_end(self, tid):
+        """Wrap mode, after the last prompt: a resize in tmux reaches corral, and closing the
+        pane ends the agent in corral too, with no turn left open."""
+        name = self.panes[tid]
+        self.tmux("resize-window", "-t", name, "-x", "100", "-y", "30")
+        want = self.pane_size(name)
+        t = self.c.get(tid)
+        deadline = time.time() + 10
+        while (t["rows"], t["cols"]) != want and time.time() < deadline:
+            time.sleep(0.2)
+            t = self.c.get(tid)
+        self.check("wrap", f"a resize in tmux reaches corral ({name})", want == (30, 100) and (t["rows"], t["cols"]) == want, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}")
+        self.tmux("kill-session", "-t", name)
+        deadline = time.time() + 20
+        while t["life"] != "exited" and time.time() < deadline:
+            time.sleep(0.2)
+            t = self.c.get(tid)
+        how = f"signal {t.get('exit_signal')}" if t.get("exit_signal") else f"exit code {t.get('exit_code')}"
+        self.check("wrap", f"closing the pane ends the agent in corral too ({name})", t["life"] == "exited", f"life={t['life']}, {how}")
+        self.check("wrap", f"no turn is left open ({name})", not t.get("turn_open"), f"turn_open={t.get('turn_open')}")
+
+    def cleanup(self):
+        if self.wrap:
+            self.tmux("kill-server", check=False)
+
+    # ---- driving an agent -----------------------------------------------------------
+
     def start_agent(self, name, argv):
-        tid = self.c.cli("run", "--bg", "--name", name, "--cwd", str(self.repo), "--size", "40x120", "--", *argv).split()[0]
+        tid = self.launch(name, argv)
         self.rec.attach(tid)
         self.tids.append(tid)
-        log(f"started {name} as {tid}: {' '.join(argv)}")
+        log(f"started {name} as {tid}{' in a tmux pane' if self.wrap else ''}: {' '.join(argv)}")
         # Get past first-run screens (folder trust). An agent can report status while a
         # dialog is up (Claude Code reports the trust dialog as blocked), so "ready" means
         # reported idle, or an empty prompt on screen, with no trust dialog showing.
@@ -423,7 +514,7 @@ class Trial:
                 if prompt and " ".join(prompt.split())[:24] not in flat and "[Pasted text" not in flat:
                     self.notes.append(f"{scenario}: nothing started within 20s and the prompt isn't on screen, so sent it again. Screen:\n{screen}")
                     log("  nothing started within 20s and the prompt isn't on screen; sending it again")
-                    self.c.cli("send", tid, prompt)
+                    self.type(tid, prompt)
                 else:
                     self.notes.append(f"{scenario}: nothing started within 20s of sending the prompt, so pressed Enter again. Screen:\n{screen}")
                     log("  nothing started within 20s; pressing Enter again")
@@ -491,7 +582,7 @@ class Trial:
         log(f"{scenario}: sending {prompt[:70]!r}")
         before = len(self.c.turns(tid))
         turn0 = self.c.get(tid)["turn"]
-        self.c.cli("send", tid, prompt)
+        self.type(tid, prompt)
         blocked = []
         if not self.started(scenario, tid, turn0, blocked, on_block, never, prompt):
             return blocked, None, self.c.turns(tid)[before:]
@@ -592,6 +683,8 @@ class Trial:
             self.scenario("B", b, self.p["shell"], expect=self.p["expect"].get("shell"), asks=True)
         self.scenario("D", b, self.p["note"], expect=self.p["expect"].get("note"), asks=True)
         self.scenario("E", b, self.p["denied"], deny=True)
+        for tid in self.panes:
+            self.wrap_end(tid)
 
         self.save_state()
         self.c.cli("server", "stop", check=False)
@@ -610,6 +703,7 @@ class Trial:
         if not turn:
             self.check(name, "a turn was recorded", False)
             return
+        self.typed(name, tid, turn, prompt)
         if deny:
             self.save_turn(tid, turn)
             files = sorted(f["path"] for f in turn.get("files", []))
@@ -674,6 +768,8 @@ class Trial:
         self.check("setup", "agent reports status with OSC 7501", t["reported"], f"summary={t['summary']}")
         for task in s["tasks"]:
             self.task(a, task)
+        for tid in self.panes:
+            self.wrap_end(tid)
         final = worktree_snapshot(self.repo, self.scratch)
         diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
         (self.out / "all-changes.diff").write_text(diff)
@@ -698,6 +794,7 @@ class Trial:
         shape = ", ".join(f"#{x['turn']} {x.get('end_state')} ({len(x.get('files') or [])} files)" for x in new)
         self.check(name, "one prompt, one turn", len(new) == 1, f"{len(new)} turn(s): {shape}")
         if turn:
+            self.typed(name, tid, turn, task["prompt"])
             self.verify_turn(name, tid, turn, base, task.get("expect"))
             files = sorted(f["path"] for f in turn.get("files") or [])
             hits = [f for f in files if any(f.startswith(p) for p in self.spec.get("ignored", []))]
@@ -866,7 +963,7 @@ class Trial:
         before = len(self.c.turns(a))
         log(f"C: sending {self.p['long'][:60]!r}, then interrupting")
         turn0 = self.c.get(a)["turn"]
-        self.c.cli("send", a, self.p["long"])
+        self.type(a, self.p["long"])
         if not self.started("C", a, turn0, [], prompt=self.p["long"]):
             self.check("C", "a turn was recorded", False)
             return
@@ -906,6 +1003,9 @@ class Trial:
             cloned = self.cloned or "?"
             quoted = f"`` {cloned} ``" if "`" in cloned else f"`{cloned}`"  # a subject may hold backticks
             lines.append(f"- repo: {self.spec.get('name', '?')}, a clone of commit {quoted}; the source was only read")
+        if self.wrap:
+            tmux = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip()
+            lines.append(f"- each agent ran with `corral wrap` in a pane of {tmux}; prompts were typed into the pane")
         lines.append("")
         passed = sum(1 for c in self.checks if c[2])
         if self.stopped:
@@ -983,6 +1083,7 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--tasks", help="JSON task file: run its prompts on a clone of a real repo")
     ap.add_argument("--clone-from", help="with --tasks: the repo to clone (only read)")
+    ap.add_argument("--wrap-in", choices=["tmux"], help="run each agent with `corral wrap` in a tmux pane, and type prompts into the pane")
     args = ap.parse_args()
     if bool(args.tasks) != bool(args.clone_from):
         ap.error("--tasks and --clone-from go together")
@@ -998,7 +1099,7 @@ def main():
         version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip() or "claude (version unknown)"
     log(f"trial folder: {out}")
     log(f"agent: {version}")
-    trial = Trial(c, args.agent, out, spec=spec, src=args.clone_from)
+    trial = Trial(c, args.agent, out, spec=spec, src=args.clone_from, wrap=args.wrap_in)
     try:
         trial.run_tasks() if spec else trial.run()
     except Exception as e:
@@ -1007,6 +1108,7 @@ def main():
         log(f"stopped early: {e}")
         trial.save_state()
         c.cli("server", "stop", check=False)
+    trial.cleanup()
     passed, total = trial.report(version)
     log(f"{passed}/{total} checks passed{' (stopped early)' if trial.stopped else ''}. Report: {out / 'REPORT.md'}")
     sys.exit(0 if passed == total and total and not trial.stopped else 1)

@@ -21,6 +21,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 RUN npm install -g @anthropic-ai/claude-code@2.1.332 && npm cache clean --force
 # The official image installs a minimal toolchain: no clippy, no rustfmt.
 RUN rustup component add clippy rustfmt
+# After the agent's layer, like docker/Dockerfile: tmux for the trials in a tmux pane.
+RUN apt-get update && apt-get install -y --no-install-recommends tmux && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 -s /bin/bash node
 COPY --from=build /src/target/release/corral /usr/local/bin/corral
 COPY scripts /opt/corral/scripts

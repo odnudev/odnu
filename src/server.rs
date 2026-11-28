@@ -292,19 +292,33 @@ fn capture_input(buf: &mut String, bytes: &[u8]) {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.peek() {
+            '\x1b' => match chars.next() {
+                // Keys and short answers: up to the final byte.
                 Some('[') => {
-                    chars.next();
                     for n in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&n) {
                             break;
                         }
                     }
                 }
-                Some(_) => {
+                // A string (OSC, DCS, APC, PM, SOS), such as a terminal's answer to a
+                // colour query: up to BEL or ST.
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                // SS3: F1 to F4, and arrows in application mode.
+                Some('O') => {
                     chars.next();
                 }
-                None => {}
+                _ => {}
             },
             '\x7f' | '\x08' => {
                 buf.pop();
@@ -377,9 +391,68 @@ struct Term {
     last_head: Option<(PathBuf, String)>,
     /// Typed or sent while no turn was open: the next turn's input.
     pending_input: String,
+    /// The program runs in another terminal through `corral wrap`; its connection
+    /// feeds this one, and input goes back to it. No restarts, no resizing from here.
+    wrapped: bool,
 }
 
 impl Term {
+    /// A terminal that isn't running yet: `run` spawns its program, `wrap.open` lets a
+    /// wrapper feed it.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: u64,
+        name: String,
+        spec: Spec,
+        labels: BTreeMap<String, String>,
+        parent: Option<String>,
+        restart: Restart,
+        (rows, cols): (u16, u16),
+        ledger_on: bool,
+    ) -> Term {
+        let now = now_ms();
+        Term {
+            id,
+            name,
+            spec,
+            labels,
+            parent,
+            restart,
+            restarts: 0,
+            backoff: Backoff::default(),
+            pending_restart: false,
+            created_ms: now,
+            started: Instant::now(),
+            started_ms: now,
+            life: Life::Exited {
+                code: None,
+                signal: None,
+                at_ms: now,
+            },
+            stop_requested: false,
+            generation: 0,
+            emu: Emulator::new(rows, cols),
+            status: Table::default(),
+            external: BTreeMap::new(),
+            last_output_ms: 0,
+            active: false,
+            bell: false,
+            notice: None,
+            seen_ms: now,
+            title: String::new(),
+            input: None,
+            master: None,
+            output: broadcast::channel(1024).0,
+            ledger_on,
+            turns: Vec::new(),
+            open_turn: None,
+            answered_ms: None,
+            last_head: None,
+            pending_input: String::new(),
+            wrapped: false,
+        }
+    }
+
     fn label(&self) -> String {
         format!("t{}", self.id)
     }
@@ -570,6 +643,7 @@ impl Term {
                 .count() as u32,
             turn_open: self.open_turn.is_some(),
             notice: self.notice.clone(),
+            wrapped: self.wrapped,
         }
     }
 
@@ -677,8 +751,13 @@ impl Core {
         }
         for fx in effects {
             match fx {
+                // A wrapped program's own terminal answers its queries, and corral
+                // wrap answers the status probe, so an answer from here would be a
+                // second one.
                 Effect::Reply(bytes) => {
-                    if let Some(tx) = &t.input {
+                    if !t.wrapped
+                        && let Some(tx) = &t.input
+                    {
                         let _ = tx.send(bytes);
                     }
                 }
@@ -815,7 +894,11 @@ fn respawn(shared: &Shared, id: u64, epoch: u64) {
     let Some(t) = core.terms.get_mut(&id) else {
         return;
     };
-    if t.generation != epoch || t.stop_requested || !matches!(t.life, Life::Restarting { .. }) {
+    if t.generation != epoch
+        || t.stop_requested
+        || t.wrapped
+        || !matches!(t.life, Life::Restarting { .. })
+    {
         return;
     }
     t.restarts += 1;
@@ -1024,9 +1107,11 @@ fn kill_term(core: &mut Core, id: u64) {
     };
     t.stop_requested = true;
     match t.life {
-        Life::Running { pid } => {
+        // pid 0: a wrapped program that hasn't been started yet.
+        Life::Running { pid } if pid > 0 => {
             core.rt.spawn(end_sessions(vec![pid]));
         }
+        Life::Running { .. } => {}
         Life::Restarting { .. } => {
             t.life = Life::Exited {
                 code: None,
@@ -1047,6 +1132,8 @@ struct Conn {
     out: mpsc::Sender<String>,
     attached: HashMap<u64, tokio::task::JoinHandle<()>>,
     subscription: Option<tokio::task::JoinHandle<()>>,
+    /// Terminals this connection feeds through `corral wrap`.
+    wrapped: Vec<u64>,
 }
 
 type Reply = std::result::Result<Value, (i64, String)>;
@@ -1266,6 +1353,10 @@ async fn dispatch(
             return None;
         }
         "terminal.run" => run(shared, p),
+        "wrap.open" => wrap_open(shared, conn, p),
+        "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit" => {
+            wrap_feed(shared, conn, &req.method, p)
+        }
         "terminal.list" => params::<FilterParams>(p).map(|f| {
             let core = lock(shared);
             json!(core.terms.values().map(|t| t.info()).filter(|i| labels_match(i, &f.labels)).collect::<Vec<_>>())
@@ -1307,8 +1398,11 @@ async fn dispatch(
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
             let (rows, cols) = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
-            core.terms.get_mut(&id).unwrap().resize(rows, cols);
-            core.emit(id, "updated", vec!["size"]);
+            // A wrapped terminal is as big as the terminal its program runs in.
+            if !core.terms[&id].wrapped {
+                core.terms.get_mut(&id).unwrap().resize(rows, cols);
+                core.emit(id, "updated", vec!["size"]);
+            }
             let (rows, cols) = core.terms[&id].emu.size();
             Ok(json!({"rows": rows, "cols": cols}))
         }),
@@ -1330,6 +1424,7 @@ async fn dispatch(
                     None => Err(not_found(&q.id)),
                     Some(id) => {
                         if let (Some(r), Some(c)) = (q.rows, q.cols)
+                            && !core.terms[&id].wrapped
                             && core.terms[&id].emu.size() != (r.max(2), c.max(2)) {
                                 core.terms.get_mut(&id).unwrap().resize(r, c);
                                 core.emit(id, "updated", vec!["size"]);
@@ -1399,6 +1494,9 @@ async fn dispatch(
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
             let t = core.terms.get_mut(&id).unwrap();
+            if t.wrapped {
+                return Err((code::PARAMS, format!("{} runs in another terminal through corral wrap; restart it there", t.label())));
+            }
             match t.life {
                 Life::Running { .. } => {
                     kill_term(&mut core, id);
@@ -1603,49 +1701,18 @@ fn run(shared: &Shared, p: Value) -> Reply {
             .unwrap_or_else(|| "term".into())
     });
     let name = core.unique_name(&base);
-    let (output, _) = broadcast::channel(1024);
-    let now = now_ms();
     core.terms.insert(
         id,
-        Term {
+        Term::new(
             id,
             name,
-            spec: Spec { argv, cwd, env },
-            labels: q.labels,
-            parent: q.parent.filter(|p| !p.is_empty()),
+            Spec { argv, cwd, env },
+            q.labels,
+            q.parent.filter(|p| !p.is_empty()),
             restart,
-            restarts: 0,
-            backoff: Backoff::default(),
-            pending_restart: false,
-            created_ms: now,
-            started: Instant::now(),
-            started_ms: now,
-            life: Life::Exited {
-                code: None,
-                signal: None,
-                at_ms: now,
-            },
-            stop_requested: false,
-            generation: 0,
-            emu: Emulator::new(rows, cols),
-            status: Table::default(),
-            external: BTreeMap::new(),
-            last_output_ms: 0,
-            active: false,
-            bell: false,
-            notice: None,
-            seen_ms: now,
-            title: String::new(),
-            input: None,
-            master: None,
-            output,
-            ledger_on: q.ledger.unwrap_or(true),
-            turns: Vec::new(),
-            open_turn: None,
-            answered_ms: None,
-            last_head: None,
-            pending_input: String::new(),
-        },
+            (rows, cols),
+            q.ledger.unwrap_or(true),
+        ),
     );
     match spawn_term(shared, &mut core, id) {
         Ok(()) => {
@@ -1657,6 +1724,157 @@ fn run(shared: &Shared, p: Value) -> Reply {
             Err((code::SPAWN, format!("{e:#}")))
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WrapOpenParams {
+    argv: Vec<String>,
+    cwd: String,
+    name: Option<String>,
+    labels: BTreeMap<String, String>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+    ledger: Option<bool>,
+}
+
+/// `corral wrap` registers a terminal whose program runs in another terminal (tmux,
+/// herdr, a plain window). It gets corral's emulator, status, attention and turns;
+/// the wrapper feeds it, and input for the program goes back to the wrapper.
+fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
+    let q: WrapOpenParams = params(p)?;
+    if q.argv.is_empty() {
+        return Err((code::PARAMS, "argv is empty".into()));
+    }
+    let cwd = PathBuf::from(&q.cwd);
+    if !cwd.is_dir() {
+        return Err((
+            code::PARAMS,
+            format!("cwd {} is not a directory", cwd.display()),
+        ));
+    }
+    let mut core = lock(shared);
+    if core.stopping {
+        return Err((code::STOPPING, "the server is stopping".into()));
+    }
+    let id = core.next_id;
+    core.next_id += 1;
+    let base = q.name.clone().unwrap_or_else(|| {
+        Path::new(&q.argv[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "wrapped".into())
+    });
+    let name = core.unique_name(&base);
+    let size = (
+        q.rows.unwrap_or(24).clamp(2, 1000),
+        q.cols.unwrap_or(80).clamp(2, 1000),
+    );
+    let spec = Spec {
+        argv: q.argv,
+        cwd,
+        env: Vec::new(),
+    };
+    let mut t = Term::new(
+        id,
+        name,
+        spec,
+        q.labels,
+        None,
+        Restart::Never,
+        size,
+        q.ledger.unwrap_or(true),
+    );
+    // Input for the program (corral send, keys, the TUI) goes back down this connection.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let out = conn.out.clone();
+    let label = t.label();
+    std::thread::Builder::new()
+        .name(format!("{label}-wrap-in"))
+        .spawn(move || {
+            while let Ok(buf) = rx.recv() {
+                let line = json!({"jsonrpc": "2.0", "method": "wrap.input", "params": {"id": label, "data": b64().encode(&buf)}}).to_string();
+                if out.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| (code::SPAWN, e.to_string()))?;
+    t.wrapped = true;
+    t.input = Some(tx);
+    t.generation = 1;
+    // pid 0 until wrap.started: nothing to signal yet.
+    t.life = Life::Running { pid: 0 };
+    core.terms.insert(id, t);
+    conn.wrapped.push(id);
+    core.emit(id, "created", vec![]);
+    Ok(json!(core.terms[&id].info()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WrapFeedParams {
+    id: String,
+    data: Option<String>,
+    pid: Option<u32>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+    code: Option<i32>,
+    signal: Option<String>,
+}
+
+/// What `corral wrap` reports about the program it runs, for a terminal it opened.
+fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply {
+    let q: WrapFeedParams = params(p)?;
+    let mut core = lock(shared);
+    let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+    if !conn.wrapped.contains(&id) {
+        return Err((
+            code::PARAMS,
+            format!("{} is not wrapped by this connection", q.id),
+        ));
+    }
+    let data = || {
+        b64()
+            .decode(q.data.as_deref().unwrap_or(""))
+            .map_err(|e| (code::PARAMS, format!("data is not base64: {e}")))
+    };
+    let epoch = core.terms[&id].generation;
+    match method {
+        "wrap.started" => {
+            let t = core.terms.get_mut(&id).unwrap();
+            if matches!(t.life, Life::Running { .. }) {
+                t.life = Life::Running {
+                    pid: q.pid.unwrap_or(0),
+                };
+                t.started = Instant::now();
+                t.started_ms = now_ms();
+            }
+            core.emit(id, "updated", vec!["life"]);
+        }
+        "wrap.output" => {
+            let data = data()?;
+            core.on_output(id, epoch, &data);
+        }
+        "wrap.typed" => {
+            let data = data()?;
+            let t = core.terms.get_mut(&id).unwrap();
+            if t.open_turn.is_none() {
+                capture_input(&mut t.pending_input, &data);
+            }
+        }
+        "wrap.resize" => {
+            let (rows, cols) = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
+            core.terms.get_mut(&id).unwrap().resize(rows, cols);
+            core.emit(id, "updated", vec!["size"]);
+        }
+        "wrap.exit" => {
+            core.on_exit(shared, id, epoch, q.code, q.signal.clone());
+            conn.wrapped.retain(|w| *w != id);
+        }
+        _ => return Err((code::NO_METHOD, format!("unknown method {method}"))),
+    }
+    Ok(json!({"ok": true}))
 }
 
 async fn send(shared: &Shared, p: Value) -> Reply {
@@ -1914,6 +2132,7 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
         out: tx,
         attached: HashMap::new(),
         subscription: None,
+        wrapped: Vec::new(),
     };
     let mut lines = BufReader::new(rd).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -1950,6 +2169,21 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
     }
     if let Some(h) = conn.subscription.take() {
         h.abort();
+    }
+    // A wrapper that went away without reporting an exit took the program's terminal
+    // with it: the program got a hangup.
+    if !conn.wrapped.is_empty() {
+        let mut core = lock(&shared);
+        for id in conn.wrapped.drain(..) {
+            if let Some(epoch) = core
+                .terms
+                .get(&id)
+                .filter(|t| matches!(t.life, Life::Running { .. }))
+                .map(|t| t.generation)
+            {
+                core.on_exit(&shared, id, epoch, None, Some("Hangup".into()));
+            }
+        }
     }
     drop(conn);
     let _ = writer.await;
@@ -2407,4 +2641,20 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     eprintln!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_input;
+
+    #[test]
+    fn typed_input_keeps_the_text_and_drops_keys_and_terminal_answers() {
+        let mut buf = String::new();
+        capture_input(
+            &mut buf,
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c\x1bP>|tmux 3.4\x1b\\\x1b]7501;?:states=idle\x07",
+        );
+        capture_input(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
+        assert_eq!(buf, "fix the bug\n");
+    }
 }

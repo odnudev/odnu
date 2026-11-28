@@ -3,7 +3,7 @@
 use crate::client::Client;
 use crate::proto::{self, TerminalInfo};
 use crate::{Cli, Cmd, ServerCmd, paths, server, tui};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -66,6 +66,26 @@ async fn run(cli: Cli) -> Result<i32> {
     let local = via.is_none();
     let open = || Client::open(&session, via.as_deref());
     match cli.cmd.unwrap_or(Cmd::Ui) {
+        Cmd::Wrap {
+            name,
+            labels,
+            no_ledger,
+            argv,
+        } => {
+            if via.is_some() {
+                bail!(
+                    "corral wrap records turns in this machine's repositories, so it needs this machine's server, not --via"
+                );
+            }
+            crate::wrap::run(crate::wrap::Options {
+                session,
+                name,
+                labels: pairs(&labels)?,
+                ledger: !no_ledger,
+                argv,
+            })
+            .await
+        }
         Cmd::Ui => {
             let client = open().await?;
             tui::run(
@@ -449,7 +469,12 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             ServerCmd::Stop => match Client::connect(&paths::socket_path(&session)).await {
                 Ok(client) => {
-                    client.call("server.stop", json!({})).await?;
+                    match client.call("server.stop", json!({})).await {
+                        Ok(_) => {}
+                        // The server can be gone before its reply arrives: it's stopping either way.
+                        Err(e) if e.to_string() == "connection to the server closed" => {}
+                        Err(e) => return Err(e),
+                    }
                     // Wait for the socket to go away, so "stopped" means stopped.
                     for _ in 0..100 {
                         if !paths::socket_path(&session).exists() {

@@ -173,6 +173,15 @@ impl Client {
         }
     }
 
+    /// Send a notification: no id, so no reply. Callable from any thread; it fails
+    /// only once the connection is gone.
+    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let line = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
+        self.tx
+            .send(line)
+            .map_err(|_| anyhow!("connection to the server closed"))
+    }
+
     /// Notifications (output, snapshots, events). Can be taken once.
     pub fn take_notes(&self) -> mpsc::UnboundedReceiver<Note> {
         self.notes

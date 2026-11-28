@@ -5,6 +5,8 @@
 #   repo TASKS   run scripts/tasks/TASKS.json against Claude Code on a clone of the repo
 #                mounted read-only at /src (the source is only read, never changed)
 #   fake         run the scratch-repo trial against the stand-in agent (no login needed)
+#   wrap         the scratch-repo trial with Claude Code run by `corral wrap` in tmux panes
+#   fake-wrap    the same with the stand-in agent (no login needed)
 #   shell        a shell, to poke around
 set -u
 out_root="${CORRAL_TRIAL_OUT:-/out}"
@@ -62,6 +64,13 @@ case "${1:-trial}" in
     need_login
     run_trial claude claude
     ;;
+  wrap)
+    need_login
+    run_trial claude claude-wrap --wrap-in tmux
+    ;;
+  fake-wrap)
+    FAKE_AGENT_STEP=0.3 run_trial fake fake-wrap --wrap-in tmux
+    ;;
   repo)
     tasks="${2:-}"
     spec="$opt/scripts/tasks/$tasks.json"
@@ -82,7 +91,7 @@ case "${1:-trial}" in
     run_trial claude "repo-$tasks" --tasks "$spec" --clone-from "$src"
     ;;
   *)
-    echo "usage: corral-trial [trial|login|repo TASKS|fake|shell]" >&2
+    echo "usage: corral-trial [trial|wrap|login|repo TASKS|fake|fake-wrap|shell]" >&2
     exit 64
     ;;
 esac

@@ -19,7 +19,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
 # After the agent's layer, so adding tools here doesn't change the Claude Code version.
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends curl tmux && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/corral /usr/local/bin/corral
 COPY scripts /opt/corral/scripts
 COPY examples /opt/corral/examples

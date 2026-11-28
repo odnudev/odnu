@@ -40,7 +40,7 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 6,600 lines of Rust plus about 2,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 7,400 lines of Rust plus about 2,700 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -133,6 +133,42 @@ Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 run took 175 ms. Snapshots run on a background thread, never under the server
 lock.
 
+## Alongside herdr, tmux, or any terminal
+
+Keep the multiplexer you use. `corral wrap` records an agent that runs in a tmux
+pane, a herdr pane or a plain window, with the same status, attention and review
+queue as corral's own terminals:
+
+```sh
+# in a tmux pane, a herdr pane, or any terminal
+corral wrap -- claude
+```
+
+- **Nothing changes on screen.** The agent gets a PTY of its own, and every byte
+  reaches your terminal unchanged.
+- **corral keeps a copy.** It holds the agent's screen and records its turns.
+  `corral ls` lists the agent, `corral turns` and the review queue show its turns,
+  and input from `corral send` or the TUI reaches it.
+- **Your terminal owns it.** The terminal it runs in decides its size, and corral
+  can't restart it.
+- **Your terminal answers the agent's questions,** as it would without corral, all
+  but one. Agents ask whether status is supported with the OSC 7501 probe followed
+  by `CSI c`, and take whichever answer arrives first. tmux doesn't know OSC 7501, so
+  `corral wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
+  to it into the probe's answer, in the right place. Without that, Claude Code in
+  tmux reported no status at all.
+- **It never gets in the agent's way:**
+  - With no server to reach, the agent runs anyway, with a one-line note.
+  - Inside one of corral's own terminals, it runs directly, since that terminal
+    already records it.
+  - If the server goes away mid-run, the agent carries on.
+  - When the pane closes, the agent gets the hangup a terminal would give it. If the
+    wrapper itself is killed, corral records a hangup and closes the open turn.
+
+Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
+prompt became one turn with the right files, and `corral send`, resizing and closing
+the pane all came through (42 of 42 checks, [report](docs/trials/wrap-tmux-claude-code-2.1.332.md)).
+
 ## Driving it from agents and scripts
 
 Every terminal gets `CORRAL_SOCKET` and `CORRAL_TERMINAL_ID`, so an agent
@@ -223,7 +259,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 49 unit tests and 24 end-to-end tests against a real server process:
+`cargo test` runs 53 unit tests and 28 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -236,6 +272,23 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 - **Inferred activity:** for silent programs, status only ever comes from output
   timing, and it never creates status records.
 - **External reports:** they raise attention, refuse control characters, and drop on exit.
+- **`corral wrap`:**
+  - The API feeds a terminal whose program runs elsewhere. Status comes from its
+    output, and what's typed becomes the turn's prompt.
+  - Input sent through corral comes back to the wrapper. The outer terminal decides
+    the size, and restart is refused.
+  - Only the opening connection may feed it, and a wrapper that vanishes means a
+    hangup that closes the open turn.
+  - The real wrapper, inside a terminal, records typed input and input sent through
+    corral as two turns with their files.
+  - It passes on the program's exit code, and it runs the program directly when it
+    can't record.
+  - Inside tmux, a program that asks what Claude Code asks first (background colour,
+    kitty keyboard, the status probe, each followed by `CSI c`) gets each answer
+    exactly once, with the probe's answer in its place. Sequences split between
+    reads are put back together, and a key is never held back.
+  - Answers from the terminal (colour, version, the probe's) never end up in a
+    turn's prompt.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, and text that tries to reorder or
   control the screen. A notice is attention until acked, a permission prompt
@@ -328,6 +381,21 @@ appeared:
 The reports are in [docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md](docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md)
 and [docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md](docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md).
 
+Then the same scratch-repo trial under `corral wrap` (`corral-trial wrap`): each Claude
+Code ran in a tmux pane (tmux 3.3a), and the prompts were typed into the pane. It passed
+42 of 42 checks:
+
+- Every prompt became exactly one turn holding the files that changed on disk, as in
+  corral's own terminals. Each turn's input was the prompt typed in the pane, and the
+  pane showed what corral showed.
+- Permission answers and Esc went through corral and reached the agent. A resize in
+  tmux reached corral, and closing the pane ended the agent (exit code 129) with no
+  turn left open.
+- Claude Code reports status there only because corral answers the probe in tmux's
+  place. Without that, it reported nothing in four runs out of four.
+
+The report is in [docs/trials/wrap-tmux-claude-code-2.1.332.md](docs/trials/wrap-tmux-claude-code-2.1.332.md).
+
 The scratch-repo report is in [docs/trials/claude-code-2.1.332.md](docs/trials/claude-code-2.1.332.md).
 Things to know when automating Claude Code 2.1.332: the folder-trust dialog defaults
 to "No, exit"; a plain `claude` on some plans starts in auto mode, which never asks
@@ -338,6 +406,7 @@ command without asking. To run the trial yourself:
 docker build -t corral-trial -f docker/Dockerfile .
 docker run -it --rm -v corral-home:/home/node corral-trial login   # once
 docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial
+docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial wrap   # in tmux panes
 ```
 
 To run your own prompts on a clone of a real repo, write a task file in `scripts/tasks/`
@@ -381,6 +450,9 @@ repository, and other agents (Codex, Gemini CLI).
 - **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
+- **herdr:** `corral wrap` is tested in tmux, not yet in herdr. herdr detects agents
+  from process names and terminal output. A wrapped agent's output reaches herdr
+  unchanged, but its process is `corral`.
 - **Security:** access is the socket's permissions (0600 in a 0700 directory); there
   is no peer-credential check. The terminal parser buffers a whole OSC before
   dispatch, so a program can make it allocate.

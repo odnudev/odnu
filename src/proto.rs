@@ -23,6 +23,7 @@ pub const FEATURES: &[&str] = &[
     "wait.after_turn",
     "keys",
     "turns",
+    "wrap",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
@@ -96,6 +97,21 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("terminal.rename", "Give a terminal a new name."),
     ("terminal.label", "Set or remove labels."),
+    (
+        "wrap.open",
+        "corral wrap: register a terminal whose program runs elsewhere; its input arrives as wrap.input notifications.",
+    ),
+    ("wrap.started", "corral wrap: the wrapped program's pid."),
+    (
+        "wrap.output",
+        "corral wrap (notification): output the wrapped program wrote.",
+    ),
+    (
+        "wrap.typed",
+        "corral wrap (notification): input typed in the outer terminal, for the next turn's prompt.",
+    ),
+    ("wrap.resize", "corral wrap: the outer terminal's new size."),
+    ("wrap.exit", "corral wrap: the wrapped program exited."),
     (
         "status.report",
         "Report a status record from outside the terminal, under a source name.",
@@ -299,6 +315,10 @@ pub struct TerminalInfo {
     /// The latest desktop notification (OSC 777), kept after it is acknowledged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<NoticeInfo>,
+    /// Its program runs in another terminal (tmux, herdr, ...) through `corral wrap`,
+    /// which feeds this one. corral records it but doesn't own the process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapped: bool,
 }
 
 /// One agent turn: from the moment it starts working until done, idle or error
