@@ -9,6 +9,8 @@
 #   fake-wrap    the same with the stand-in agent (no login needed)
 #   herdr        the same in herdr panes (in the corral-trial-herdr image)
 #   fake-herdr   that with the stand-in agent (no login needed)
+#   herdr-interface       herdr with its interface attached, prompts typed through it
+#   fake-herdr-interface  that with the stand-in agent (no login needed)
 #   shell        a shell, to poke around
 set -u
 out_root="${CORRAL_TRIAL_OUT:-/out}"
@@ -80,6 +82,13 @@ case "${1:-trial}" in
   fake-herdr)
     FAKE_AGENT_STEP=0.3 run_trial fake fake-herdr --wrap-in herdr
     ;;
+  herdr-interface)
+    need_login
+    run_trial claude claude-herdr-interface --wrap-in herdr --interface
+    ;;
+  fake-herdr-interface)
+    FAKE_AGENT_STEP=0.3 run_trial fake fake-herdr-interface --wrap-in herdr --interface
+    ;;
   repo)
     tasks="${2:-}"
     spec="$opt/scripts/tasks/$tasks.json"
@@ -100,7 +109,7 @@ case "${1:-trial}" in
     run_trial claude "repo-$tasks" --tasks "$spec" --clone-from "$src"
     ;;
   *)
-    echo "usage: corral-trial [trial|wrap|herdr|login|repo TASKS|fake|fake-wrap|fake-herdr|shell]" >&2
+    echo "usage: corral-trial [trial|wrap|herdr|herdr-interface|login|repo TASKS|fake|fake-wrap|fake-herdr|fake-herdr-interface|shell]" >&2
     exit 64
     ;;
 esac
