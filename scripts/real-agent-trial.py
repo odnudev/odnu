@@ -421,12 +421,16 @@ class Trial:
             log_file = open(self.out / "herdr-server.log", "w")
             self.herdr_proc = subprocess.Popen(["herdr", "server"], env=self.herdr_env(), cwd=str(self.repo), stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT)
             deadline = time.time() + 30
-            while time.time() < deadline:
-                ids = self.herdr_panes(check=False)
-                if ids:
-                    return ids[0]
+            while subprocess.run(["herdr", "workspace", "list"], env=self.herdr_env(), capture_output=True, timeout=30).returncode:
+                if time.time() > deadline:
+                    raise RuntimeError("herdr's server didn't answer; see herdr-server.log")
                 time.sleep(0.3)
-            raise RuntimeError("herdr's server didn't come up; see herdr-server.log")
+            # A fresh server has no workspace until a client or the CLI makes one.
+            made = self.herdr("workspace", "create", "--cwd", str(self.repo), "--label", "corral-trial", "--focus")
+            root = ((found(made, "root_pane") or [{}])[0] or {}).get("pane_id")
+            if not root:
+                raise RuntimeError(f"herdr made a workspace without a pane: {made}")
+            return root
         before = set(self.herdr_panes())
         self.herdr("pane", "split", next(iter(self.panes.values())), "--direction", "right", "--no-focus")
         new = [p for p in self.herdr_panes() if p not in before]
