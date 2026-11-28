@@ -54,6 +54,15 @@ pane ends the agent in corral too, with no turn left open.
 that herdr sees the pane's program as the agent, knows which agent it is, and (for Claude
 Code) shows it at rest after each turn. herdr only tracks agents it knows by name, so there
 the stand-in agent runs under the name `claude`.
+
+With --interface as well, herdr's own interface is attached to that server, in a tmux window
+of the trial's own, and prompts are typed through it: each agent's pane is focused with
+`herdr agent focus`, the prompt is typed into the interface, and Enter is pressed only once
+the text shows in that pane. On top of the herdr checks: the interface takes over the panes'
+size, its sidebar shows each agent (and Claude Code at rest) after each turn, and resizing the
+interface's window reaches every wrapped agent and corral. herdr gets a config of the trial's
+own for this: no first-run screens or update checks, and sidebar rows that read
+"pane agent state".
 """
 
 import argparse
@@ -75,6 +84,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TURN_TIMEOUT = 300  # seconds per wait; real turns can be slow
+
+# herdr's config with --interface: no first-run screens (they would take the typed keys) or
+# update checks, and agent rows in a wider sidebar that the trial can read off the screen.
+HERDR_CONFIG = """\
+onboarding = false
+
+[update]
+version_check = false
+
+[ui]
+sidebar_width = 36
+
+[ui.sidebar.agents]
+rows = [["pane", "agent", "state_text"]]
+"""
 
 
 def log(msg):
@@ -304,15 +328,17 @@ PROFILES = {
 
 
 class Trial:
-    def __init__(self, corral, agent, out, spec=None, src=None, wrap=None):
+    def __init__(self, corral, agent, out, spec=None, src=None, wrap=None, interface=False):
         self.c = corral
         self.p = PROFILES[agent]
         self.spec = spec  # task file (real-repo mode)
         self.src = src  # repo to clone in real-repo mode
         self.wrap = wrap  # "tmux" or "herdr": each agent runs with `corral wrap` in a pane
+        self.interface = interface  # herdr only: prompts are typed through herdr's interface
         self.tmux_socket = f"corral-trial-{os.getpid()}"
         self.herdr_proc = None  # the trial's own herdr server
         self.panes = {}  # terminal id -> its pane
+        self.labels = {}  # herdr pane -> its label, which herdr's sidebar shows
         self.rows = []  # one per task, for the report
         self.latency = {}  # (terminal, turn) -> ms from turn end to its end snapshot
         self.cloned = None
@@ -418,6 +444,10 @@ class Trial:
         """A pane for the next agent: the first pane of a fresh herdr server, then a split
         of the first agent's pane."""
         if self.herdr_proc is None:
+            if self.interface:
+                config = self.scratch / "herdr-config" / "herdr" / "config.toml"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(HERDR_CONFIG)
             log_file = open(self.out / "herdr-server.log", "w")
             self.herdr_proc = subprocess.Popen(["herdr", "server"], env=self.herdr_env(), cwd=str(self.repo), stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT)
             deadline = time.time() + 30
@@ -430,6 +460,8 @@ class Trial:
             root = ((found(made, "root_pane") or [{}])[0] or {}).get("pane_id")
             if not root:
                 raise RuntimeError(f"herdr made a workspace without a pane: {made}")
+            if self.interface:
+                self.interface_start(root)
             return root
         before = set(self.herdr_panes())
         self.herdr("pane", "split", next(iter(self.panes.values())), "--direction", "right", "--no-focus")
@@ -441,6 +473,87 @@ class Trial:
     def herdr_panes(self, check=True):
         panes = (found(self.herdr("pane", "list", check=check), "panes") or [[]])[0]
         return [p["pane_id"] for p in panes if isinstance(p, dict) and "pane_id" in p]
+
+    # ---- herdr's own interface (--interface) ----------------------------------------
+    #
+    # The interface runs in a tmux window of the trial's own, attached to the trial's herdr
+    # server. Keys typed into that window go to the pane herdr has focused.
+
+    UI = "herdr-interface"  # the tmux session holding herdr's interface
+
+    def interface_text(self):
+        return self.tmux("capture-pane", "-p", "-t", self.UI, check=False)
+
+    def save_interface(self, when):
+        (self.out / f"interface-{when}.txt").write_text(self.interface_text())
+
+    def interface_start(self, root):
+        """Attach herdr's interface in a 160x50 window, and check it takes over the panes'
+        size (with no interface attached, herdr sizes them itself)."""
+        before = self.pane_size(root)
+        env = self.herdr_env()
+        herdr = shlex.join(["env", f"XDG_CONFIG_HOME={env['XDG_CONFIG_HOME']}", f"XDG_STATE_HOME={env['XDG_STATE_HOME']}", "herdr"])
+        # If herdr exits, what it said stays in the window for the report.
+        self.tmux("new-session", "-d", "-s", self.UI, "-x", "160", "-y", "50", "-c", str(self.repo), f"{herdr}; echo; echo herdr exited with code $?; sleep 3600")
+        # Once attached, the interface lays the panes out in its own window.
+        deadline = time.time() + 30
+        while True:
+            screen = self.interface_text()
+            if "herdr exited with code" in screen:
+                self.save_interface("start")
+                raise RuntimeError(f"herdr's interface exited. Its window:\n{screen.strip()}")
+            after = self.pane_size(root)
+            if after != before or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        time.sleep(1)
+        self.save_interface("start")
+        named = "corral-trial" in self.interface_text()  # the trial's workspace, in herdr's sidebar
+        self.check("wrap", "herdr's interface is attached and sizes the panes", after != before, f"first pane {before[0]}x{before[1]} with no interface, {after[0]}x{after[1]} with it; the workspace is {'' if named else 'not '}in the sidebar")
+
+    def type_in_interface(self, pane, text):
+        """Focus the agent's pane, type into herdr's interface, and press Enter only once the
+        text shows in that pane. Typed into a shell instead, a prompt would run as a command."""
+        deadline = time.time() + 15
+        while True:
+            # herdr focuses an agent's pane by its id once it knows the pane runs an agent.
+            answer = self.herdr("agent", "focus", pane, check=False)
+            if (found(self.herdr("pane", "get", pane, check=False), "focused") or [False])[0] is True:
+                break
+            if time.time() > deadline:
+                self.save_interface("focus")
+                raise RuntimeError(f"herdr didn't focus {pane}: {answer}")
+            time.sleep(0.5)
+        self.tmux("send-keys", "-t", self.UI, "-l", "--", text)
+        want = " ".join(text.split())[:24]
+        deadline = time.time() + 10
+        while True:
+            shown = " ".join(self.pane_text(pane).split())
+            if want in shown or "[Pasted text" in shown:
+                break
+            if time.time() > deadline:
+                self.save_interface("typing")
+                raise RuntimeError(f"text typed into herdr's interface never showed in {pane}, so Enter wasn't pressed; the interface is in interface-typing.txt")
+            time.sleep(0.3)
+        self.tmux("send-keys", "-t", self.UI, "Enter")
+
+    def interface_shows(self, scenario, pane):
+        """herdr's sidebar row for the pane names the agent, and (for Claude Code) shows it
+        at rest. The stand-in's state means nothing to herdr, so any state goes there."""
+        label = self.labels.get(pane, pane)
+        state = "idle|done" if self.agent == "claude" else r"\w+"
+        rx = re.compile(rf"{re.escape(label)}\W.*?\bclaude\b.*?\b(?:{state})\b")
+        deadline = time.time() + 10
+        hit = None
+        while True:
+            hit = next((m.group(0) for m in map(rx.search, self.interface_text().splitlines()) if m), None)
+            if hit or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        if not hit:
+            self.save_interface(f"{scenario}-{label}")
+        rest = " at rest" if self.agent == "claude" else ""
+        self.check(scenario, f"herdr's interface shows the agent{rest}", hit, repr(hit) if hit else f"no row with {label}, claude and a state; see interface-{scenario}-{label}.txt")
 
     def stand_in_named(self, name, argv):
         """The stand-in agent under a real agent's name, since herdr only tracks agents it
@@ -465,6 +578,9 @@ class Trial:
             self.tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40", "-c", str(self.repo), wrap)
         else:
             pane = self.herdr_pane()
+            if self.interface:
+                self.labels[pane] = f"trial-{name}"  # how herdr's sidebar names the pane
+                self.herdr("pane", "rename", pane, self.labels[pane])
             # Typed into the pane's shell. herdr's own folders stay out of the agent's environment.
             self.herdr("pane", "run", pane, f"cd {shlex.quote(str(self.repo))} && env -u XDG_CONFIG_HOME -u XDG_STATE_HOME {wrap}")
         deadline = time.time() + 20
@@ -515,6 +631,8 @@ class Trial:
             self.tmux("send-keys", "-t", pane, "-l", "--", text)
             time.sleep(0.3)
             self.tmux("send-keys", "-t", pane, "Enter")
+        elif self.interface:
+            self.type_in_interface(pane, text)
         else:
             self.herdr("pane", "send-text", pane, text)
             time.sleep(0.3)
@@ -534,6 +652,8 @@ class Trial:
         self.check(scenario, "the pane shows what corral shows", mine and shown >= 0.8 * len(mine), f"{shown} of {len(mine)} lines of corral's screen are on the pane")
         if self.wrap == "herdr":
             self.herdr_state(scenario, pane)
+        if self.interface:
+            self.interface_shows(scenario, pane)
 
     def herdr_state(self, scenario, pane):
         """herdr knows which agent is in the pane, and (for Claude Code, whose screen herdr
@@ -559,6 +679,16 @@ class Trial:
                 before = self.pane_size(pane)
                 self.tmux("resize-window", "-t", pane, "-x", "100", "-y", "30")
                 resized[tid] = ((30, 100), before)
+        elif self.interface:
+            # A smaller interface window makes herdr lay the panes out again, smaller.
+            before = {tid: self.pane_size(pane) for tid, pane in self.panes.items()}
+            self.save_interface("before-resize")
+            self.tmux("resize-window", "-t", self.UI, "-x", "120", "-y", "40")
+            deadline = time.time() + 10
+            while any(self.pane_size(pane) == before[tid] for tid, pane in self.panes.items()) and time.time() < deadline:
+                time.sleep(0.2)
+            resized = {tid: (None, size) for tid, size in before.items()}
+            self.save_interface("after-resize")
         else:
             # A new pane below the first agent's pane should make that pane shorter. With
             # no client attached, herdr 0.9.5 leaves an existing pane's terminal at its old
@@ -581,7 +711,8 @@ class Trial:
                 time.sleep(0.2)
                 t = self.c.get(tid)
             ok = (t["rows"], t["cols"]) == want and (want == size if size else want != before)
-            self.check("wrap", f"a resize in {self.wrap} reaches corral ({t['name']})", ok, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}, before {before[0]}x{before[1]}")
+            what = "resizing herdr's interface reaches the agent and corral" if self.interface else f"a resize in {self.wrap} reaches corral"
+            self.check("wrap", f"{what} ({t['name']})", ok, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}, before {before[0]}x{before[1]}")
         for tid, pane in self.panes.items():
             if self.wrap == "tmux":
                 self.tmux("kill-session", "-t", pane)
@@ -597,9 +728,9 @@ class Trial:
             self.check("wrap", f"no turn is left open ({t['name']})", not t.get("turn_open"), f"turn_open={t.get('turn_open')}")
 
     def cleanup(self):
-        if self.wrap == "tmux":
+        if self.wrap == "tmux" or self.interface:
             self.tmux("kill-server", check=False)
-        elif self.herdr_proc:
+        if self.herdr_proc:
             self.herdr("server", "stop", check=False)
             try:
                 self.herdr_proc.wait(timeout=10)
@@ -1167,7 +1298,11 @@ class Trial:
             lines.append(f"- repo: {self.spec.get('name', '?')}, a clone of commit {quoted}; the source was only read")
         if self.wrap:
             host = subprocess.run([self.wrap, "-V"], capture_output=True, text=True).stdout.strip() or self.wrap
-            lines.append(f"- each agent ran with `corral wrap` in a pane of {host}; prompts were typed into the pane")
+            if self.interface:
+                window = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip() or "tmux"
+                lines.append(f"- each agent ran with `corral wrap` in a pane of {host}, with herdr's interface attached in a window of {window}; prompts were typed through the interface")
+            else:
+                lines.append(f"- each agent ran with `corral wrap` in a pane of {host}; prompts were typed into the pane")
         lines.append("")
         passed = sum(1 for c in self.checks if c[2])
         if self.stopped:
@@ -1232,6 +1367,10 @@ class Trial:
             for tid, found in sent.items():
                 rows = [f"- `+{(ms - t0) / 1000:7.1f}s` **{t}**: {b}" for ms, t, b in found]
                 lines += [f"### {tid}", ""] + (rows or ["- (none)"]) + [""]
+        shot = self.out / "interface-before-resize.txt"
+        if shot.exists():
+            screen = "\n".join(line.rstrip() for line in shot.read_text().splitlines()).strip("\n")
+            lines += ["## herdr's interface after the last prompt", "", "````", screen, "````", ""]
         if self.notes:
             lines += ["## Notes", ""] + [f"```\n{n}\n```" for n in self.notes]
         (self.out / "REPORT.md").write_text("\n".join(lines) + "\n")
@@ -1246,9 +1385,12 @@ def main():
     ap.add_argument("--tasks", help="JSON task file: run its prompts on a clone of a real repo")
     ap.add_argument("--clone-from", help="with --tasks: the repo to clone (only read)")
     ap.add_argument("--wrap-in", choices=["tmux", "herdr"], help="run each agent with `corral wrap` in a tmux or herdr pane, and type prompts into the pane")
+    ap.add_argument("--interface", action="store_true", help="with --wrap-in herdr: attach herdr's interface in a tmux window and type prompts through it")
     args = ap.parse_args()
     if bool(args.tasks) != bool(args.clone_from):
         ap.error("--tasks and --clone-from go together")
+    if args.interface and args.wrap_in != "herdr":
+        ap.error("--interface goes with --wrap-in herdr")
     spec = json.loads(Path(args.tasks).read_text()) if args.tasks else None
     if spec and spec.get("profile"):
         args.agent = spec["profile"]  # how prompts get answered: "claude" (menus) or "fake"
@@ -1261,7 +1403,7 @@ def main():
         version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip() or "claude (version unknown)"
     log(f"trial folder: {out}")
     log(f"agent: {version}")
-    trial = Trial(c, args.agent, out, spec=spec, src=args.clone_from, wrap=args.wrap_in)
+    trial = Trial(c, args.agent, out, spec=spec, src=args.clone_from, wrap=args.wrap_in, interface=args.interface)
     try:
         trial.run_tasks() if spec else trial.run()
     except Exception as e:
