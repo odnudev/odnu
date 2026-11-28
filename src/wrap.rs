@@ -230,6 +230,7 @@ pub async fn run(opts: Options) -> Result<i32> {
     drop(pty.slave);
     let pid = child.process_id().unwrap_or(0);
     let _ = client.notify("wrap.started", json!({"id": id, "pid": pid}));
+    show_as(&opts.argv[0]);
     let raw = RawMode::enable();
 
     // Everything bound for the program goes through one writer.
@@ -401,6 +402,20 @@ fn exec(argv: &[String], why: Option<String>) -> Result<i32> {
     }
     let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
     bail!("{}: {err}", argv[0])
+}
+
+/// Go by the program's name, as far as tools that look at this terminal's
+/// foreground process can tell. herdr, for one, picks the agent in a pane by that
+/// process's name, and would otherwise see `corral`. On Linux this sets the process
+/// name (`comm`, at most 15 bytes); the full command line still says `corral wrap`.
+fn show_as(program: &str) {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .map(|n| n.as_encoded_bytes().to_vec())
+        .unwrap_or_default();
+    if !name.is_empty() {
+        let _ = std::fs::write("/proc/self/comm", &name[..name.len().min(15)]);
+    }
 }
 
 /// This terminal's size, or 24x80 when there's no terminal.

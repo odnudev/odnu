@@ -1417,6 +1417,17 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     });
     assert_eq!(in_get(&id)["cwd"], repo.to_str().unwrap());
     assert!(in_get(&id)["pid"].as_u64().unwrap() > 0);
+    // The pane's own process goes by the agent's name, so a multiplexer that picks
+    // agents by process name (herdr) sees the agent. Its command line is corral's.
+    let wrapper = s.get(&pane)["pid"].as_u64().unwrap();
+    let comm = std::fs::read_to_string(format!("/proc/{wrapper}/comm")).unwrap();
+    assert_eq!(comm.trim(), "sh");
+    let cmdline = std::fs::read(format!("/proc/{wrapper}/cmdline")).unwrap();
+    assert!(
+        cmdline.starts_with(BIN.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&cmdline)
+    );
 
     // Typed in the pane: the agent works, the pane shows it, corral records the turn.
     s.ok(&["send", &pane, "fix the bug"]);

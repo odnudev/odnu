@@ -49,6 +49,11 @@ into the pane; permission answers and Esc still go through corral. On top of eve
 check: the agent shows in corral as wrapped, each prompt typed in the pane is its turn's
 input, the pane shows what corral shows, a resize in tmux reaches corral, and closing the
 pane ends the agent in corral too, with no turn left open.
+
+--wrap-in herdr does the same in panes of a herdr server of the trial's own, and also checks
+that herdr sees the pane's program as the agent, knows which agent it is, and (for Claude
+Code) shows it at rest after each turn. herdr only tracks agents it knows by name, so there
+the stand-in agent runs under the name `claude`.
 """
 
 import argparse
@@ -211,6 +216,15 @@ def raw_notifications(out, tid, since_ms=0):
     return found
 
 
+def found(obj, key):
+    """Every value under `key` in a JSON document, in document order."""
+    if isinstance(obj, dict):
+        return [v for k, val in obj.items() for v in ([val] if k == key else []) + found(val, key)]
+    if isinstance(obj, list):
+        return [v for item in obj for v in found(item, key)]
+    return []
+
+
 def git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
@@ -295,9 +309,10 @@ class Trial:
         self.p = PROFILES[agent]
         self.spec = spec  # task file (real-repo mode)
         self.src = src  # repo to clone in real-repo mode
-        self.wrap = wrap  # "tmux": each agent runs with `corral wrap` in a tmux pane
+        self.wrap = wrap  # "tmux" or "herdr": each agent runs with `corral wrap` in a pane
         self.tmux_socket = f"corral-trial-{os.getpid()}"
-        self.panes = {}  # terminal id -> its tmux session
+        self.herdr_proc = None  # the trial's own herdr server
+        self.panes = {}  # terminal id -> its pane
         self.rows = []  # one per task, for the report
         self.latency = {}  # (terminal, turn) -> ms from turn end to its end snapshot
         self.cloned = None
@@ -366,7 +381,10 @@ class Trial:
         self.c.cli("keys", tid, "esc")
         self.notes.append(f"a dialog that wasn't a permission prompt ({att.get('msg')!r}) was dismissed with Esc")
 
-    # ---- wrap mode: the agent in a tmux pane --------------------------------------
+    # ---- wrap mode: the agent in a tmux or herdr pane ------------------------------
+    #
+    # self.panes maps each wrapped agent's corral terminal to its pane: a tmux session
+    # name, or a herdr pane id.
 
     def tmux(self, *args, check=True):
         env = dict(self.c.env)
@@ -376,73 +394,217 @@ class Trial:
             raise RuntimeError(f"tmux {' '.join(args)} failed: {p.stderr.strip()}")
         return p.stdout
 
+    def herdr(self, *args, check=True, text=False):
+        """The herdr CLI, against the trial's own herdr server. Answers are JSON, parsed,
+        except with text=True."""
+        p = subprocess.run(["herdr", *args], env=self.herdr_env(), capture_output=True, text=True, timeout=30)
+        if check and p.returncode:
+            raise RuntimeError(f"herdr {' '.join(args)} failed: {(p.stderr or p.stdout).strip()}")
+        if text:
+            return p.stdout
+        try:
+            return json.loads(p.stdout)
+        except ValueError:
+            return {}
+
+    def herdr_env(self):
+        # herdr keeps its socket, config and saved sessions here, out of the home volume.
+        env = dict(self.c.env, XDG_CONFIG_HOME=str(self.scratch / "herdr-config"), XDG_STATE_HOME=str(self.scratch / "herdr-state"))
+        for k in ("TMUX", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH"):
+            env.pop(k, None)
+        return env
+
+    def herdr_pane(self):
+        """A pane for the next agent: the first pane of a fresh herdr server, then a split
+        of the first agent's pane."""
+        if self.herdr_proc is None:
+            log_file = open(self.out / "herdr-server.log", "w")
+            self.herdr_proc = subprocess.Popen(["herdr", "server"], env=self.herdr_env(), cwd=str(self.repo), stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT)
+            deadline = time.time() + 30
+            while subprocess.run(["herdr", "workspace", "list"], env=self.herdr_env(), capture_output=True, timeout=30).returncode:
+                if time.time() > deadline:
+                    raise RuntimeError("herdr's server didn't answer; see herdr-server.log")
+                time.sleep(0.3)
+            # A fresh server has no workspace until a client or the CLI makes one.
+            made = self.herdr("workspace", "create", "--cwd", str(self.repo), "--label", "corral-trial", "--focus")
+            root = ((found(made, "root_pane") or [{}])[0] or {}).get("pane_id")
+            if not root:
+                raise RuntimeError(f"herdr made a workspace without a pane: {made}")
+            return root
+        before = set(self.herdr_panes())
+        self.herdr("pane", "split", next(iter(self.panes.values())), "--direction", "right", "--no-focus")
+        new = [p for p in self.herdr_panes() if p not in before]
+        if not new:
+            raise RuntimeError("herdr didn't open a second pane")
+        return new[0]
+
+    def herdr_panes(self, check=True):
+        panes = (found(self.herdr("pane", "list", check=check), "panes") or [[]])[0]
+        return [p["pane_id"] for p in panes if isinstance(p, dict) and "pane_id" in p]
+
+    def stand_in_named(self, name, argv):
+        """The stand-in agent under a real agent's name, since herdr only tracks agents it
+        knows by name. corral wrap takes the name; the program is still the stand-in."""
+        bin_dir = self.scratch / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        path = bin_dir / name
+        path.write_text(f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n')
+        path.chmod(0o755)
+        return str(path)
+
     def launch(self, name, argv):
-        """Start an agent: in corral, or with `corral wrap` in a tmux pane (--wrap-in tmux)."""
+        """Start an agent: in corral, or with `corral wrap` in a pane (--wrap-in tmux|herdr)."""
         if not self.wrap:
             return self.c.cli("run", "--bg", "--name", name, "--cwd", str(self.repo), "--size", "40x120", "--", *argv).split()[0]
         exe = os.path.abspath(shutil.which(self.c.exe) or self.c.exe)  # the pane starts in the repo
-        self.tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40", "-c", str(self.repo), shlex.join([exe, "wrap", "--name", name, "--", *argv]))
+        if self.wrap == "herdr" and self.agent == "fake":
+            argv = [self.stand_in_named("claude", argv)]
+        wrap = shlex.join([exe, "wrap", "--name", name, "--", *argv])
+        if self.wrap == "tmux":
+            pane = name
+            self.tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40", "-c", str(self.repo), wrap)
+        else:
+            pane = self.herdr_pane()
+            # Typed into the pane's shell. herdr's own folders stay out of the agent's environment.
+            self.herdr("pane", "run", pane, f"cd {shlex.quote(str(self.repo))} && env -u XDG_CONFIG_HOME -u XDG_STATE_HOME {wrap}")
         deadline = time.time() + 20
         while time.time() < deadline:
             for t in json.loads(self.c.cli("ls", "--json")):
                 if t.get("name") == name and t.get("wrapped") and t.get("pid"):
-                    self.panes[t["id"]] = name
-                    rows, cols = self.pane_size(name)
-                    self.check("wrap", f"{name} runs wrapped in a tmux pane, at the pane's size", (t["rows"], t["cols"]) == (rows, cols), f"corral {t['rows']}x{t['cols']}, pane {rows}x{cols}, pid {t['pid']}")
+                    self.panes[t["id"]] = pane
+                    rows, cols = self.pane_size(pane)
+                    self.check("wrap", f"{name} runs wrapped in a {self.wrap} pane, at the pane's size", (t["rows"], t["cols"]) == (rows, cols), f"corral {t['rows']}x{t['cols']}, pane {rows}x{cols}, pid {t['pid']}")
+                    if self.wrap == "herdr":
+                        self.herdr_sees(name, pane, argv)
                     return t["id"]
             time.sleep(0.2)
-        raise RuntimeError(f"{name} never showed up in corral after `corral wrap` in tmux. The pane:\n{self.tmux('capture-pane', '-p', '-t', name, check=False)}")
+        raise RuntimeError(f"{name} never showed up in corral after `corral wrap` in {self.wrap}. The pane:\n{self.pane_text(pane)}")
 
-    def pane_size(self, name):
-        rows, cols = self.tmux("display-message", "-p", "-t", name, "#{pane_height} #{pane_width}").split()
+    def herdr_sees(self, name, pane, argv):
+        """herdr picks the agent in a pane by its foreground process's name, and corral wrap
+        takes the agent's name."""
+        want = os.path.basename(argv[0])[:15]
+        deadline = time.time() + 5
+        names = []
+        while want not in names and time.time() < deadline:
+            names = found(self.herdr("pane", "process-info", "--pane", pane, check=False), "name")
+            time.sleep(0.2)
+        self.check("wrap", f"herdr sees {name}'s pane running {want}", want in names, f"foreground processes: {names}")
+
+    def pane_size(self, pane):
+        if self.wrap == "tmux":
+            rows, cols = self.tmux("display-message", "-p", "-t", pane, "#{pane_height} #{pane_width}").split()
+        else:
+            # herdr names the pane's shell; its terminal is the pane's.
+            shell = (found(self.herdr("pane", "process-info", "--pane", pane), "shell_pid") or [None])[0]
+            tty = os.readlink(f"/proc/{shell}/fd/0")
+            rows, cols = subprocess.run(["stty", "-F", tty, "size"], capture_output=True, text=True, check=True).stdout.split()
         return int(rows), int(cols)
 
+    def pane_text(self, pane):
+        if self.wrap == "tmux":
+            return self.tmux("capture-pane", "-p", "-t", pane, check=False)
+        return self.herdr("pane", "read", pane, "--source", "visible", check=False, text=True)
+
     def type(self, tid, text):
-        """A prompt: typed into the agent's tmux pane in wrap mode, else sent through corral."""
-        name = self.panes.get(tid)
-        if not name:
+        """A prompt: typed into the agent's pane in wrap mode, else sent through corral."""
+        pane = self.panes.get(tid)
+        if not pane:
             self.c.cli("send", tid, text)
-            return
-        self.tmux("send-keys", "-t", name, "-l", "--", text)
-        time.sleep(0.3)
-        self.tmux("send-keys", "-t", name, "Enter")
+        elif self.wrap == "tmux":
+            self.tmux("send-keys", "-t", pane, "-l", "--", text)
+            time.sleep(0.3)
+            self.tmux("send-keys", "-t", pane, "Enter")
+        else:
+            self.herdr("pane", "send-text", pane, text)
+            time.sleep(0.3)
+            self.herdr("pane", "send-keys", pane, "Enter")
 
     def typed(self, scenario, tid, turn, prompt):
-        """Wrap mode: the prompt typed in the pane is the turn's input, and the pane shows
-        what corral shows once the agent is done."""
-        if not self.panes.get(tid):
+        """Wrap mode: the prompt typed in the pane is the turn's input, the pane shows what
+        corral shows once the agent is done, and herdr (in herdr) tracks the agent."""
+        pane = self.panes.get(tid)
+        if not pane:
             return
         got = " ".join((turn.get("input") or "").split())
         self.check(scenario, "the prompt typed in the pane is the turn's input", got == " ".join(prompt.split()), f"input={got[:80]!r}")
-        pane = {line.rstrip() for line in self.tmux("capture-pane", "-p", "-t", self.panes[tid]).splitlines()}
+        shown_on_pane = {line.rstrip() for line in self.pane_text(pane).splitlines()}
         mine = [line.rstrip() for line in self.c.read(tid).splitlines() if line.strip()]
-        shown = sum(1 for line in mine if line in pane)
+        shown = sum(1 for line in mine if line in shown_on_pane)
         self.check(scenario, "the pane shows what corral shows", mine and shown >= 0.8 * len(mine), f"{shown} of {len(mine)} lines of corral's screen are on the pane")
+        if self.wrap == "herdr":
+            self.herdr_state(scenario, pane)
 
-    def wrap_end(self, tid):
-        """Wrap mode, after the last prompt: a resize in tmux reaches corral, and closing the
-        pane ends the agent in corral too, with no turn left open."""
-        name = self.panes[tid]
-        self.tmux("resize-window", "-t", name, "-x", "100", "-y", "30")
-        want = self.pane_size(name)
-        t = self.c.get(tid)
+    def herdr_state(self, scenario, pane):
+        """herdr knows which agent is in the pane, and (for Claude Code, whose screen herdr
+        reads) shows it at rest once the turn is over."""
         deadline = time.time() + 10
-        while (t["rows"], t["cols"]) != want and time.time() < deadline:
-            time.sleep(0.2)
+        while True:
+            info = self.herdr("pane", "get", pane, check=False)
+            agent = (found(info, "agent") or [None])[0]
+            status = str((found(info, "agent_status") or [""])[0]).lower()
+            if agent == "claude" and (self.agent != "claude" or status in ("idle", "done")) or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        self.check(scenario, "herdr recognises the agent", agent == "claude", f"agent={agent!r}, status={status!r}")
+        if self.agent == "claude":
+            self.check(scenario, "herdr shows the agent at rest after the turn", status in ("idle", "done"), f"status={status!r}")
+
+    def wrap_end(self):
+        """Wrap mode, after the last prompt: a resize reaches corral, and closing each pane
+        ends its agent in corral too, with no turn left open."""
+        resized = {}  # terminal id -> (the size it should get, or None for "any other size", the size before)
+        if self.wrap == "tmux":
+            for tid, pane in self.panes.items():
+                before = self.pane_size(pane)
+                self.tmux("resize-window", "-t", pane, "-x", "100", "-y", "30")
+                resized[tid] = ((30, 100), before)
+        else:
+            # A new pane below the first agent's pane should make that pane shorter. With
+            # no client attached, herdr 0.9.5 leaves an existing pane's terminal at its old
+            # size, and then there's no resize for corral to follow.
+            tid, pane = next(iter(self.panes.items()))
+            before = self.pane_size(pane)
+            self.herdr("pane", "split", pane, "--direction", "down", "--no-focus")
+            deadline = time.time() + 5
+            while self.pane_size(pane) == before and time.time() < deadline:
+                time.sleep(0.2)
+            if self.pane_size(pane) != before:
+                resized[tid] = (None, before)
+            else:
+                self.notes.append(f"herdr didn't resize the pane's terminal when it split the pane (still {before[0]}x{before[1]}), so there was no resize for corral to follow. Following a resize is checked in tmux.")
+        for tid, (size, before) in resized.items():
+            pane, t = self.panes[tid], self.c.get(tid)
+            want = self.pane_size(pane)
+            deadline = time.time() + 10
+            while (t["rows"], t["cols"]) != want and time.time() < deadline:
+                time.sleep(0.2)
+                t = self.c.get(tid)
+            ok = (t["rows"], t["cols"]) == want and (want == size if size else want != before)
+            self.check("wrap", f"a resize in {self.wrap} reaches corral ({t['name']})", ok, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}, before {before[0]}x{before[1]}")
+        for tid, pane in self.panes.items():
+            if self.wrap == "tmux":
+                self.tmux("kill-session", "-t", pane)
+            else:
+                self.herdr("pane", "close", pane)
             t = self.c.get(tid)
-        self.check("wrap", f"a resize in tmux reaches corral ({name})", want == (30, 100) and (t["rows"], t["cols"]) == want, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}")
-        self.tmux("kill-session", "-t", name)
-        deadline = time.time() + 20
-        while t["life"] != "exited" and time.time() < deadline:
-            time.sleep(0.2)
-            t = self.c.get(tid)
-        how = f"signal {t.get('exit_signal')}" if t.get("exit_signal") else f"exit code {t.get('exit_code')}"
-        self.check("wrap", f"closing the pane ends the agent in corral too ({name})", t["life"] == "exited", f"life={t['life']}, {how}")
-        self.check("wrap", f"no turn is left open ({name})", not t.get("turn_open"), f"turn_open={t.get('turn_open')}")
+            deadline = time.time() + 20
+            while t["life"] != "exited" and time.time() < deadline:
+                time.sleep(0.2)
+                t = self.c.get(tid)
+            how = f"signal {t.get('exit_signal')}" if t.get("exit_signal") else f"exit code {t.get('exit_code')}"
+            self.check("wrap", f"closing the pane ends the agent in corral too ({t['name']})", t["life"] == "exited", f"life={t['life']}, {how}")
+            self.check("wrap", f"no turn is left open ({t['name']})", not t.get("turn_open"), f"turn_open={t.get('turn_open')}")
 
     def cleanup(self):
-        if self.wrap:
+        if self.wrap == "tmux":
             self.tmux("kill-server", check=False)
+        elif self.herdr_proc:
+            self.herdr("server", "stop", check=False)
+            try:
+                self.herdr_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.herdr_proc.kill()
 
     # ---- driving an agent -----------------------------------------------------------
 
@@ -450,7 +612,7 @@ class Trial:
         tid = self.launch(name, argv)
         self.rec.attach(tid)
         self.tids.append(tid)
-        log(f"started {name} as {tid}{' in a tmux pane' if self.wrap else ''}: {' '.join(argv)}")
+        log(f"started {name} as {tid}{f' in a {self.wrap} pane' if self.wrap else ''}: {' '.join(argv)}")
         # Get past first-run screens (folder trust). An agent can report status while a
         # dialog is up (Claude Code reports the trust dialog as blocked), so "ready" means
         # reported idle, or an empty prompt on screen, with no trust dialog showing.
@@ -683,8 +845,8 @@ class Trial:
             self.scenario("B", b, self.p["shell"], expect=self.p["expect"].get("shell"), asks=True)
         self.scenario("D", b, self.p["note"], expect=self.p["expect"].get("note"), asks=True)
         self.scenario("E", b, self.p["denied"], deny=True)
-        for tid in self.panes:
-            self.wrap_end(tid)
+        if self.panes:
+            self.wrap_end()
 
         self.save_state()
         self.c.cli("server", "stop", check=False)
@@ -768,8 +930,8 @@ class Trial:
         self.check("setup", "agent reports status with OSC 7501", t["reported"], f"summary={t['summary']}")
         for task in s["tasks"]:
             self.task(a, task)
-        for tid in self.panes:
-            self.wrap_end(tid)
+        if self.panes:
+            self.wrap_end()
         final = worktree_snapshot(self.repo, self.scratch)
         diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
         (self.out / "all-changes.diff").write_text(diff)
@@ -1004,8 +1166,8 @@ class Trial:
             quoted = f"`` {cloned} ``" if "`" in cloned else f"`{cloned}`"  # a subject may hold backticks
             lines.append(f"- repo: {self.spec.get('name', '?')}, a clone of commit {quoted}; the source was only read")
         if self.wrap:
-            tmux = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip()
-            lines.append(f"- each agent ran with `corral wrap` in a pane of {tmux}; prompts were typed into the pane")
+            host = subprocess.run([self.wrap, "-V"], capture_output=True, text=True).stdout.strip() or self.wrap
+            lines.append(f"- each agent ran with `corral wrap` in a pane of {host}; prompts were typed into the pane")
         lines.append("")
         passed = sum(1 for c in self.checks if c[2])
         if self.stopped:
@@ -1083,7 +1245,7 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--tasks", help="JSON task file: run its prompts on a clone of a real repo")
     ap.add_argument("--clone-from", help="with --tasks: the repo to clone (only read)")
-    ap.add_argument("--wrap-in", choices=["tmux"], help="run each agent with `corral wrap` in a tmux pane, and type prompts into the pane")
+    ap.add_argument("--wrap-in", choices=["tmux", "herdr"], help="run each agent with `corral wrap` in a tmux or herdr pane, and type prompts into the pane")
     args = ap.parse_args()
     if bool(args.tasks) != bool(args.clone_from):
         ap.error("--tasks and --clone-from go together")
