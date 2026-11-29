@@ -496,6 +496,61 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
 }
 
 impl TurnInfo {
+    /// What sharing the checkout meant for this turn, a line each: files only another
+    /// agent wrote (undo leaves them), files this agent and another both wrote (undo
+    /// needs force), and files no call wrote. Empty when no other agent worked in the
+    /// checkout during the turn.
+    pub fn shared_lines(&self) -> Vec<String> {
+        if self.overlaps.is_empty() {
+            return Vec::new();
+        }
+        let also = self.overlaps.join(", ");
+        if self.files.iter().all(|f| f.by.is_empty()) {
+            return vec![format!("shared checkout: may include changes from {also}")];
+        }
+        let mut theirs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let (mut both, mut unnamed) = (Vec::new(), Vec::new());
+        for f in &self.files {
+            let mine = f.by.contains(&self.name);
+            let others: Vec<&str> =
+                f.by.iter()
+                    .filter(|b| **b != self.name)
+                    .map(String::as_str)
+                    .collect();
+            match (mine, others.is_empty()) {
+                (false, true) => unnamed.push(f.path.as_str()),
+                (false, false) => {
+                    for o in others {
+                        theirs.entry(o).or_default().push(&f.path);
+                    }
+                }
+                (true, false) => both.push(f.path.as_str()),
+                (true, true) => {}
+            }
+        }
+        let mut lines = Vec::new();
+        for (who, files) in theirs {
+            let them = if files.len() == 1 { "it" } else { "them" };
+            lines.push(format!(
+                "shared checkout: {} by {who}, not this agent; undo leaves {them} alone",
+                files.join(", ")
+            ));
+        }
+        if !both.is_empty() {
+            lines.push(format!(
+                "shared checkout: {} by this agent and another; undo needs force",
+                both.join(", ")
+            ));
+        }
+        if !unnamed.is_empty() {
+            lines.push(format!(
+                "shared checkout: {} written by no call; a command did it, or {also}",
+                unnamed.join(", ")
+            ));
+        }
+        lines
+    }
+
     /// One line for lists: the agent's closing message, else the prompt. A turn no prompt
     /// started was started by the agent itself (Claude Code does this when a background
     /// task it launched ends), and says so.
@@ -583,6 +638,45 @@ pub fn key_bytes(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn(files: Value, overlaps: &[&str]) -> TurnInfo {
+        serde_json::from_value(json!({
+            "terminal": "t1", "name": "alpha", "turn": 1, "state": "finished",
+            "review": "unreviewed", "files": files, "overlaps": overlaps,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_shared_checkout_says_which_files_another_agent_wrote() {
+        let alone = turn(
+            json!([{"path": "a.rs", "status": "M", "by": ["alpha"]}]),
+            &[],
+        );
+        assert!(alone.shared_lines().is_empty());
+        let uncredited = turn(json!([{"path": "a.rs", "status": "M"}]), &["t2 turn 1"]);
+        assert_eq!(
+            uncredited.shared_lines(),
+            ["shared checkout: may include changes from t2 turn 1"]
+        );
+        let shared = turn(
+            json!([
+                {"path": "a.rs", "status": "M", "by": ["alpha"]},
+                {"path": "b.rs", "status": "A", "by": ["beta"]},
+                {"path": "c.rs", "status": "M", "by": ["alpha", "beta"]},
+                {"path": "Cargo.lock", "status": "M"},
+            ]),
+            &["t2 turn 1"],
+        );
+        assert_eq!(
+            shared.shared_lines(),
+            [
+                "shared checkout: b.rs by beta, not this agent; undo leaves it alone",
+                "shared checkout: c.rs by this agent and another; undo needs force",
+                "shared checkout: Cargo.lock written by no call; a command did it, or t2 turn 1",
+            ]
+        );
+    }
 
     #[test]
     fn keys_respect_application_cursor_mode() {

@@ -112,9 +112,14 @@ How it stays safe and honest:
   Forcing first snapshots the current state as a backup.
 - **Undo waits for working agents.** It refuses while an agent is working in
   the same checkout, because you'd be editing files under it.
-- **Shared checkouts are flagged.** When two agents' turns overlap in time in the
-  same checkout, each turn says so, because their changes can mix. One worktree
-  per agent gives clean turns.
+- **Shared checkouts are flagged, and each change is credited.** When two agents'
+  turns overlap in time in the same checkout, each turn says so, because their
+  changes can mix. For agents with a session log (Claude Code), each changed file is
+  credited to the agents whose edit calls wrote it while the turn was open. Undo then
+  leaves alone the files that only another agent wrote, and asks for `--force` before
+  it touches a file both wrote. A file no call wrote (a formatter's output, say) can't
+  be credited, and undo treats it as before. One worktree per agent still gives the
+  cleanest turns.
 - **Edits between turns are flagged and left out.** Files changed before a turn
   started, by you or another tool, are not counted in it, and the turn notes
   that this happened.
@@ -327,7 +332,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 69 unit tests and 32 end-to-end tests against a real server process:
+`cargo test` runs 71 unit tests and 33 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -391,6 +396,10 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   Unit tests cover reading a log (whole lines only, results matched to calls, the
   window, the cap, nothing that could act on a terminal) and finding one (a file left
   by an earlier process with the same pid, a session id that is a path).
+- **Shared checkouts:** two of those stand-ins in one checkout, with turns that
+  overlap. Each file is credited to the agent that wrote it, or to both. Undo stops
+  at the file both wrote, and with `--force` leaves the other agent's own file alone.
+  A unit test covers what counts: edit calls that worked, made during the turn.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -540,6 +549,12 @@ its task, and a prompt answered no. The last call of a turn reached the log afte
 turn ended and was picked up when the turn was read again. Claude Code holds a turn
 open while a background subagent it started is still running, so that subagent's
 calls land in the same turn.
+
+The same way, two Claude Code sessions worked in one checkout at once. One wrote two
+files and ran a 4-second command, and the other wrote a file of its own and one of
+the first's. Each file of each turn was credited to the session that wrote it. Undo
+of the first turn stopped at the file both wrote, and with `--force` removed the
+first session's files and left the second's as it was.
 
 Not covered yet: long turns with compaction, several agents in one checkout on a real
 repository, and other agents (Codex, Gemini CLI).

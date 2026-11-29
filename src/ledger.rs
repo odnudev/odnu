@@ -44,6 +44,12 @@ pub struct FileChange {
     pub added: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u64>,
+    /// The agents, by terminal name, whose edit calls wrote this file while the turn
+    /// was open: this turn's own, and others working in the same checkout. Empty when
+    /// no call named it (a command changed it, or something outside the agents) or no
+    /// session log could be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -235,6 +241,7 @@ pub fn diff_files(repo: &Repo, a: &str, b: &str) -> Result<Vec<FileChange>> {
                 status: status.chars().next().unwrap_or('M').to_string(),
                 added,
                 removed,
+                by: Vec::new(),
             });
         }
     }

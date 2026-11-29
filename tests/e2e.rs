@@ -2086,3 +2086,124 @@ fn each_turn_lists_what_its_agent_ran_from_the_agents_session_log() {
         ]
     );
 }
+
+/// Each changed file of a turn with the agents credited for it: (path, by).
+fn credits(turn: &Value) -> Vec<(String, Value)> {
+    turn["files"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|f| {
+                    let by = f.get("by").cloned().unwrap_or(json!([]));
+                    (f["path"].as_str().unwrap_or("").to_string(), by)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn in_a_shared_checkout_each_file_is_credited_and_undo_leaves_the_other_agents_alone() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let config = s.dir.join("claude-config");
+    let start = |name: &str| {
+        let out = s
+            .cmd()
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .args([
+                "run",
+                "--bg",
+                "--name",
+                name,
+                "--cwd",
+                repo.to_str().unwrap(),
+            ])
+            .args(["--", "python3", FAKE_CLAUDE])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        first_field(&String::from_utf8_lossy(&out.stdout))
+    };
+    let alpha = start("alpha");
+    let beta = start("beta");
+    std::thread::sleep(Duration::from_millis(600));
+
+    // alpha writes two files and works on. Meanwhile beta writes one of its own, and
+    // one that alpha wrote too.
+    s.ok(&[
+        "send",
+        &alpha,
+        "[write a.txt: from alpha] [write c.txt: alpha's] `sleep 2`",
+    ]);
+    std::thread::sleep(Duration::from_millis(900));
+    s.ok(&[
+        "send",
+        &beta,
+        "[write b.txt: from beta] [write c.txt: beta's]",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    let credited = |id: &str, want: Vec<(&str, Value)>| {
+        let want: Vec<(String, Value)> =
+            want.into_iter().map(|(p, b)| (p.to_string(), b)).collect();
+        s.eventually("the turn's credits", Duration::from_secs(12), || {
+            let got = credits(&s.settled_turn(id, 1));
+            if got == want {
+                None
+            } else {
+                Some(format!("{got:?}"))
+            }
+        });
+    };
+    credited(
+        &alpha,
+        vec![
+            ("a.txt", json!(["alpha"])),
+            ("b.txt", json!(["beta"])),
+            ("c.txt", json!(["alpha", "beta"])),
+        ],
+    );
+    // alpha wrote nothing while beta's turn was open.
+    credited(
+        &beta,
+        vec![("b.txt", json!(["beta"])), ("c.txt", json!(["beta"]))],
+    );
+    let listed = s.ok(&["turns", &alpha]);
+    assert!(
+        listed.contains("b.txt by beta, not this agent; undo leaves it alone"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("c.txt by this agent and another; undo needs force"),
+        "{listed}"
+    );
+
+    // Undo stops at the file both wrote, and with force leaves beta's own file alone.
+    let out = s.cli(&["undo", &alpha, "1"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(
+        said.contains("Another agent wrote these files too: c.txt (beta)"),
+        "{said}"
+    );
+    assert!(repo.join("a.txt").exists(), "nothing was touched");
+    let said = s.ok(&["undo", &alpha, "1", "--force"]);
+    assert!(
+        said.contains("left as they are, written by another agent: b.txt (beta)"),
+        "{said}"
+    );
+    assert!(
+        !repo.join("a.txt").exists() && !repo.join("c.txt").exists(),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+        "from beta\n"
+    );
+}

@@ -106,6 +106,17 @@ impl Drop for Restore {
     }
 }
 
+/// The strings in a JSON array; nothing for anything else.
+fn strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn sort_key(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
 }
@@ -698,11 +709,8 @@ impl Ui {
                 }
             }
         }
-        if !t.overlaps.is_empty() {
-            lines.push(format!(
-                "⚠ shared checkout: may include changes from {}",
-                t.overlaps.join(", ")
-            ));
+        for line in t.shared_lines() {
+            lines.push(format!("⚠ {line}"));
         }
         if t.gap {
             lines.push("· files changed before this turn started are not counted".into());
@@ -766,8 +774,15 @@ impl Ui {
                     .chars()
                     .take(10)
                     .collect();
+                let left = strings(&v["left"]);
                 self.flash(match action {
                     "keep" => format!("kept {} turn {}", t.name, t.turn),
+                    _ if !left.is_empty() => format!(
+                        "undid {} turn {} · left another agent's {} · backup {backup}",
+                        t.name,
+                        t.turn,
+                        left.join(", ")
+                    ),
                     _ => format!("undid {} turn {} · backup {backup}", t.name, t.turn),
                 });
                 if let Some(r) = self.review.as_mut() {
@@ -778,18 +793,16 @@ impl Ui {
                 }
                 self.load_diff().await?;
             }
+            Ok(v) if !strings(&v["shared"]).is_empty() => {
+                self.flash(format!(
+                    "another agent wrote these too: {} · U undoes anyway (what it wrote goes to a backup)",
+                    strings(&v["shared"]).join(", ")
+                ));
+            }
             Ok(v) => {
-                let conflicts: Vec<String> = v["conflicts"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 self.flash(format!(
                     "edited since the turn: {} · U undoes anyway (your edits go to a backup)",
-                    conflicts.join(", ")
+                    strings(&v["conflicts"]).join(", ")
                 ));
             }
             Err(e) => self.flash(format!("{e}")),
