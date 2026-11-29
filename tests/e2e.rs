@@ -1374,6 +1374,58 @@ fn the_wrap_api_feeds_a_terminal_whose_program_runs_elsewhere() {
 }
 
 #[test]
+fn a_long_pasted_prompt_is_the_turns_whole_input() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    let id = opened["result"]["id"].as_str().unwrap().to_string();
+    w.call("wrap.started", json!({"id": id, "pid": 0}));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=idle:app=fake\x1b\\> ",
+    ));
+
+    // A draft thrown away with Ctrl-C, then a task of about 2,500 characters pasted
+    // in the way a terminal sends it: bracketed, in pieces, with carriage returns for
+    // its line breaks.
+    w.send_line(&wrap_note("wrap.typed", &id, b"a draft\x03"));
+    let task: String = (1..=40)
+        .map(|n| format!("Step {n}: measure it, change it, test it, and measure it again.\n"))
+        .collect();
+    let body = task.replace('\n', "\r");
+    let pieces: Vec<&[u8]> = body.as_bytes().chunks(1000).collect();
+    for (i, piece) in pieces.iter().enumerate() {
+        let mut data = Vec::new();
+        if i == 0 {
+            data.extend_from_slice(b"\x1b[200~");
+        }
+        data.extend_from_slice(piece);
+        if i == pieces.len() - 1 {
+            data.extend_from_slice(b"\x1b[201~\r");
+        }
+        w.send_line(&wrap_note("wrap.typed", &id, &data));
+    }
+
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=done:app=fake\x1b\\",
+    ));
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], task.trim_end());
+}
+
+#[test]
 fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     let s = Server::start("");
     let repo = s.repo("app");

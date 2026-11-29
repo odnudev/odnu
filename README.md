@@ -126,7 +126,8 @@ Limits:
 - Snapshots are unreferenced git objects, so `git gc` may prune them after about
   two weeks.
 - The prompt shown with a turn is reconstructed from what was typed or sent, so
-  it is best effort.
+  it is best effort. Ctrl-C throws away what was typed before it, and a prompt
+  over 64 KB keeps its end, marked with `…`.
 
 Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 22 ms with nothing changed, and 32–42 ms with five files changed. A cold first
