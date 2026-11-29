@@ -140,6 +140,52 @@ snapshots go at the next `git gc`. The repositories with a ledger are listed in
 `~/.local/state/corral/ledgers`, so they are found again; deleting the ref
 (`git update-ref -d refs/corral/ledger`) forgets a repository's ledger.
 
+### What each turn ran
+
+A diff shows what changed, not the commands that ran, what was only read, or what
+failed. For Claude Code, each turn also lists its agent's tool calls, read from
+Claude Code's own session log: every command, edit, read, fetch and subagent, and
+what failed with what came back.
+
+```console
+$ corral turns
+t1   claude         turn 1   unreviewed  1 files  +3    -0    Added the parser tests
+     ran 3 commands · 1 edit · 2 reads · 1 other · 1 failed
+     ✗ $ cargo test parser → Exit code 101 · error[E0425]: cannot find function `parse_line`
+$ corral ran claude 1
+t1 turn 1: ran 3 commands · 1 edit · 2 reads · 1 other · 1 failed
+   +0:04  read src/parser.rs
+   +0:06  agent Find the existing tests
+   +0:07  grep fn parse in tests  (agent: Find the existing tests)
+   +0:12  write tests/parser.rs
+   +0:15  ✗ $ cargo test parser
+          → Exit code 101 · error[E0425]: cannot find function `parse_line`
+   +0:41  $ cargo test parser
+   +0:58  $ git status
+  from /home/you/.claude/projects/-home-you-code-app/5f0c….jsonl
+```
+
+The review queue shows the list above the diff, with reads and searches only
+counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](docs/PROTOCOL.md)).
+
+- **How the log is found.** While Claude Code runs, it keeps
+  `<config>/sessions/<pid>.json`, which names its session. `<config>` is
+  `$CLAUDE_CONFIG_DIR` from the program's own environment, or `~/.claude`. corral
+  takes the session of the terminal's program, or of one it started (from a shell,
+  say), and reads `<config>/projects/<folder>/<session>.jsonl` and the logs of its
+  subagents.
+- **What a turn gets.** The calls made while it was open, plus any made after the
+  turn before ended (by a subagent left running, say), marked as made before the
+  turn. Up to 400 calls, each argument up to 1,000 characters on one line, and each
+  error up to 300.
+- **When it is read.** When the turn ends, and again 2 s later, since Claude Code
+  writes its log about a tenth of a second after the fact.
+- **It is saved with the turn**, in the ledger. Commands are kept as they were run,
+  so a secret on a command line is kept too, as in shell history.
+- **It is not an interface.** The session log is Claude Code's own and undocumented
+  (checked with 2.1.332). If it changes, turns lose this list and nothing else.
+  Other agents don't get one yet.
+
 Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 22 ms with nothing changed, and 32–42 ms with five files changed. A cold first
 run took 175 ms. Snapshots run on a background thread, never under the server
@@ -281,7 +327,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 53 unit tests and 28 end-to-end tests against a real server process:
+`cargo test` runs 69 unit tests and 32 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -337,6 +383,14 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   guard (including the forced path and its backup) are covered, as are overlap flags
   and the guard against editing under a working agent, turns outside git, the
   ledger switched off, and keep/undo from the TUI's review queue.
+- **What each turn ran:** a stand-in for Claude Code (`examples/fake-claude.py`)
+  keeps a session log the way Claude Code does, written a moment late. Each turn
+  lists only its own calls: commands that worked and failed, a prompt answered no,
+  and a subagent's calls under its task. The log is found from the agent's own
+  environment, read again once it has caught up, and still there after a restart.
+  Unit tests cover reading a log (whole lines only, results matched to calls, the
+  window, the cap, nothing that could act on a terminal) and finding one (a file left
+  by an earlier process with the same pid, a session id that is a path).
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -478,13 +532,22 @@ docker build -t corral-trial-rust -f docker/Dockerfile.rust .
 docker run --rm -v corral-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" corral-trial-rust repo termaxa-refusal
 ```
 
+What each turn ran was checked with Claude Code 2.1.332 itself, in a terminal of
+corral's, against a scripted stand-in for the model API on localhost (so no login).
+Each turn listed what the session log held: commands that worked, a command that
+failed with its exit code and stderr, a file written, a subagent's own command under
+its task, and a prompt answered no. The last call of a turn reached the log after the
+turn ended and was picked up when the turn was read again. Claude Code holds a turn
+open while a background subagent it started is still running, so that subagent's
+calls land in the same turn.
+
 Not covered yet: long turns with compaction, several agents in one checkout on a real
 repository, and other agents (Codex, Gemini CLI).
 
 ## Not yet
 
-- **Persistence:** terminals end when the server stops. There is no layout restore
-  and no live handoff on upgrade.
+- **Persistence:** the turn ledger survives a restart, but terminals end when the
+  server stops. There is no layout restore and no live handoff on upgrade.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one
   (above); not yet with Codex or other agents.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
@@ -506,6 +569,7 @@ repository, and other agents (Codex, Gemini CLI).
 |---|---|
 | `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
+| `src/agentlog.rs` | What each turn ran, from the agent's own session log |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/proto.rs` | Wire types and compatibility rules |
@@ -514,7 +578,7 @@ repository, and other agents (Codex, Gemini CLI).
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `scripts/real-agent-trial.py` | Runs a real agent inside corral and checks its turns against the disk |
 | `docker/` | Linux image with corral and Claude Code, for the trial (works from Windows and macOS) |
-| `examples/` | A stand-in agent and an example service |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's) and an example service |
 
 ## License
 

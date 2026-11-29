@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_corral");
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
+const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 
 struct Server {
     dir: PathBuf,
@@ -1928,5 +1929,160 @@ os.rename({out:?} + ".part", {out:?})
         list.iter()
             .any(|t| t["name"] == "ask" && t["wrapped"] == true),
         "{list:?}"
+    );
+}
+
+/// What a turn's agent ran, from `ran`: (what, ok) for each call.
+fn calls(turn: &Value) -> Vec<(String, Value)> {
+    turn["ran"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| {
+                    (
+                        r["what"].as_str().unwrap_or("").to_string(),
+                        r["ok"].clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn each_turn_lists_what_its_agent_ran_from_the_agents_session_log() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let config = s.dir.join("claude-config");
+    // Only the agent's environment says where its config is, so the server has to
+    // look there for the session log.
+    let out = s
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .args([
+            "run",
+            "--bg",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "python3",
+            FAKE_CLAUDE,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    std::thread::sleep(Duration::from_millis(600));
+
+    // The log is written a moment after the fact, as Claude Code writes it; the turn is
+    // read again once it has caught up.
+    let until = |n: usize, want: Vec<(&str, Value)>| {
+        let want: Vec<(String, Value)> = want
+            .into_iter()
+            .map(|(w, ok)| (w.to_string(), ok))
+            .collect();
+        let mut turn = Value::Null;
+        s.eventually("the turn's calls", Duration::from_secs(10), || {
+            let t = s.settled_turn(&id, n);
+            if calls(&t) == want {
+                turn = t;
+                None
+            } else {
+                Some(format!("{:?}", calls(&t)))
+            }
+        });
+        turn
+    };
+    s.ok(&[
+        "send",
+        &id,
+        "make notes: `echo hi > notes.txt` then `ls /nope`",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    let t1 = until(
+        1,
+        vec![
+            ("echo hi > notes.txt", json!(true)),
+            ("ls /nope", json!(false)),
+        ],
+    );
+    assert_eq!(t1["ran"][0]["tool"], "Bash");
+    assert!(
+        t1["ran"][1]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Exit code "),
+        "{}",
+        t1["ran"][1]
+    );
+    assert!(
+        t1["log"]
+            .as_str()
+            .unwrap()
+            .starts_with(config.to_str().unwrap()),
+        "{}",
+        t1["log"]
+    );
+    let shown = s.ok(&["ran", &id, "1"]);
+    assert!(shown.contains("ran 2 commands · 1 failed"), "{shown}");
+    assert!(shown.contains("$ echo hi > notes.txt"), "{shown}");
+    assert!(shown.contains("✗ $ ls /nope"), "{shown}");
+    let listed = s.ok(&["turns", &id]);
+    assert!(listed.contains("✗ $ ls /nope → Exit code "), "{listed}");
+
+    // A prompt answered no is a call that failed, and a subagent's calls are named by
+    // the task it was given.
+    let out = s.ok(&[
+        "send",
+        &id,
+        "deny, then a subagent: `touch denied.txt`",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    assert!(out.contains("turn: blocked"), "{out}");
+    s.ok(&["send", &id, "n", "--wait", "--timeout", "10"]);
+    let t2 = until(
+        2,
+        vec![
+            ("touch denied.txt", json!(false)),
+            ("Look around", json!(true)),
+            ("ls", json!(true)),
+        ],
+    );
+    assert!(!repo.join("denied.txt").exists());
+    assert!(
+        t2["ran"][0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("The user doesn't want to proceed")
+    );
+    assert_eq!(t2["ran"][1]["tool"], "Agent");
+    assert_eq!(t2["ran"][2]["by"], "agent: Look around");
+    assert_eq!(
+        t1["ran"].as_array().unwrap().len(),
+        2,
+        "turn 1 keeps only its own calls"
+    );
+
+    // What ran is saved with the turn and comes back after a restart.
+    s.restart();
+    let restored: Vec<Value> = s.turns(&["--all"]);
+    let t1 = restored
+        .iter()
+        .find(|t| t["input"].as_str().unwrap_or("").starts_with("make notes"))
+        .expect("turn 1 restored");
+    assert_eq!(
+        calls(t1),
+        vec![
+            ("echo hi > notes.txt".to_string(), json!(true)),
+            ("ls /nope".to_string(), json!(false))
+        ]
     );
 }

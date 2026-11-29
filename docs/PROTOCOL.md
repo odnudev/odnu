@@ -146,7 +146,7 @@ copy of the index, so the repository's own index, HEAD and refs are untouched.
 
 | method | params | result |
 |---|---|---|
-| `turns.list` | `id?` (one terminal: all its turns), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
+| `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn` |
 
@@ -177,6 +177,31 @@ TurnInfo:
 | `review` | `open` · `unreviewed` · `kept` · `undone` · `empty` (no changes, or no repository) |
 | `error` | why there is no diff, e.g. `not in a git repository` |
 | `backup` | the snapshot taken before the last undo or redo |
+| `ran[]` | the agent's tool calls, in order, as RanInfo (below); absent when there is no session log to read (feature `turns.ran`) |
+| `ran_more` | calls past the 400 a turn keeps: counted, not listed; absent when none |
+| `log` | the session log they were read from |
+
+RanInfo:
+
+| field | meaning |
+|---|---|
+| `tool` | `Bash`, `Edit`, `Write`, `Read`, `Grep`, `Glob`, `Agent`, `WebFetch`, an MCP tool's name... |
+| `what` | what it was given, on one line, at most 1,000 characters: the command (a newline shown as `⏎`), the file (relative to the repository when inside it), the pattern, the URL, a subagent's task |
+| `at_ms` | when the agent made the call, by the log's clock |
+| `ok` | `true` or `false`; absent when the log has no result for it (interrupted, or still running when the turn ended) |
+| `error` | what came back when it failed, on one line, at most 300 characters: an exit code and output, a hook's refusal, a prompt answered no |
+| `by` | the subagent that made it, as `agent: <its task>` |
+| `gap` | `true` when it was made after the turn before ended and before this one started, by a subagent left running, say |
+
+The calls come from the agent's own session log. Claude Code keeps one per session,
+and while it runs, `<config>/sessions/<pid>.json` names the session of that process
+(`<config>` is the program's `$CLAUDE_CONFIG_DIR`, else `~/.claude`). The server uses
+the session of the terminal's program, or of a process it started, and reads
+`<config>/projects/<folder>/<session>.jsonl` and its subagents' logs. A turn's calls
+are read when it ends, and again 2 s later, since Claude Code writes its log a moment
+after the fact. A turn event (`turns`) follows when they change. The log's format is
+Claude Code's own and undocumented: if it changes, `ran` is empty and nothing else is
+affected.
 
 `terminal.run` takes `ledger: false` to switch turns off for a terminal.
 

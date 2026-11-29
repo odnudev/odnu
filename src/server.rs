@@ -2,10 +2,12 @@
 //! API, supervises restarts, and on stop ends each terminal's whole session —
 //! nothing it started is left running.
 
+use crate::agentlog;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
-    self, Attention, Event, NoticeInfo, RecordInfo, Request, TerminalInfo, TurnInfo, code, now_ms,
+    self, Attention, Event, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo, TurnInfo, code,
+    now_ms,
 };
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
@@ -114,9 +116,40 @@ struct Turn {
     error: Option<String>,
     backup: Option<String>,
     notices: Vec<NoticeInfo>,
+    /// The agent's tool calls, from its session log, read when the turn closes.
+    ran: Vec<RanInfo>,
+    ran_more: u32,
+    /// The agent's session log, found when the turn opened.
+    log: Option<PathBuf>,
 }
 
 impl Turn {
+    fn new(n: u32, started_ms: u64, input: String, app: Option<String>) -> Turn {
+        Turn {
+            n,
+            started_ms,
+            ended_ms: None,
+            input,
+            app,
+            end_state: None,
+            end_msg: None,
+            repo: None,
+            base: None,
+            head: None,
+            files: Vec::new(),
+            skipped: Vec::new(),
+            overlaps: Vec::new(),
+            gap: false,
+            review: Review::Open,
+            error: None,
+            backup: None,
+            notices: Vec::new(),
+            ran: Vec::new(),
+            ran_more: 0,
+            log: None,
+        }
+    }
+
     fn info(&self, label: &str, name: &str) -> TurnInfo {
         TurnInfo {
             terminal: label.to_string(),
@@ -146,22 +179,31 @@ impl Turn {
             error: self.error.clone(),
             backup: self.backup.clone(),
             notices: self.notices.clone(),
+            ran: self.ran.clone(),
+            ran_more: self.ran_more,
+            log: self.log.as_ref().map(|l| l.display().to_string()),
         }
     }
 }
 
-/// Work for the ledger thread: git runs there, never under the core lock.
+/// Work for the ledger thread: git runs there, never under the core lock, and so do
+/// the reads of agents' session logs.
 pub enum Job {
     Open {
         term: u64,
         turn: u32,
         cwd: PathBuf,
+        /// The terminal's program, to find its agent's session log by.
+        pid: Option<u32>,
     },
     Close {
         term: u64,
         turn: u32,
         cwd: PathBuf,
+        pid: Option<u32>,
     },
+    /// Read a finished turn's calls again, once its agent's log has caught up.
+    Reread { term: u64, turn: u32 },
     Diff {
         term: u64,
         turn: u32,
@@ -221,31 +263,13 @@ fn turn_hook(
         let n = t.turns.len() as u32 + 1;
         let input = clean_input(&std::mem::take(&mut t.pending_input));
         let app = t.status.effective_app("");
-        t.turns.push(Turn {
-            n,
-            started_ms: now,
-            ended_ms: None,
-            input,
-            app,
-            end_state: None,
-            end_msg: None,
-            repo: None,
-            base: None,
-            head: None,
-            files: Vec::new(),
-            skipped: Vec::new(),
-            overlaps: Vec::new(),
-            gap: false,
-            review: Review::Open,
-            error: None,
-            backup: None,
-            notices: Vec::new(),
-        });
+        t.turns.push(Turn::new(n, now, input, app));
         t.open_turn = Some(t.turns.len() - 1);
         let _ = jobs.send(Job::Open {
             term: id,
             turn: n,
             cwd: t.spec.cwd.clone(),
+            pid: t.pid(),
         });
         return true;
     }
@@ -285,6 +309,7 @@ fn close_turn(
         term: id,
         turn: n,
         cwd: t.spec.cwd.clone(),
+        pid: t.pid(),
     });
     true
 }
@@ -410,6 +435,8 @@ struct Term {
     /// The run this terminal's turns are saved under. A restored terminal keeps the
     /// one it had; any other is this server's start and the terminal's id.
     session: Option<String>,
+    /// The session log of the agent running here, as last found.
+    agent_log: Option<PathBuf>,
 }
 
 impl Term {
@@ -468,6 +495,7 @@ impl Term {
             wrapped: false,
             restored: false,
             session: None,
+            agent_log: None,
         }
     }
 
@@ -1589,7 +1617,9 @@ async fn dispatch(
             let mut out: Vec<TurnInfo> = Vec::new();
             for t in core.terms.values().filter(|t| only.is_none_or(|o| o == t.id)) {
                 for turn in &t.turns {
-                    if q.unreviewed && turn.review != Review::Unreviewed {
+                    if q.unreviewed && turn.review != Review::Unreviewed
+                        || q.turn.is_some_and(|n| n != turn.n)
+                    {
                         continue;
                     }
                     out.push(turn.info(&t.label(), &t.name));
@@ -2271,6 +2301,20 @@ struct TurnRecord {
     backup: Option<String>,
     #[serde(default)]
     notices: Vec<NoticeInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ran: Vec<RanInfo>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    ran_more: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<PathBuf>,
+    /// Fields this version doesn't know, written by a newer one: kept as they are
+    /// when another run's records are saved again.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl TurnRecord {
@@ -2299,6 +2343,10 @@ impl TurnRecord {
             error: tr.error.clone(),
             backup: tr.backup.clone(),
             notices: tr.notices.clone(),
+            ran: tr.ran.clone(),
+            ran_more: tr.ran_more,
+            log: tr.log.clone(),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -2328,6 +2376,9 @@ impl TurnRecord {
             error: self.error.clone(),
             backup: self.backup.clone(),
             notices: self.notices.clone(),
+            ran: self.ran.clone(),
+            ran_more: self.ran_more,
+            log: self.log.clone(),
         }
     }
 
@@ -2498,9 +2549,15 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
             records.sort_by_key(|r| r.n);
             // Numbered from 1 again: turns dropped from the ledger leave no gaps.
             let mut turns: Vec<Turn> = records.iter().zip(1..).map(|(r, n)| r.turn(n)).collect();
-            for tr in turns.iter_mut().filter(|tr| tr.ended_ms.is_none()) {
-                close_stopped_turn(tr, &repo, scratch);
-                closed = true;
+            // Where each turn's window of calls starts: where the one before it ended.
+            let froms: Vec<u64> = std::iter::once(0)
+                .chain(turns.iter().map(|tr| tr.ended_ms.unwrap_or(tr.started_ms)))
+                .collect();
+            for (tr, from) in turns.iter_mut().zip(froms) {
+                if tr.ended_ms.is_none() {
+                    close_stopped_turn(tr, from, &repo, scratch);
+                    closed = true;
+                }
             }
             let last = records.last().expect("a run has turns");
             let spec = Spec {
@@ -2538,11 +2595,16 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
 }
 
 /// A turn the server stopped in the middle of: it ends now, diffed to the files as
-/// they are.
-fn close_stopped_turn(tr: &mut Turn, repo: &ledger::Repo, scratch: &Path) {
-    tr.ended_ms = Some(now_ms());
+/// they are, with what its agent ran since `from_ms`.
+fn close_stopped_turn(tr: &mut Turn, from_ms: u64, repo: &ledger::Repo, scratch: &Path) {
+    let now = now_ms();
+    tr.ended_ms = Some(now);
     tr.end_state = Some("stopped".into());
     tr.review = Review::Empty;
+    if let Some(log) = &tr.log {
+        (tr.ran, tr.ran_more) =
+            agentlog::Logs::default().ran(log, from_ms, tr.started_ms, now, Some(&repo.root));
+    }
     let Some(base) = tr.base.clone() else {
         return;
     };
@@ -2568,6 +2630,45 @@ fn close_stopped_turn(tr: &mut Turn, repo: &ledger::Repo, scratch: &Path) {
     }
 }
 
+/// Claude Code writes its session log about a tenth of a second after the fact, so a
+/// turn's calls are read again this long after it ends.
+const LOG_SETTLE: Duration = Duration::from_secs(2);
+
+/// A turn's window of calls: from where the turn before ended (or the terminal
+/// started), through the turn's start, to its end (or now).
+fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
+    let tr = t.turns.get(i)?;
+    let from = match i.checked_sub(1).and_then(|p| t.turns.get(p)) {
+        Some(prev) => prev.ended_ms.unwrap_or(prev.started_ms),
+        None => t.started_ms,
+    };
+    Some((from, tr.started_ms, tr.ended_ms.unwrap_or_else(now_ms)))
+}
+
+/// Read a finished turn's calls again. Returns its repository when they changed, so
+/// its saved ledger can be saved again.
+fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> Option<PathBuf> {
+    let i = (turn as usize).checked_sub(1)?;
+    let (log, (from, start, end), root) = {
+        let core = lock(shared);
+        let t = core.terms.get(&term)?;
+        let tr = t.turns.get(i).filter(|tr| tr.ended_ms.is_some())?;
+        (tr.log.clone()?, calls_window(t, i)?, tr.repo.clone())
+    };
+    let (calls, more) = logs.ran(&log, from, start, end, root.as_deref());
+    let mut core = lock(shared);
+    {
+        let tr = core.terms.get_mut(&term)?.turns.get_mut(i)?;
+        if tr.ran == calls && tr.ran_more == more {
+            return None;
+        }
+        tr.ran = calls;
+        tr.ran_more = more;
+    }
+    core.emit(term, "updated", vec!["turns"]);
+    root
+}
+
 fn ledger_worker(
     shared: Shared,
     rx: std::sync::mpsc::Receiver<Job>,
@@ -2581,20 +2682,33 @@ fn ledger_worker(
             .or_insert_with(|| ledger::find_repo(cwd))
             .clone()
     };
+    let mut logs = agentlog::Logs::default();
     while let Ok(job) = rx.recv() {
         // The repository whose saved ledger the job changed.
         let changed: Option<ledger::Repo> = match job {
-            Job::Open { term, turn, cwd } => {
+            Job::Open {
+                term,
+                turn,
+                cwd,
+                pid,
+            } => {
                 let repo = resolve(&cwd);
                 let snap = repo.as_ref().map(|r| ledger::snapshot(r, &scratch));
+                // Looked for at every turn: /clear and /resume switch Claude Code's session.
+                let found = pid.and_then(agentlog::find_log);
                 let mut core = lock(&shared);
                 let Some(t) = core.terms.get_mut(&term) else {
                     continue;
                 };
+                if found.is_some() {
+                    t.agent_log = found;
+                }
+                let agent_log = t.agent_log.clone();
                 let last_head = t.last_head.clone();
                 let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
                     continue;
                 };
+                tr.log = agent_log;
                 match (repo.clone(), snap) {
                     (Some(r), Some(Ok(s))) => {
                         tr.gap = last_head
@@ -2610,19 +2724,44 @@ fn ledger_worker(
                     }
                     _ => tr.error = Some("not in a git repository".into()),
                 }
+                drop(core);
+                // The log has caught up with the turn before by now.
+                if turn > 1 {
+                    reread(&shared, &mut logs, term, turn - 1);
+                }
                 repo
             }
-            Job::Close { term, turn, cwd } => {
+            Job::Reread { term, turn } => {
+                reread(&shared, &mut logs, term, turn).and_then(|root| resolve(&root))
+            }
+            Job::Close {
+                term,
+                turn,
+                cwd,
+                pid,
+            } => {
                 let repo = resolve(&cwd);
-                let (base, fallback) = {
+                let (base, fallback, log, window) = {
                     let core = lock(&shared);
-                    match core.terms.get(&term) {
-                        None => continue,
-                        Some(t) => (
-                            t.turns.get(turn as usize - 1).and_then(|x| x.base.clone()),
-                            t.last_head.clone(),
-                        ),
+                    let Some(t) = core.terms.get(&term) else {
+                        continue;
+                    };
+                    let i = turn as usize - 1;
+                    let tr = t.turns.get(i);
+                    (
+                        tr.and_then(|x| x.base.clone()),
+                        t.last_head.clone(),
+                        tr.and_then(|x| x.log.clone()),
+                        calls_window(t, i),
+                    )
+                };
+                // Not found when the turn opened: the agent may have written it since.
+                let log = log.or_else(|| pid.and_then(agentlog::find_log));
+                let ran = match (&log, window) {
+                    (Some(l), Some((from, start, end))) => {
+                        Some(logs.ran(l, from, start, end, repo.as_ref().map(|r| r.root.as_path())))
                     }
+                    _ => None,
                 };
                 let result = repo.as_ref().map(
                     |r| -> Result<(ledger::Snapshot, Option<String>, Vec<ledger::FileChange>)> {
@@ -2650,6 +2789,14 @@ fn ledger_worker(
                 let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
                     continue;
                 };
+                if let Some((calls, more)) = ran {
+                    tr.ran = calls;
+                    tr.ran_more = more;
+                }
+                if log.is_some() {
+                    tr.log = log;
+                }
+                let has_log = tr.log.is_some();
                 match (repo.clone(), result) {
                     (Some(r), Some(Ok((s, base, files)))) => {
                         tr.repo = Some(r.root.clone());
@@ -2683,6 +2830,13 @@ fn ledger_worker(
                     }
                 }
                 core.emit(term, "updated", vec!["turns"]);
+                if has_log {
+                    let jobs = core.jobs.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(LOG_SETTLE);
+                        let _ = jobs.send(Job::Reread { term, turn });
+                    });
+                }
                 repo
             }
             Job::Diff {
@@ -3077,6 +3231,23 @@ mod tests {
             "repo": repo, "ended_ms": ended_ms, "review": review,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_saved_record_keeps_what_ran_and_the_fields_a_newer_version_wrote() {
+        let v = json!({
+            "v": 1, "session": "s", "name": "agent", "n": 1, "started_ms": 1, "review": "unreviewed",
+            "ran": [{"tool": "Bash", "what": "cargo test", "at_ms": 5, "ok": false, "error": "Exit code 101"}],
+            "log": "/home/u/.claude/projects/-app/s.jsonl",
+            "from_a_newer_version": {"x": 1},
+        });
+        let r: TurnRecord = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(r.ran[0].line(), "✗ $ cargo test");
+        assert_eq!(r.turn(1).ran, r.ran);
+        let out = serde_json::to_value(&r).unwrap();
+        for k in ["ran", "log", "from_a_newer_version"] {
+            assert_eq!(out[k], v[k], "{k}");
+        }
     }
 
     #[test]

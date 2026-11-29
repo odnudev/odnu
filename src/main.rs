@@ -1,3 +1,4 @@
+mod agentlog;
 mod cli;
 mod client;
 mod ledger;
@@ -214,6 +215,14 @@ pub enum Cmd {
         turn: Option<u32>,
         #[arg(long)]
         path: Option<String>,
+    },
+    /// Show what a turn ran: the agent's tool calls, from its session log (default:
+    /// the latest finished turn).
+    Ran {
+        id: String,
+        turn: Option<u32>,
+        #[arg(long)]
+        json: bool,
     },
     /// Mark a turn as reviewed and kept.
     Keep {

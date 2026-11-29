@@ -24,6 +24,7 @@ pub const FEATURES: &[&str] = &[
     "keys",
     "turns",
     "wrap",
+    "turns.ran",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
@@ -126,7 +127,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "turns.list",
-        "Agent turns: what each changed (files, +/-), its input and how it ended; filter by terminal or unreviewed.",
+        "Agent turns: what each changed (files, +/-) and ran (the agent's tool calls), its input and how it ended; filter by terminal, turn or unreviewed.",
     ),
     (
         "turns.diff",
@@ -385,6 +386,113 @@ pub struct TurnInfo {
     /// command Termaxa refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeInfo>,
+    /// The agent's tool calls, in order, from its own session log (Claude Code keeps
+    /// one). Empty when there is no log to read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<RanInfo>,
+    /// Calls past the most a turn keeps: counted, not listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ran_more: u32,
+    /// The session log the calls were read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One tool call an agent made, read from its own session log.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RanInfo {
+    /// The tool: `Bash`, `Edit`, `Write`, `Read`, `Agent`, `WebFetch`, an MCP tool...
+    pub tool: String,
+    /// What it was given, on one line: the command, the file (relative to the
+    /// repository), the URL, a subagent's task.
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub at_ms: u64,
+    /// Whether it worked. Absent when the log has no result for it: it was
+    /// interrupted, or was still running when the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// What came back when it failed, on one line: an exit code and stderr, a hook's
+    /// refusal, or a prompt answered no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Made by a subagent, named by the task it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Made before this turn started, after the previous one ended: by a subagent
+    /// left running in the background, say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap: bool,
+}
+
+impl RanInfo {
+    /// The call on one line: `$ cargo test`, `edit src/main.rs`, `fetch https://…`,
+    /// with `✗` in front when it failed, then who made it and when, if not the agent
+    /// during the turn.
+    pub fn line(&self) -> String {
+        let verb = match self.tool.as_str() {
+            "Bash" => "$",
+            "Edit" | "MultiEdit" | "NotebookEdit" => "edit",
+            "Write" => "write",
+            "Read" | "NotebookRead" => "read",
+            "Grep" => "grep",
+            "Glob" => "glob",
+            "WebFetch" => "fetch",
+            "WebSearch" => "search",
+            "Agent" | "Task" => "agent",
+            other => other,
+        };
+        let mut line = String::new();
+        if self.ok == Some(false) {
+            line.push_str("✗ ");
+        }
+        line.push_str(verb);
+        if !self.what.is_empty() {
+            line.push(' ');
+            line.push_str(&self.what);
+        }
+        let notes: Vec<&str> = [self.by.as_deref(), self.gap.then_some("before the turn")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !notes.is_empty() {
+            line.push_str(&format!("  ({})", notes.join(", ")));
+        }
+        line
+    }
+}
+
+/// Counts for a list row: "3 commands · 2 edits · 5 reads · 1 other · 1 failed".
+pub fn ran_summary(ran: &[RanInfo]) -> String {
+    let (mut commands, mut edits, mut reads, mut other, mut failed) = (0, 0, 0, 0, 0);
+    for r in ran {
+        match r.tool.as_str() {
+            "Bash" => commands += 1,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => edits += 1,
+            "Read" | "NotebookRead" | "Grep" | "Glob" => reads += 1,
+            _ => other += 1,
+        }
+        if r.ok == Some(false) {
+            failed += 1;
+        }
+    }
+    [
+        (commands, "command", "commands"),
+        (edits, "edit", "edits"),
+        (reads, "read", "reads"),
+        (other, "other", "others"),
+        (failed, "failed", "failed"),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 impl TurnInfo {

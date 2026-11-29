@@ -36,7 +36,7 @@ const OSC_FIELDS: usize = 16;
 /// Text a program sent, made safe to show on one line: whitespace runs as one
 /// space, no control characters, nothing that reorders text, and at most `max`
 /// characters, a cut marked with `…`.
-fn shown(bytes: &[u8], max: usize) -> String {
+pub(crate) fn shown(bytes: &[u8], max: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     let mut gap = false;

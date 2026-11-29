@@ -49,6 +49,25 @@ fn one_line(s: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// A failed call and what came back: `✗ $ ls /nope → Exit code 2 · ls: …`.
+fn with_error(r: &proto::RanInfo) -> String {
+    match &r.error {
+        Some(e) => format!("{} → {e}", r.line()),
+        None => r.line(),
+    }
+}
+
+/// When a call came, counted from the turn's start: `+1:05`, or `-0:12` before it.
+fn since(at_ms: u64, start_ms: u64) -> String {
+    let (sign, d) = if at_ms >= start_ms {
+        ('+', at_ms - start_ms)
+    } else {
+        ('-', start_ms - at_ms)
+    };
+    let s = d / 1000;
+    format!("{sign}{}:{:02}", s / 60, s % 60)
+}
+
 fn describe(t: &TerminalInfo) -> String {
     let what = t
         .attention
@@ -385,6 +404,26 @@ async fn run(cli: Cli) -> Result<i32> {
                         t.terminal
                     );
                 }
+                // What the agent ran, from its session log: counts, then what failed.
+                if !t.ran.is_empty() {
+                    let more = match t.ran_more {
+                        0 => String::new(),
+                        n => format!(" · {n} more"),
+                    };
+                    println!("     ran {}{more}", proto::ran_summary(&t.ran));
+                    let failed: Vec<_> = t.ran.iter().filter(|r| r.ok == Some(false)).collect();
+                    for r in failed.iter().take(3) {
+                        println!("     {}", one_line(&with_error(r), 200));
+                    }
+                    if failed.len() > 3 {
+                        println!(
+                            "     and {} more failed (corral ran {} {})",
+                            failed.len() - 3,
+                            t.terminal,
+                            t.turn
+                        );
+                    }
+                }
                 if let Some(e) = &t.error {
                     println!("     note: {e}");
                 }
@@ -405,6 +444,56 @@ async fn run(cli: Cli) -> Result<i32> {
             print!("{}", r["diff"].as_str().unwrap_or(""));
             if r["truncated"].as_bool() == Some(true) {
                 eprintln!("(diff truncated)");
+            }
+            Ok(0)
+        }
+        Cmd::Ran { id, turn, json } => {
+            let client = open().await?;
+            let list = client
+                .call("turns.list", json!({"id": id, "turn": turn}))
+                .await?;
+            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            // Default: the latest finished turn.
+            let found = match turn {
+                Some(n) => turns.into_iter().find(|t| t.turn == n),
+                None => turns.into_iter().rev().find(|t| t.ended_ms.is_some()),
+            };
+            let Some(t) = found else {
+                return Err(anyhow!(match turn {
+                    Some(n) => format!("{id} has no turn {n}"),
+                    None => format!("{id} has no finished turns"),
+                }));
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t.ran)?);
+                return Ok(0);
+            }
+            if t.ran.is_empty() {
+                let why = match (&t.log, t.ended_ms) {
+                    (_, None) => "still open; its calls are read when it ends",
+                    (Some(_), _) => "no tool calls",
+                    (None, _) => "no session log found (corral reads Claude Code's)",
+                };
+                println!("{} turn {}: {why}", t.terminal, t.turn);
+                return Ok(0);
+            }
+            println!(
+                "{} turn {}: ran {}",
+                t.terminal,
+                t.turn,
+                proto::ran_summary(&t.ran)
+            );
+            for r in &t.ran {
+                println!("  {:>6}  {}", since(r.at_ms, t.started_ms), r.line());
+                if let Some(e) = &r.error {
+                    println!("          → {e}");
+                }
+            }
+            if t.ran_more > 0 {
+                println!("  and {} more", t.ran_more);
+            }
+            if let Some(log) = &t.log {
+                println!("  from {log}");
             }
             Ok(0)
         }
