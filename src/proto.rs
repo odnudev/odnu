@@ -319,6 +319,11 @@ pub struct TerminalInfo {
     /// which feeds this one. corral records it but doesn't own the process.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
+    /// Brought back from a repository's saved ledger after the server restarted: it
+    /// holds that run's turns, and runs nothing. `terminal.list` leaves it out unless
+    /// asked for `all`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
 }
 
 /// One agent turn: from the moment it starts working until done, idle or error

@@ -104,8 +104,9 @@ turn across all agents, each with its prompt, its result and a colored diff.
 How it stays safe and honest:
 
 - **Your repo is untouched.** Snapshots are tree objects written from a *copy*
-  of the index. Your index, HEAD, branches, refs and `git status` are untouched,
-  and that is tested byte for byte.
+  of the index. Your index, HEAD, branches, tags and `git status` are untouched,
+  and that is tested byte for byte. corral adds one ref of its own,
+  `refs/corral/ledger`, which keeps the ledger (see below).
 - **Undo checks first.** It only restores files that still match what the turn
   left. If any was edited since, nothing is touched unless you force it.
   Forcing first snapshots the current state as a backup.
@@ -122,12 +123,22 @@ Limits:
 
 - Only agents that report OSC 7501 get turns, and only in a git repository.
 - Ignored files aren't snapshotted. Untracked files over 5 MB are skipped and listed.
-- The ledger lives in the server's memory.
-- Snapshots are unreferenced git objects, so `git gc` may prune them after about
-  two weeks.
 - The prompt shown with a turn is reconstructed from what was typed or sent, so
   it is best effort. Ctrl-C throws away what was typed before it, and a prompt
   over 64 KB keeps its end, marked with `…`.
+
+The ledger survives a restart. Each repository's turns, with their prompts and
+reviews, are saved under one ref, `refs/corral/ledger`: a tree holding
+`turns.jsonl` and every snapshot those turns name, so `git gc` keeps them. It sits
+outside branches and tags, so it isn't pushed or cloned unless you ask, and
+`git log --all` doesn't show it. When the server starts again, each earlier run comes
+back as a restored terminal: its turns are in `corral turns` and the review queue,
+with keep, undo and redo, and `corral ls --all` lists it. A turn still open when the
+server stopped is closed then, diffed to the files as they are. Turns waiting for
+review stay until reviewed; reviewed ones are dropped after 30 days, and their
+snapshots go at the next `git gc`. The repositories with a ledger are listed in
+`~/.local/state/corral/ledgers`, so they are found again; deleting the ref
+(`git update-ref -d refs/corral/ledger`) forgets a repository's ledger.
 
 Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 22 ms with nothing changed, and 32–42 ms with five files changed. A cold first

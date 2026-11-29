@@ -38,12 +38,24 @@ impl Server {
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
         c.env("CORRAL_RUNTIME_DIR", &self.dir)
+            .env("CORRAL_STATE_DIR", self.dir.join("state"))
             .env("CORRAL_CONFIG", self.dir.join("config.toml"))
             .env_remove("CORRAL_SOCKET")
             .env_remove("CORRAL_TERMINAL_ID")
             .env("FAKE_AGENT_STEP", "0.2")
             .current_dir(&self.dir);
         c
+    }
+
+    /// Stop the server and start it again, keeping this test's directories.
+    fn restart(&self) {
+        self.ok(&["server", "stop"]);
+        let out = self.cli(&["server", "start"]);
+        assert!(
+            out.status.success(),
+            "server start: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn cli(&self, args: &[&str]) -> Output {
@@ -604,7 +616,8 @@ fn each_turn_records_exactly_what_it_changed_and_skips_edits_between_turns() {
         ]
     );
     assert_eq!(s.get(&id)["turns_unreviewed"], 2);
-    // The repository itself was not touched: no new commits, refs or index changes.
+    // The repository itself was not touched: no new commits, branches, tags or index
+    // changes. corral's one ref of its own holds the saved ledger.
     let git = |args: &[&str]| {
         String::from_utf8(
             Command::new("git")
@@ -617,7 +630,10 @@ fn each_turn_records_exactly_what_it_changed_and_skips_edits_between_turns() {
         .unwrap()
     };
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
-    assert_eq!(git(&["for-each-ref"]).lines().count(), 1);
+    let refs = git(&["for-each-ref", "--format=%(refname)"]);
+    let refs: Vec<&str> = refs.lines().collect();
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert!(refs.contains(&"refs/corral/ledger"), "{refs:?}");
     assert!(
         git(&["diff", "--cached", "--name-only"]).trim().is_empty(),
         "nothing staged"
@@ -1423,6 +1439,218 @@ fn a_long_pasted_prompt_is_the_turns_whole_input() {
     ));
     let turn = s.settled_turn(&id, 1);
     assert_eq!(turn["input"], task.trim_end());
+}
+
+/// A turn through the wrap API that adds `file` with `body`: what an agent does.
+fn wrapped_turn(
+    s: &Server,
+    w: &mut Rpc,
+    id: &str,
+    repo: &std::path::Path,
+    prompt: &str,
+    file: &str,
+    body: &str,
+) {
+    let n = s.turns(&[id]).len() + 1;
+    w.send_line(&wrap_note(
+        "wrap.output",
+        id,
+        b"\x1b]7501;state=idle:app=fake\x1b\\> ",
+    ));
+    w.send_line(&wrap_note(
+        "wrap.typed",
+        id,
+        format!("{prompt}\r").as_bytes(),
+    ));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    // Edit once the turn's start snapshot exists, as an agent does after reading.
+    s.eventually("the turn's start snapshot", Duration::from_secs(5), || {
+        let turns = s.turns(&[id]);
+        (turns.get(n - 1).is_none_or(|t| t["base"].is_null())).then(|| format!("{turns:?}"))
+    });
+    std::fs::write(repo.join(file), body).unwrap();
+    w.send_line(&wrap_note(
+        "wrap.output",
+        id,
+        b"\x1b]7501;state=done:app=fake\x1b\\",
+    ));
+}
+
+#[test]
+fn turns_and_their_snapshots_survive_a_server_restart() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    let id = opened["result"]["id"].as_str().unwrap().to_string();
+    w.call("wrap.started", json!({"id": id, "pid": 0}));
+
+    // Two turns: one kept, one left for review.
+    wrapped_turn(
+        &s,
+        &mut w,
+        &id,
+        &repo,
+        "write the notes",
+        "notes.txt",
+        "notes\n",
+    );
+    s.settled_turn(&id, 1);
+    s.ok(&["keep", &id, "1"]);
+    wrapped_turn(
+        &s,
+        &mut w,
+        &id,
+        &repo,
+        "add the parser",
+        "parser.rs",
+        "fn parse() {}\n",
+    );
+    let before = s.settled_turn(&id, 2);
+    assert_eq!(before["review"], "unreviewed");
+    // The ref holds the ledger; branches and the log don't show it.
+    assert!(git(&["for-each-ref"]).contains("refs/corral/ledger"));
+    assert_eq!(git(&["log", "--all", "--oneline"]).lines().count(), 1);
+
+    // The agent's terminal goes, the server restarts, and git prunes all it can.
+    drop(w);
+    s.restart();
+    git(&["gc", "-q", "--prune=now"]);
+
+    // The run comes back as a restored terminal, out of the way of `ls`.
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        (all[0]["name"].clone(), all[0]["restored"].clone()),
+        (json!("agent"), json!(true))
+    );
+    let listed: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    assert!(listed.is_empty(), "{listed:?}");
+    let restored = all[0]["id"].as_str().unwrap().to_string();
+
+    // Its turns, as they were, and the one waiting for review is still waiting.
+    let turns = s.turns(&[&restored]);
+    let seen: Vec<(Value, Value, Value)> = turns
+        .iter()
+        .map(|t| (t["input"].clone(), t["review"].clone(), json!(paths(t))))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                json!("write the notes"),
+                json!("kept"),
+                json!([["notes.txt", "A"]])
+            ),
+            (
+                json!("add the parser"),
+                json!("unreviewed"),
+                json!([["parser.rs", "A"]])
+            ),
+        ]
+    );
+    let waiting = s.turns(&[]);
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        (waiting[0]["base"].clone(), waiting[0]["head"].clone()),
+        (before["base"].clone(), before["head"].clone())
+    );
+
+    // Its snapshots survived the gc: the diff is there, and undo and redo work.
+    assert!(s.ok(&["diff", &restored, "2"]).contains("+fn parse() {}"));
+    s.ok(&["undo", &restored, "2"]);
+    assert!(!repo.join("parser.rs").exists());
+    s.ok(&["redo", &restored, "2"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("parser.rs")).unwrap(),
+        "fn parse() {}\n"
+    );
+
+    // A new agent's terminal takes the name the earlier run had.
+    let mut w2 = Rpc::connect(&s);
+    let opened = w2.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    assert_eq!(opened["result"]["name"], "agent", "{opened}");
+    assert!(!s.cli(&["restart", &restored]).status.success());
+
+    // And what the restored run's review changed was saved too.
+    drop(w2);
+    s.restart();
+    let after = s.turns(&["--all"]);
+    let reviews: Vec<&Value> = after.iter().map(|t| &t["review"]).collect();
+    assert_eq!(reviews, vec!["kept", "kept"], "{after:?}");
+}
+
+#[test]
+fn a_turn_open_when_the_server_stops_is_closed_when_it_starts_again() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    let id = opened["result"]["id"].as_str().unwrap().to_string();
+    w.call("wrap.started", json!({"id": id, "pid": 0}));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=idle:app=fake\x1b\\> ",
+    ));
+    w.send_line(&wrap_note("wrap.typed", &id, b"refactor everything\r"));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    s.eventually("the turn's start snapshot", Duration::from_secs(5), || {
+        let turns = s.turns(&[&id]);
+        (turns.first().is_none_or(|t| t["base"].is_null())).then(|| format!("{turns:?}"))
+    });
+    std::fs::write(repo.join("half.rs"), "// half done\n").unwrap();
+
+    // The server stops in the middle of the turn, and starts again.
+    s.restart();
+    let turns = s.turns(&["--all"]);
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    let t = &turns[0];
+    assert_eq!(
+        (
+            t["state"].clone(),
+            t["end_state"].clone(),
+            t["review"].clone()
+        ),
+        (json!("finished"), json!("stopped"), json!("unreviewed"))
+    );
+    assert_eq!(t["input"], "refactor everything");
+    assert_eq!(paths(t), vec![("half.rs".into(), "A".into())]);
+    assert!(
+        t["error"].as_str().unwrap().contains("server stopped"),
+        "{t}"
+    );
+    drop(w);
 }
 
 #[test]

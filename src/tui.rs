@@ -823,6 +823,12 @@ impl Ui {
                 b"o" | b"\r" => {
                     let target = self.review.as_ref().and_then(|r| r.items.get(r.sel)).map(|t| t.terminal.clone());
                     if let Some(id) = target {
+                        if let Ok(v) = self.client.call("terminal.get", json!({"id": id})).await
+                            && serde_json::from_value::<TerminalInfo>(v).is_ok_and(|t| t.restored)
+                        {
+                            self.flash("that turn is from an earlier run, restored from the ledger: there is no terminal to open");
+                            return Ok(Flow::Continue);
+                        }
                         self.review = None;
                         self.select(id).await?;
                         return Ok(Flow::Continue);

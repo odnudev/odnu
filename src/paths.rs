@@ -31,6 +31,18 @@ pub fn log_path(session: &str) -> PathBuf {
     runtime_dir().join(format!("{session}.log"))
 }
 
+/// Where state that outlives a reboot is kept, such as the list of repositories
+/// with a saved ledger. Unlike the runtime directory, it isn't cleared at boot.
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CORRAL_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local").join("state"))
+        .join("corral")
+}
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)

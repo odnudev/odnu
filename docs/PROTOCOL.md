@@ -52,7 +52,7 @@ Terminals are addressed by id (`t3`) or by name.
 | method | params | result |
 |---|---|---|
 | `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?` | TerminalInfo |
-| `terminal.list` | `labels?` (all must match) | `[TerminalInfo]` |
+| `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
 | `terminal.send` | `id`, `text?`, `data?` (base64 bytes), `enter?`, `paste?` (`auto` · `always` · `never`) | `turn, at_ms` |
@@ -166,7 +166,7 @@ TurnInfo:
 | `state` | `open` · `finished` |
 | `started_ms`, `ended_ms` | server clock |
 | `input` | what was typed or sent while no turn was open (best effort); Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…` |
-| `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`) with its message |
+| `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, or `stopped`: the server stopped during it) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |
 | `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files) |
@@ -179,6 +179,16 @@ TurnInfo:
 | `backup` | the snapshot taken before the last undo or redo |
 
 `terminal.run` takes `ledger: false` to switch turns off for a terminal.
+
+Each repository's turns are saved under `refs/corral/ledger`: a tree with
+`turns.jsonl`, one record per turn, and the snapshots they name. A turn is saved when
+it opens, when it closes, and before a review's answer. When the server starts, each
+earlier run comes back as a terminal with `restored: true` that holds its turns and
+runs nothing; `terminal.restart` refuses it, and a new terminal can take its name. A
+turn still open when the server stopped is closed then (`stopped`), diffed to the
+files as they are. Turns waiting for review are kept until reviewed; reviewed ones
+are dropped 30 days after they ended. Another server's runs, or another worktree's,
+are kept as they are.
 
 ### Events
 
@@ -220,6 +230,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
 | `created_ms`, `last_output_ms` | server clock |
 | `wrapped` | its program runs in another terminal through `corral wrap` (absent otherwise) |
+| `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 
 ## OSC 7501 inside terminals
 

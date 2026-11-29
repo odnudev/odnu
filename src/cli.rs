@@ -161,10 +161,13 @@ async fn run(cli: Cli) -> Result<i32> {
             println!("{}", read["text"].as_str().unwrap_or(""));
             Ok(done["terminal"]["exit_code"].as_i64().unwrap_or(1) as i32)
         }
-        Cmd::Ls { json, labels } => {
+        Cmd::Ls { json, labels, all } => {
             let client = open().await?;
             let list = client
-                .call("terminal.list", json!({"labels": pairs(&labels)?}))
+                .call(
+                    "terminal.list",
+                    json!({"labels": pairs(&labels)?, "all": all}),
+                )
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
@@ -173,7 +176,11 @@ async fn run(cli: Cli) -> Result<i32> {
             let terms: Vec<TerminalInfo> = serde_json::from_value(list)?;
             println!("{:<5} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
             for t in terms {
-                let mut status = t.summary.clone();
+                let mut status = if t.restored {
+                    "restored".to_string()
+                } else {
+                    t.summary.clone()
+                };
                 if t.attention.is_some() {
                     status.push('!');
                 }
