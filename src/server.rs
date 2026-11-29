@@ -285,8 +285,13 @@ fn close_turn(
     true
 }
 
+/// The most a turn keeps of what was typed, in bytes. A longer prompt keeps its end,
+/// marked with `…` where it was cut.
+const INPUT_MAX: usize = 64 * 1024;
+
 /// Keep what was typed while no turn was open: it becomes the next turn's input.
-/// Escape sequences are dropped, backspace and Ctrl-U edit, Enter is a newline.
+/// Escape sequences are dropped, backspace and Ctrl-U edit, Ctrl-C throws away what
+/// was typed so far, and Enter is a newline.
 fn capture_input(buf: &mut String, bytes: &[u8]) {
     let s = String::from_utf8_lossy(bytes);
     let mut chars = s.chars().peekable();
@@ -328,24 +333,26 @@ fn capture_input(buf: &mut String, bytes: &[u8]) {
                     buf.pop();
                 }
             }
+            // Ctrl-C: whatever was typed so far was abandoned, as agents and shells
+            // clear it.
+            '\x03' => buf.clear(),
             '\r' | '\n' => buf.push('\n'),
             c if c.is_control() => {}
             c => buf.push(c),
         }
     }
-    if buf.len() > 8000 {
-        let mut cut = buf.len() - 8000;
+    if buf.len() > INPUT_MAX {
+        let mut cut = buf.len() - INPUT_MAX;
         while !buf.is_char_boundary(cut) {
             cut += 1;
         }
         buf.drain(..cut);
+        buf.insert(0, '…');
     }
 }
 
 fn clean_input(s: &str) -> String {
-    let s = s.trim();
-    let start = s.char_indices().rev().nth(999).map(|(i, _)| i).unwrap_or(0);
-    s[start..].to_string()
+    s.trim().to_string()
 }
 
 struct Term {
@@ -2645,7 +2652,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::capture_input;
+    use super::{INPUT_MAX, capture_input, clean_input};
 
     #[test]
     fn typed_input_keeps_the_text_and_drops_keys_and_terminal_answers() {
@@ -2656,5 +2663,38 @@ mod tests {
         );
         capture_input(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
         assert_eq!(buf, "fix the bug\n");
+    }
+
+    #[test]
+    fn ctrl_c_throws_away_what_was_typed_before_it() {
+        let mut buf = String::new();
+        capture_input(&mut buf, b"half a\rthought\x03");
+        capture_input(&mut buf, b"fix the bug\r");
+        assert_eq!(clean_input(&buf), "fix the bug");
+    }
+
+    #[test]
+    fn a_long_prompt_is_kept_whole() {
+        // About 3,000 characters, more than the 1,000 a turn used to keep.
+        let prompt = "The task starts here. ".to_string() + &"a word ".repeat(425);
+        let mut buf = String::new();
+        capture_input(&mut buf, prompt.as_bytes());
+        assert_eq!(clean_input(&buf), prompt.trim());
+    }
+
+    #[test]
+    fn a_prompt_past_the_limit_keeps_its_end_and_marks_the_cut() {
+        let mut buf = String::new();
+        for _ in 0..70 {
+            capture_input(&mut buf, "é".repeat(500).as_bytes());
+        }
+        capture_input(&mut buf, b" the end");
+        assert!(
+            buf.starts_with('…'),
+            "{:?}",
+            buf.chars().take(5).collect::<String>()
+        );
+        assert!(buf.ends_with("é the end"));
+        assert!(buf.len() <= INPUT_MAX + '…'.len_utf8(), "{}", buf.len());
     }
 }

@@ -165,7 +165,7 @@ TurnInfo:
 | `terminal`, `name`, `turn` | which turn; numbered per terminal from 1 |
 | `state` | `open` · `finished` |
 | `started_ms`, `ended_ms` | server clock |
-| `input` | what was typed or sent while no turn was open (best effort) |
+| `input` | what was typed or sent while no turn was open (best effort); Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…` |
 | `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |
