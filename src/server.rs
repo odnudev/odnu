@@ -121,6 +121,9 @@ struct Turn {
     ran_more: u32,
     /// The agent's session log, found when the turn opened.
     log: Option<PathBuf>,
+    /// When the end snapshot was taken: other agents' calls up to then count toward
+    /// who changed this turn's files. Not saved.
+    snapped_ms: Option<u64>,
 }
 
 impl Turn {
@@ -147,6 +150,7 @@ impl Turn {
             ran: Vec::new(),
             ran_more: 0,
             log: None,
+            snapped_ms: None,
         }
     }
 
@@ -2379,6 +2383,7 @@ impl TurnRecord {
             ran: self.ran.clone(),
             ran_more: self.ran_more,
             log: self.log.clone(),
+            snapped_ms: None,
         }
     }
 
@@ -2645,25 +2650,128 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
     Some((from, tr.started_ms, tr.ended_ms.unwrap_or_else(now_ms)))
 }
 
-/// Read a finished turn's calls again. Returns its repository when they changed, so
-/// its saved ledger can be saved again.
+/// The tools whose argument is the file they write.
+const EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+
+/// The files an agent's calls wrote while the turn was open: not calls made before
+/// it, and not calls that failed.
+fn edited(ran: &[RanInfo]) -> HashSet<&str> {
+    ran.iter()
+        .filter(|r| !r.gap && r.ok != Some(false) && EDIT_TOOLS.contains(&r.tool.as_str()))
+        .map(|r| r.what.as_str())
+        .collect()
+}
+
+/// Credit each changed file to the agents, by terminal name, whose edit calls wrote it.
+fn credit(files: &mut [ledger::FileChange], who: &[(String, Vec<RanInfo>)]) {
+    let sets: Vec<(&str, HashSet<&str>)> = who
+        .iter()
+        .map(|(name, ran)| (name.as_str(), edited(ran)))
+        .collect();
+    for f in files.iter_mut() {
+        f.by = sets
+            .iter()
+            .filter(|(_, s)| s.contains(f.path.as_str()))
+            .map(|(name, _)| name.to_string())
+            .collect();
+    }
+}
+
+/// The other agents in the checkout at `root` with a turn open between `start` and
+/// `end`: each one's name and session log.
+fn others_in_checkout(
+    core: &Core,
+    term: u64,
+    root: &Path,
+    start: u64,
+    end: u64,
+) -> Vec<(String, PathBuf)> {
+    core.terms
+        .values()
+        .filter(|t| t.id != term)
+        .filter_map(|t| {
+            let o = t.turns.iter().find(|o| {
+                o.repo.as_deref() == Some(root)
+                    && o.started_ms < end
+                    && o.ended_ms.unwrap_or(u64::MAX) > start
+            })?;
+            let log = o.log.clone().or_else(|| t.agent_log.clone())?;
+            Some((t.name.clone(), log))
+        })
+        .collect()
+}
+
+/// What each agent wrote during a turn open from `start` to `end`: this one's calls,
+/// and each other agent's calls in that time, read from its log.
+fn who_wrote(
+    logs: &mut agentlog::Logs,
+    mine: Option<(String, Vec<RanInfo>)>,
+    others: &[(String, PathBuf)],
+    (start, end): (u64, u64),
+    root: &Path,
+) -> Vec<(String, Vec<RanInfo>)> {
+    let mut who: Vec<(String, Vec<RanInfo>)> = mine.into_iter().collect();
+    for (name, log) in others {
+        let (calls, _) = logs.ran(log, start.saturating_sub(1), start, end, Some(root));
+        who.push((name.clone(), calls));
+    }
+    who
+}
+
+/// Read a finished turn's calls again, and who wrote its files. Returns its repository
+/// when either changed, so its saved ledger can be saved again.
 fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> Option<PathBuf> {
     let i = (turn as usize).checked_sub(1)?;
-    let (log, (from, start, end), root) = {
+    let (log, (from, start, end), root, name, others, snapped) = {
         let core = lock(shared);
         let t = core.terms.get(&term)?;
         let tr = t.turns.get(i).filter(|tr| tr.ended_ms.is_some())?;
-        (tr.log.clone()?, calls_window(t, i)?, tr.repo.clone())
+        let window = calls_window(t, i)?;
+        let others = match &tr.repo {
+            Some(root) => others_in_checkout(&core, term, root, window.1, window.2),
+            None => Vec::new(),
+        };
+        let snapped = tr.snapped_ms.unwrap_or(window.2);
+        (
+            tr.log.clone(),
+            window,
+            tr.repo.clone(),
+            t.name.clone(),
+            others,
+            snapped,
+        )
     };
-    let (calls, more) = logs.ran(&log, from, start, end, root.as_deref());
+    if log.is_none() && others.is_empty() {
+        return None;
+    }
+    let mine = log
+        .as_ref()
+        .map(|l| logs.ran(l, from, start, end, root.as_deref()));
+    let who = match &root {
+        Some(r) => who_wrote(
+            logs,
+            mine.as_ref()
+                .map(|(calls, _)| (name.clone(), calls.clone())),
+            &others,
+            (start, snapped),
+            r,
+        ),
+        None => Vec::new(),
+    };
     let mut core = lock(shared);
     {
         let tr = core.terms.get_mut(&term)?.turns.get_mut(i)?;
-        if tr.ran == calls && tr.ran_more == more {
+        let mut files = tr.files.clone();
+        if !who.is_empty() {
+            credit(&mut files, &who);
+        }
+        let (calls, more) = mine.unwrap_or_else(|| (tr.ran.clone(), tr.ran_more));
+        if tr.ran == calls && tr.ran_more == more && tr.files == files {
             return None;
         }
         tr.ran = calls;
         tr.ran_more = more;
+        tr.files = files;
     }
     core.emit(term, "updated", vec!["turns"]);
     root
@@ -2741,18 +2849,28 @@ fn ledger_worker(
                 pid,
             } => {
                 let repo = resolve(&cwd);
-                let (base, fallback, log, window) = {
+                let (base, fallback, log, window, name, others) = {
                     let core = lock(&shared);
                     let Some(t) = core.terms.get(&term) else {
                         continue;
                     };
                     let i = turn as usize - 1;
                     let tr = t.turns.get(i);
+                    let window = calls_window(t, i);
+                    // Other agents that worked in the same checkout during this turn.
+                    let others = match (&repo, window) {
+                        (Some(r), Some((_, start, end))) => {
+                            others_in_checkout(&core, term, &r.root, start, end)
+                        }
+                        _ => Vec::new(),
+                    };
                     (
                         tr.and_then(|x| x.base.clone()),
                         t.last_head.clone(),
                         tr.and_then(|x| x.log.clone()),
-                        calls_window(t, i),
+                        window,
+                        t.name.clone(),
+                        others,
                     )
                 };
                 // Not found when the turn opened: the agent may have written it since.
@@ -2780,6 +2898,17 @@ fn ledger_worker(
                         Ok((s, base, files))
                     },
                 );
+                let snapped = now_ms();
+                let who = match (&repo, window) {
+                    (Some(r), Some((_, start, _))) => who_wrote(
+                        &mut logs,
+                        ran.as_ref().map(|(calls, _)| (name.clone(), calls.clone())),
+                        &others,
+                        (start, snapped),
+                        &r.root,
+                    ),
+                    _ => Vec::new(),
+                };
                 let mut core = lock(&shared);
                 let overlaps =
                     overlapping(&core, term, turn, repo.as_ref().map(|r| r.root.as_path()));
@@ -2796,7 +2925,9 @@ fn ledger_worker(
                 if log.is_some() {
                     tr.log = log;
                 }
-                let has_log = tr.log.is_some();
+                // Read again once the logs have caught up, this agent's and the others'.
+                let reread_later = tr.log.is_some() || !others.is_empty();
+                tr.snapped_ms = Some(snapped);
                 match (repo.clone(), result) {
                     (Some(r), Some(Ok((s, base, files)))) => {
                         tr.repo = Some(r.root.clone());
@@ -2816,6 +2947,9 @@ fn ledger_worker(
                             Review::Empty
                         };
                         tr.files = files;
+                        if !who.is_empty() {
+                            credit(&mut tr.files, &who);
+                        }
                         tr.overlaps = overlaps;
                         t.last_head = Some((r.root, s.tree));
                     }
@@ -2830,7 +2964,7 @@ fn ledger_worker(
                     }
                 }
                 core.emit(term, "updated", vec!["turns"]);
-                if has_log {
+                if reread_later {
                     let jobs = core.jobs.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(LOG_SETTLE);
@@ -2902,8 +3036,15 @@ fn overlapping(core: &Core, term: u64, turn: u32, root: Option<&Path>) -> Vec<St
     out
 }
 
-/// (repo root, base tree, head tree, changed paths, review state)
-type TurnSnapshots = (PathBuf, String, String, Vec<String>, Review);
+/// (repo root, base tree, head tree, changed files, review state, terminal name)
+type TurnSnapshots = (
+    PathBuf,
+    String,
+    String,
+    Vec<ledger::FileChange>,
+    Review,
+    String,
+);
 
 fn turn_snapshots(
     core: &Core,
@@ -2926,8 +3067,9 @@ fn turn_snapshots(
             repo.clone(),
             base.clone(),
             head.clone(),
-            tr.files.iter().map(|f| f.path.clone()).collect(),
+            tr.files.clone(),
             tr.review,
+            t.name.clone(),
         )),
         _ => Err((
             code::PARAMS,
@@ -2939,7 +3081,7 @@ fn turn_snapshots(
 }
 
 fn turn_diff(shared: &Shared, term: u64, turn: u32, path: Option<&str>) -> Reply {
-    let (root, base, head, _, _) = turn_snapshots(&lock(shared), term, turn)?;
+    let (root, base, head, _, _, _) = turn_snapshots(&lock(shared), term, turn)?;
     let repo = ledger::find_repo(&root).ok_or((
         code::PARAMS,
         format!("{} is no longer a git repository", root.display()),
@@ -2957,7 +3099,7 @@ fn review_turn(
     action: &str,
     force: bool,
 ) -> Reply {
-    let (root, base, head, paths, review) = turn_snapshots(&lock(shared), term, turn)?;
+    let (root, base, head, files, review, name) = turn_snapshots(&lock(shared), term, turn)?;
     let info = |core: &Core| {
         core.terms.get(&term).and_then(|t| {
             t.turns
@@ -3023,6 +3165,30 @@ fn review_turn(
                 code::PARAMS,
                 format!("{} is no longer a git repository", root.display()),
             ))?;
+            // In a shared checkout, files that only other agents wrote stay as they
+            // are, and a file this agent and another both wrote needs force.
+            let theirs = |f: &ledger::FileChange| !f.by.is_empty() && !f.by.contains(&name);
+            let left: Vec<String> = files
+                .iter()
+                .filter(|f| theirs(f))
+                .map(|f| f.path.clone())
+                .collect();
+            let both: Vec<String> = files
+                .iter()
+                .filter(|f| f.by.contains(&name) && f.by.len() > 1)
+                .map(|f| f.path.clone())
+                .collect();
+            if !both.is_empty() && !force {
+                return Ok(json!({
+                    "applied": false, "restored": [], "deleted": [], "conflicts": [], "skipped": [],
+                    "shared": both, "left": left, "turn": info(&lock(shared)),
+                }));
+            }
+            let paths: Vec<String> = files
+                .iter()
+                .filter(|f| !theirs(f))
+                .map(|f| f.path.clone())
+                .collect();
             let (from, expect) = if undo { (&base, &head) } else { (&head, &base) };
             let r = ledger::restore(&repo, scratch, from, expect, &paths, force)
                 .map_err(|e| (code::SPAWN, format!("{e:#}")))?;
@@ -3036,7 +3202,7 @@ fn review_turn(
             };
             Ok(json!({
                 "applied": r.applied, "restored": r.restored, "deleted": r.deleted, "conflicts": r.conflicts,
-                "skipped": r.skipped, "backup": r.backup, "turn": turn_info,
+                "skipped": r.skipped, "backup": r.backup, "turn": turn_info, "left": left, "shared": both,
             }))
         }
         other => Err((
@@ -3214,10 +3380,73 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{INPUT_MAX, LEDGER_KEEP_MS, TurnRecord, capture_input, clean_input, merged};
+    use super::{
+        INPUT_MAX, LEDGER_KEEP_MS, TurnRecord, capture_input, clean_input, credit, merged,
+    };
+    use crate::ledger::FileChange;
+    use crate::proto::RanInfo;
     use serde_json::json;
     use std::collections::HashSet;
     use std::path::Path;
+
+    fn call(tool: &str, what: &str) -> RanInfo {
+        RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            ok: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_file_is_credited_to_the_agents_whose_edit_calls_wrote_it() {
+        let mut files: Vec<FileChange> = ["a.rs", "b.rs", "c.rs", "Cargo.lock", "d.rs"]
+            .iter()
+            .map(|p| serde_json::from_value(json!({"path": p, "status": "M"})).unwrap())
+            .collect();
+        let who = vec![
+            (
+                "alpha".to_string(),
+                vec![
+                    call("Edit", "a.rs"),
+                    call("Write", "c.rs"),
+                    call("Bash", "cargo update"),
+                    // A call that failed wrote nothing, and one before the turn isn't in it.
+                    RanInfo {
+                        ok: Some(false),
+                        ..call("Edit", "d.rs")
+                    },
+                    RanInfo {
+                        gap: true,
+                        ..call("Write", "d.rs")
+                    },
+                ],
+            ),
+            (
+                "beta".to_string(),
+                vec![
+                    call("MultiEdit", "b.rs"),
+                    call("Edit", "c.rs"),
+                    call("Read", "a.rs"),
+                ],
+            ),
+        ];
+        credit(&mut files, &who);
+        let by: Vec<(&str, Vec<&str>)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.by.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            by,
+            vec![
+                ("a.rs", vec!["alpha"]),
+                ("b.rs", vec!["beta"]),
+                ("c.rs", vec!["alpha", "beta"]),
+                ("Cargo.lock", vec![]),
+                ("d.rs", vec![]),
+            ]
+        );
+    }
 
     fn record(
         session: &str,

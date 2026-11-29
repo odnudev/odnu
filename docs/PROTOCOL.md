@@ -148,7 +148,7 @@ copy of the index, so the repository's own index, HEAD and refs are untouched.
 |---|---|---|
 | `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
-| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn` |
+| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[]` |
 
 - **undo** restores the turn's files to how they were before it, and **redo**
   re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
@@ -157,6 +157,10 @@ copy of the index, so the repository's own index, HEAD and refs are untouched.
 - Every undo or redo first snapshots the current state. Its tree id is `backup`,
   so `git restore --source=<backup> -- <path>` brings back anything a forced
   restore overwrote.
+- In a shared checkout, undo and redo leave alone the files whose `by` names only
+  other agents, and list them in `left`. A file whose `by` names this turn's agent and
+  another is in `shared`: without `force`, nothing is touched and `applied` is
+  `false`.
 
 TurnInfo:
 
@@ -169,7 +173,7 @@ TurnInfo:
 | `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, or `stopped`: the server stopped during it) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |
-| `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files) |
+| `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files), and `by[]`: the agents, by terminal name, whose edit calls (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) wrote the file while the turn was open, this turn's own and others' in the same checkout. `by` is absent when no call wrote the file or no session log could be read |
 | `added`, `removed` | line totals |
 | `skipped[]` | untracked files over 5 MB that were left out |
 | `overlaps[]` | other terminals' turns that overlapped in time in the same checkout |

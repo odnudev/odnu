@@ -427,11 +427,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 if let Some(e) = &t.error {
                     println!("     note: {e}");
                 }
-                if !t.overlaps.is_empty() {
-                    println!(
-                        "     shared checkout: may include changes from {}",
-                        t.overlaps.join(", ")
-                    );
+                for line in t.shared_lines() {
+                    println!("     {}", one_line(&line, 200));
                 }
             }
             Ok(0)
@@ -726,6 +723,45 @@ async fn review(
             })
             .unwrap_or_default()
     };
+    // Each file with the other agents that wrote it: `b.txt (beta)`.
+    let whose = |key: &str| {
+        r[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|p| {
+                        let others: Vec<&str> = t
+                            .files
+                            .iter()
+                            .find(|f| f.path == p)
+                            .map(|f| {
+                                f.by.iter()
+                                    .filter(|b| **b != t.name)
+                                    .map(String::as_str)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match others.is_empty() {
+                            true => p.to_string(),
+                            false => format!("{p} ({})", others.join(", ")),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    if r["applied"].as_bool() != Some(true) && !list("shared").is_empty() {
+        println!(
+            "{} turn {}: nothing changed. Another agent wrote these files too: {}",
+            t.terminal,
+            t.turn,
+            whose("shared")
+        );
+        println!("Use --force to {action} anyway (what it wrote is kept in a backup snapshot).");
+        return Ok(3);
+    }
     if r["applied"].as_bool() != Some(true) {
         println!(
             "{} turn {}: nothing changed. These files were edited after the turn: {}",
@@ -749,6 +785,12 @@ async fn review(
             );
             if !list("skipped").is_empty() {
                 println!("skipped: {}", list("skipped"));
+            }
+            if !list("left").is_empty() {
+                println!(
+                    "left as they are, written by another agent: {}",
+                    whose("left")
+                );
             }
             if let Some(b) = r["backup"].as_str() {
                 println!("backup of the files as they were: git restore --source={b} -- <path>");
