@@ -3964,11 +3964,16 @@ mod tests {
             "the answer isn't the next prompt"
         );
         assert!(quiet_close(&mut t, &jobs, 1, 12_200));
-        // The next prompt is a new turn, and a redraw or an echo doesn't take this one up.
-        t.last_resize_ms = 13_000;
-        assert!(!busy(&mut t, 13_000, 13_100));
-        assert!(!typed(&mut t, &jobs, 1, b"now the docs", 14_000));
-        assert!(!busy(&mut t, 14_000, 14_100));
+        // Typing the next prompt echoes each key: over a second of output, none of it
+        // the agent's own, so the last turn stays ended. Nor does a redraw count.
+        for (k, c) in "now the docs".bytes().enumerate() {
+            let at = 13_000 + 100 * k as u64;
+            assert!(!typed(&mut t, &jobs, 1, &[c], at));
+            assert!(!own_output(&mut t, at + 30), "the echo at {at}");
+        }
+        t.last_resize_ms = 14_300;
+        assert!(!busy(&mut t, 14_300, 14_400));
+        assert!(t.open_turn.is_none());
         assert!(typed(&mut t, &jobs, 1, b"\r", 15_000));
         assert_eq!(t.turns.len(), 2);
         assert_eq!(t.turns[1].input, "now the docs");
