@@ -13,10 +13,10 @@ use crate::term::{Effect, Emulator};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -174,6 +174,10 @@ pub enum Job {
         action: String,
         force: bool,
         reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+    /// Answered once every job sent before it is done, saves included.
+    Flush {
+        reply: tokio::sync::oneshot::Sender<()>,
     },
 }
 
@@ -401,6 +405,11 @@ struct Term {
     /// The program runs in another terminal through `corral wrap`; its connection
     /// feeds this one, and input goes back to it. No restarts, no resizing from here.
     wrapped: bool,
+    /// Brought back from a saved ledger: an earlier run's turns, with nothing running.
+    restored: bool,
+    /// The run this terminal's turns are saved under. A restored terminal keeps the
+    /// one it had; any other is this server's start and the terminal's id.
+    session: Option<String>,
 }
 
 impl Term {
@@ -457,6 +466,8 @@ impl Term {
             last_head: None,
             pending_input: String::new(),
             wrapped: false,
+            restored: false,
+            session: None,
         }
     }
 
@@ -651,6 +662,7 @@ impl Term {
             turn_open: self.open_turn.is_some(),
             notice: self.notice.clone(),
             wrapped: self.wrapped,
+            restored: self.restored,
         }
     }
 
@@ -708,7 +720,14 @@ impl Core {
         {
             return Some(n);
         }
-        self.terms.values().find(|t| t.name == key).map(|t| t.id)
+        // A running terminal's name wins over a restored one's.
+        let named = |restored: bool| {
+            self.terms
+                .values()
+                .find(|t| t.name == key && t.restored == restored)
+                .map(|t| t.id)
+        };
+        named(false).or_else(|| named(true))
     }
 
     fn unique_name(&self, base: &str) -> String {
@@ -718,7 +737,8 @@ impl Core {
         } else {
             base
         };
-        let taken = |n: &str| self.terms.values().any(|t| t.name == n);
+        // Restored terminals don't take names: a new `claude` is still `claude`.
+        let taken = |n: &str| self.terms.values().any(|t| t.name == n && !t.restored);
         if !taken(&base) {
             return base;
         }
@@ -1235,6 +1255,8 @@ struct LabelParams {
 struct FilterParams {
     terminals: Vec<String>,
     labels: BTreeMap<String, String>,
+    /// Include terminals restored from a saved ledger.
+    all: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1366,7 +1388,7 @@ async fn dispatch(
         }
         "terminal.list" => params::<FilterParams>(p).map(|f| {
             let core = lock(shared);
-            json!(core.terms.values().map(|t| t.info()).filter(|i| labels_match(i, &f.labels)).collect::<Vec<_>>())
+            json!(core.terms.values().filter(|t| f.all || !t.restored).map(|t| t.info()).filter(|i| labels_match(i, &f.labels)).collect::<Vec<_>>())
         }),
         "terminal.get" => params::<IdParams>(p).and_then(|q| {
             let core = lock(shared);
@@ -1501,6 +1523,9 @@ async fn dispatch(
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
             let t = core.terms.get_mut(&id).unwrap();
+            if t.restored {
+                return Err((code::PARAMS, format!("{} holds an earlier run's turns, restored from the ledger; it has nothing to restart", t.label())));
+            }
             if t.wrapped {
                 return Err((code::PARAMS, format!("{} runs in another terminal through corral wrap; restart it there", t.label())));
             }
@@ -2198,7 +2223,357 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
 
 /// The ledger thread: snapshots, diffs and restores, one at a time, in order.
 /// It reads what it needs under the lock, runs git without it, then records.
-fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: PathBuf) {
+/// How long a reviewed turn (kept, undone, or with nothing to review) stays in a
+/// repository's saved ledger. A turn waiting for review stays until it is reviewed.
+const LEDGER_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// A turn as saved in a repository's ledger: one line of `turns.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TurnRecord {
+    v: u32,
+    /// The terminal's run: see `Term::session`.
+    session: String,
+    name: String,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: PathBuf,
+    n: u32,
+    started_ms: u64,
+    #[serde(default)]
+    ended_ms: Option<u64>,
+    #[serde(default)]
+    input: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    end_state: Option<String>,
+    #[serde(default)]
+    end_msg: Option<String>,
+    #[serde(default)]
+    repo: Option<PathBuf>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    files: Vec<ledger::FileChange>,
+    #[serde(default)]
+    skipped: Vec<String>,
+    #[serde(default)]
+    overlaps: Vec<String>,
+    #[serde(default)]
+    gap: bool,
+    review: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    backup: Option<String>,
+    #[serde(default)]
+    notices: Vec<NoticeInfo>,
+}
+
+impl TurnRecord {
+    fn of(t: &Term, tr: &Turn, session: &str) -> TurnRecord {
+        TurnRecord {
+            v: 1,
+            session: session.to_string(),
+            name: t.name.clone(),
+            argv: t.spec.argv.clone(),
+            cwd: t.spec.cwd.clone(),
+            n: tr.n,
+            started_ms: tr.started_ms,
+            ended_ms: tr.ended_ms,
+            input: tr.input.clone(),
+            app: tr.app.clone(),
+            end_state: tr.end_state.clone(),
+            end_msg: tr.end_msg.clone(),
+            repo: tr.repo.clone(),
+            base: tr.base.clone(),
+            head: tr.head.clone(),
+            files: tr.files.clone(),
+            skipped: tr.skipped.clone(),
+            overlaps: tr.overlaps.clone(),
+            gap: tr.gap,
+            review: tr.review.as_str().to_string(),
+            error: tr.error.clone(),
+            backup: tr.backup.clone(),
+            notices: tr.notices.clone(),
+        }
+    }
+
+    fn turn(&self, n: u32) -> Turn {
+        Turn {
+            n,
+            started_ms: self.started_ms,
+            ended_ms: self.ended_ms,
+            input: self.input.clone(),
+            app: self.app.clone(),
+            end_state: self.end_state.clone(),
+            end_msg: self.end_msg.clone(),
+            repo: self.repo.clone(),
+            base: self.base.clone(),
+            head: self.head.clone(),
+            files: self.files.clone(),
+            skipped: self.skipped.clone(),
+            overlaps: self.overlaps.clone(),
+            gap: self.gap,
+            review: match self.review.as_str() {
+                "open" => Review::Open,
+                "unreviewed" => Review::Unreviewed,
+                "kept" => Review::Kept,
+                "undone" => Review::Undone,
+                _ => Review::Empty,
+            },
+            error: self.error.clone(),
+            backup: self.backup.clone(),
+            notices: self.notices.clone(),
+        }
+    }
+
+    /// Still worth keeping at `now`: open, waiting for review, or reviewed recently.
+    fn kept_at(&self, now: u64) -> bool {
+        matches!(self.review.as_str(), "open" | "unreviewed")
+            || self
+                .ended_ms
+                .is_none_or(|end| now.saturating_sub(end) < LEDGER_KEEP_MS)
+    }
+}
+
+fn session_key(t: &Term, started_ms: u64) -> String {
+    t.session
+        .clone()
+        .unwrap_or_else(|| format!("{started_ms}.{}", t.id))
+}
+
+/// The repositories with a saved ledger, one root per line, so the server can bring
+/// their turns back when it starts.
+fn ledger_index() -> PathBuf {
+    paths::state_dir().join("ledgers")
+}
+
+fn remembered_ledgers() -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(ledger_index()).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+fn remember_ledger(root: &Path) {
+    if remembered_ledgers().iter().any(|p| p == root) {
+        return;
+    }
+    let dir = paths::state_dir();
+    let line = format!("{}\n", root.display());
+    let written = paths::ensure_private_dir(&dir).and_then(|_| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ledger_index())?
+            .write_all(line.as_bytes())
+    });
+    if let Err(e) = written {
+        eprintln!(
+            "ledger: can't note {} in {}: {e}",
+            root.display(),
+            dir.display()
+        );
+    }
+}
+
+/// Save one repository's turns under its ledger ref. What this server holds replaces
+/// the records of its own runs in this checkout; records of other runs (another
+/// server's, another worktree's) stay. Turns reviewed more than LEDGER_KEEP_MS ago
+/// are dropped, and `git gc` then reclaims their snapshots.
+fn save_ledger(shared: &Shared, repo: &ledger::Repo, known: &mut HashSet<PathBuf>) {
+    let root = repo.root.as_path();
+    for _ in 0..3 {
+        let saved = match ledger::read_ledger(repo) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ledger {}: {e:#}", root.display());
+                return;
+            }
+        };
+        let (mine, runs) = {
+            let core = lock(shared);
+            let mut mine = Vec::new();
+            let mut runs = HashSet::new();
+            for t in core.terms.values() {
+                let session = session_key(t, core.started_ms);
+                for tr in t.turns.iter().filter(|tr| tr.repo.as_deref() == Some(root)) {
+                    runs.insert(session.clone());
+                    mine.push(TurnRecord::of(t, tr, &session));
+                }
+            }
+            (mine, runs)
+        };
+        let saved_records = saved
+            .records
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<TurnRecord>(v).ok())
+            .collect();
+        let records = merged(saved_records, mine, &runs, root, now_ms());
+        let trees: BTreeSet<String> = records
+            .iter()
+            .flat_map(|r| [&r.base, &r.head, &r.backup])
+            .flatten()
+            .cloned()
+            .collect();
+        let values: Vec<Value> = records
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        match ledger::write_ledger(repo, saved.tree.as_deref(), &values, &trees) {
+            Ok(true) => {
+                if known.insert(root.to_path_buf()) {
+                    remember_ledger(root);
+                }
+                return;
+            }
+            // Another server saved in between: read again, merge, retry.
+            Ok(false) => continue,
+            Err(e) => {
+                eprintln!("ledger {}: {e:#}", root.display());
+                return;
+            }
+        }
+    }
+    eprintln!("ledger {}: not saved, it kept changing", root.display());
+}
+
+/// What a save writes: this server's records for its own runs in `root`, everything
+/// else as it was saved, and none reviewed more than LEDGER_KEEP_MS before `now`.
+fn merged(
+    saved: Vec<TurnRecord>,
+    mine: Vec<TurnRecord>,
+    runs: &HashSet<String>,
+    root: &Path,
+    now: u64,
+) -> Vec<TurnRecord> {
+    let mut records: Vec<TurnRecord> = saved
+        .into_iter()
+        .filter(|r| !(runs.contains(&r.session) && r.repo.as_deref() == Some(root)))
+        .chain(mine)
+        .filter(|r| r.kept_at(now))
+        .collect();
+    records.sort_by(|a, b| {
+        (a.started_ms, &a.session, &a.repo, a.n).cmp(&(b.started_ms, &b.session, &b.repo, b.n))
+    });
+    records
+}
+
+/// Bring back the turns saved in each known repository, as terminals that run
+/// nothing. A turn that was still open when the server stopped is closed now, with
+/// the files as they are, so its changes can still be reviewed.
+fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
+    let mut known = HashSet::new();
+    for root in remembered_ledgers() {
+        let Some(repo) = ledger::find_repo(&root).filter(|r| r.root == root) else {
+            continue;
+        };
+        known.insert(root.clone());
+        let saved = match ledger::read_ledger(&repo) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ledger {}: {e:#}", root.display());
+                continue;
+            }
+        };
+        // Each run's turns in this checkout; other worktrees bring back their own.
+        let mut runs: BTreeMap<String, Vec<TurnRecord>> = BTreeMap::new();
+        for r in saved
+            .records
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<TurnRecord>(v).ok())
+            .filter(|r| r.repo.as_deref() == Some(root.as_path()))
+        {
+            runs.entry(r.session.clone()).or_default().push(r);
+        }
+        let mut closed = false;
+        for (session, mut records) in runs {
+            records.sort_by_key(|r| r.n);
+            // Numbered from 1 again: turns dropped from the ledger leave no gaps.
+            let mut turns: Vec<Turn> = records.iter().zip(1..).map(|(r, n)| r.turn(n)).collect();
+            for tr in turns.iter_mut().filter(|tr| tr.ended_ms.is_none()) {
+                close_stopped_turn(tr, &repo, scratch);
+                closed = true;
+            }
+            let last = records.last().expect("a run has turns");
+            let spec = Spec {
+                argv: last.argv.clone(),
+                cwd: last.cwd.clone(),
+                env: Vec::new(),
+            };
+            let mut core = lock(shared);
+            let id = core.next_id;
+            core.next_id += 1;
+            let mut t = Term::new(
+                id,
+                last.name.clone(),
+                spec,
+                BTreeMap::new(),
+                None,
+                Restart::Never,
+                (24, 80),
+                true,
+            );
+            t.restored = true;
+            t.session = Some(session);
+            t.last_head = turns
+                .last()
+                .and_then(|x| x.head.clone())
+                .map(|h| (root.clone(), h));
+            t.turns = turns;
+            core.terms.insert(id, t);
+        }
+        if closed {
+            save_ledger(shared, &repo, &mut known);
+        }
+    }
+    known
+}
+
+/// A turn the server stopped in the middle of: it ends now, diffed to the files as
+/// they are.
+fn close_stopped_turn(tr: &mut Turn, repo: &ledger::Repo, scratch: &Path) {
+    tr.ended_ms = Some(now_ms());
+    tr.end_state = Some("stopped".into());
+    tr.review = Review::Empty;
+    let Some(base) = tr.base.clone() else {
+        return;
+    };
+    match ledger::snapshot(repo, scratch).and_then(|s| {
+        let files = ledger::diff_files(repo, &base, &s.tree)?;
+        Ok((s, files))
+    }) {
+        Ok((s, files)) => {
+            tr.error = Some(
+                "the server stopped during this turn; it is diffed to the files as they were when it started again".into(),
+            );
+            if !files.is_empty() {
+                tr.review = Review::Unreviewed;
+            }
+            tr.head = Some(s.tree);
+            tr.files = files;
+        }
+        Err(e) => {
+            tr.error = Some(format!(
+                "the server stopped during this turn, and a snapshot failed: {e:#}"
+            ))
+        }
+    }
+}
+
+fn ledger_worker(
+    shared: Shared,
+    rx: std::sync::mpsc::Receiver<Job>,
+    scratch: PathBuf,
+    mut known: HashSet<PathBuf>,
+) {
     let mut repos: HashMap<PathBuf, Option<ledger::Repo>> = HashMap::new();
     let mut resolve = |cwd: &Path| {
         repos
@@ -2207,7 +2582,8 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
             .clone()
     };
     while let Ok(job) = rx.recv() {
-        match job {
+        // The repository whose saved ledger the job changed.
+        let changed: Option<ledger::Repo> = match job {
             Job::Open { term, turn, cwd } => {
                 let repo = resolve(&cwd);
                 let snap = repo.as_ref().map(|r| ledger::snapshot(r, &scratch));
@@ -2219,7 +2595,7 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                 let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
                     continue;
                 };
-                match (repo, snap) {
+                match (repo.clone(), snap) {
                     (Some(r), Some(Ok(s))) => {
                         tr.gap = last_head
                             .as_ref()
@@ -2234,6 +2610,7 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                     }
                     _ => tr.error = Some("not in a git repository".into()),
                 }
+                repo
             }
             Job::Close { term, turn, cwd } => {
                 let repo = resolve(&cwd);
@@ -2273,7 +2650,7 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                 let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
                     continue;
                 };
-                match (repo, result) {
+                match (repo.clone(), result) {
                     (Some(r), Some(Ok((s, base, files)))) => {
                         tr.repo = Some(r.root.clone());
                         tr.head = Some(s.tree.clone());
@@ -2306,6 +2683,7 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                     }
                 }
                 core.emit(term, "updated", vec!["turns"]);
+                repo
             }
             Job::Diff {
                 term,
@@ -2314,6 +2692,7 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                 reply,
             } => {
                 let _ = reply.send(turn_diff(&shared, term, turn, path.as_deref()));
+                None
             }
             Job::Review {
                 term,
@@ -2322,8 +2701,26 @@ fn ledger_worker(shared: Shared, rx: std::sync::mpsc::Receiver<Job>, scratch: Pa
                 force,
                 reply,
             } => {
-                let _ = reply.send(review_turn(&shared, &scratch, term, turn, &action, force));
+                let result = review_turn(&shared, &scratch, term, turn, &action, force);
+                let root = lock(&shared)
+                    .terms
+                    .get(&term)
+                    .and_then(|t| t.turns.get(turn as usize - 1))
+                    .and_then(|tr| tr.repo.clone());
+                // Saved before the answer, so a reviewed turn stays reviewed.
+                if let Some(repo) = root.and_then(|r| resolve(&r)) {
+                    save_ledger(&shared, &repo, &mut known);
+                }
+                let _ = reply.send(result);
+                None
             }
+            Job::Flush { reply } => {
+                let _ = reply.send(());
+                None
+            }
+        };
+        if let Some(repo) = changed {
+            save_ledger(&shared, &repo, &mut known);
         }
     }
 }
@@ -2559,9 +2956,14 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     }));
     let worker = shared.clone();
     let scratch = dir.to_path_buf();
+    // Earlier runs' turns come back before the first request is answered.
+    let known = {
+        let (shared, scratch) = (shared.clone(), scratch.clone());
+        tokio::task::spawn_blocking(move || restore_ledgers(&shared, &scratch)).await?
+    };
     std::thread::Builder::new()
         .name("ledger".into())
-        .spawn(move || ledger_worker(worker, jobs_rx, scratch))?;
+        .spawn(move || ledger_worker(worker, jobs_rx, scratch, known))?;
     eprintln!(
         "corral {} listening on {}",
         env!("CARGO_PKG_VERSION"),
@@ -2645,6 +3047,12 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     };
     eprintln!("stopping {} running terminal(s)", leaders.len());
     end_sessions(leaders).await;
+    // Let the ledger finish what is queued, so what changed just now is saved. A turn
+    // still open is closed when the server starts again.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if lock(&shared).jobs.send(Job::Flush { reply: tx }).is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+    }
     let _ = std::fs::remove_file(&socket);
     eprintln!("stopped");
     Ok(())
@@ -2652,7 +3060,66 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{INPUT_MAX, capture_input, clean_input};
+    use super::{INPUT_MAX, LEDGER_KEEP_MS, TurnRecord, capture_input, clean_input, merged};
+    use serde_json::json;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    fn record(
+        session: &str,
+        repo: &str,
+        n: u32,
+        review: &str,
+        ended_ms: Option<u64>,
+    ) -> TurnRecord {
+        serde_json::from_value(json!({
+            "v": 1, "session": session, "name": "agent", "n": n, "started_ms": 1,
+            "repo": repo, "ended_ms": ended_ms, "review": review,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_save_replaces_only_this_servers_runs_in_this_checkout() {
+        let now = 40 * 24 * 3600 * 1000;
+        let saved = vec![
+            record("mine", "/app", 1, "unreviewed", Some(now)),
+            record("mine", "/app-worktree", 1, "unreviewed", Some(now)),
+            record("other-server", "/app", 1, "unreviewed", Some(now)),
+        ];
+        let mine = vec![record("mine", "/app", 1, "kept", Some(now))];
+        let runs: HashSet<String> = ["mine".to_string()].into();
+        let out = merged(saved, mine, &runs, Path::new("/app"), now);
+        let seen: Vec<(&str, &str, &str)> = out
+            .iter()
+            .map(|r| {
+                let repo = r.repo.as_deref().unwrap().to_str().unwrap();
+                (r.session.as_str(), repo, r.review.as_str())
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("mine", "/app", "kept"),
+                ("mine", "/app-worktree", "unreviewed"),
+                ("other-server", "/app", "unreviewed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn turns_waiting_for_review_stay_and_reviewed_ones_go_after_30_days() {
+        let day = LEDGER_KEEP_MS / 30;
+        let now = 100 * day;
+        let kept =
+            |review: &str, ended: Option<u64>| record("s", "/app", 1, review, ended).kept_at(now);
+        assert!(kept("unreviewed", Some(now - 90 * day)));
+        assert!(kept("open", None));
+        assert!(kept("kept", Some(now - 29 * day)));
+        assert!(!kept("kept", Some(now - 31 * day)));
+        assert!(!kept("undone", Some(now - 31 * day)));
+        assert!(!kept("empty", Some(now - 31 * day)));
+    }
 
     #[test]
     fn typed_input_keeps_the_text_and_drops_keys_and_terminal_answers() {

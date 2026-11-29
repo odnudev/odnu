@@ -384,6 +384,85 @@ pub fn restore(
     Ok(out)
 }
 
+/// The one ref corral keeps in a repository. It points at a tree holding
+/// `turns.jsonl`, one record per turn, and every snapshot those records name, so
+/// `git gc` keeps them. It sits outside branches and tags, so it isn't pushed or
+/// cloned unless asked for, and `git log --all` doesn't show it.
+pub const LEDGER_REF: &str = "refs/corral/ledger";
+const LEDGER_FILE: &str = "turns.jsonl";
+
+/// The ledger as saved: the tree the ref pointed at (none before the first save),
+/// and its records.
+#[derive(Debug, Default)]
+pub struct Saved {
+    pub tree: Option<String>,
+    pub records: Vec<serde_json::Value>,
+}
+
+pub fn read_ledger(repo: &Repo) -> Result<Saved> {
+    let mut c = git(&repo.root, None);
+    c.args(["rev-parse", "-q", "--verify", LEDGER_REF]);
+    let out = c.output().context("running git rev-parse")?;
+    if !out.status.success() {
+        return Ok(Saved::default());
+    }
+    let tree = text(out.stdout);
+    let mut c = git(&repo.root, None);
+    c.args(["cat-file", "blob", &format!("{tree}:{LEDGER_FILE}")]);
+    let lines = run(c, "cat-file")?;
+    let records = lines
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .collect();
+    Ok(Saved {
+        tree: Some(tree),
+        records,
+    })
+}
+
+/// Save `records` and the snapshot `trees` they name under `LEDGER_REF`, if the ref
+/// still points at `expect`, the tree read before. `Ok(false)`: it moved, because
+/// another server saved in between, and nothing was written. A snapshot that no
+/// longer exists is left out.
+pub fn write_ledger(
+    repo: &Repo,
+    expect: Option<&str>,
+    records: &[serde_json::Value],
+    trees: &std::collections::BTreeSet<String>,
+) -> Result<bool> {
+    let mut lines = Vec::new();
+    for r in records {
+        serde_json::to_writer(&mut lines, r)?;
+        lines.push(b'\n');
+    }
+    let mut c = git(&repo.root, None);
+    c.args(["hash-object", "-w", "--stdin"]);
+    let blob = text(run_with_input(c, "hash-object", &lines)?);
+    let mut spec = format!("100644 blob {blob}\t{LEDGER_FILE}\n");
+    if !trees.is_empty() {
+        let mut c = git(&repo.root, None);
+        c.args(["cat-file", "--batch-check"]);
+        let asked: String = trees.iter().map(|t| format!("{t}\n")).collect();
+        let found = run_with_input(c, "cat-file", asked.as_bytes())?;
+        for line in String::from_utf8_lossy(&found).lines() {
+            if let Some((sha, "tree")) = line
+                .split_once(' ')
+                .map(|(s, rest)| (s, rest.split(' ').next().unwrap_or_default()))
+            {
+                spec.push_str(&format!("040000 tree {sha}\t{sha}\n"));
+            }
+        }
+    }
+    let mut c = git(&repo.root, None);
+    c.arg("mktree");
+    let tree = text(run_with_input(c, "mktree", spec.as_bytes())?);
+    let mut c = git(&repo.root, None);
+    // An empty old value means the ref must not exist yet.
+    c.args(["update-ref", LEDGER_REF, &tree, expect.unwrap_or("")]);
+    Ok(run(c, "update-ref").is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +724,96 @@ mod tests {
         restore(&r.repo(), &r.scratch, &base.tree, &head.tree, &paths, true).unwrap();
         assert!(r.read("weird [1]*.txt").is_none());
         assert_eq!(r.read("weird 1x.txt").unwrap(), "should stay\n");
+    }
+
+    fn object_type(r: &TempRepo, sha: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args(["cat-file", "-t", sha])
+            .current_dir(&r.dir)
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn the_ledger_keeps_its_snapshots_through_gc() {
+        let r = TempRepo::new(true);
+        let base = r.snap();
+        r.write("new.txt", "a file only the snapshot has\n");
+        let head = r.snap();
+        fs::remove_file(r.dir.join("new.txt")).unwrap();
+        // A snapshot that nothing points at is what `git gc` prunes.
+        r.write("other.txt", "never saved\n");
+        let loose = r.snap();
+        fs::remove_file(r.dir.join("other.txt")).unwrap();
+        let record = serde_json::json!({"base": base.tree, "head": head.tree});
+        let trees = [base.tree.clone(), head.tree.clone()].into();
+        assert!(write_ledger(&r.repo(), None, std::slice::from_ref(&record), &trees).unwrap());
+
+        sh(&r.dir, &["git", "gc", "-q", "--prune=now"]);
+        assert_eq!(object_type(&r, &head.tree).as_deref(), Some("tree"));
+        let saved = read_ledger(&r.repo()).unwrap();
+        assert_eq!(saved.records, vec![record]);
+        // The file only the snapshot had can still be put back.
+        let blob = sh(
+            &r.dir,
+            &["git", "rev-parse", &format!("{}:new.txt", head.tree)],
+        );
+        assert_eq!(object_type(&r, blob.trim()).as_deref(), Some("blob"));
+        assert_eq!(
+            object_type(&r, &loose.tree),
+            None,
+            "an unsaved snapshot is pruned"
+        );
+        // Branches and the log don't show it.
+        assert_eq!(sh(&r.dir, &["git", "branch", "--all"]).lines().count(), 1);
+        assert_eq!(
+            sh(&r.dir, &["git", "log", "--all", "--oneline"])
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_ledger_saved_by_someone_else_in_between_is_not_overwritten() {
+        let r = TempRepo::new(true);
+        let none = std::collections::BTreeSet::new();
+        let first = [serde_json::json!({"n": 1})];
+        assert!(write_ledger(&r.repo(), None, &first, &none).unwrap());
+        let saved = read_ledger(&r.repo()).unwrap();
+
+        // Written as if the ref were still missing, or still at an older tree: refused.
+        let second = [serde_json::json!({"n": 2})];
+        assert!(!write_ledger(&r.repo(), None, &second, &none).unwrap());
+        assert_eq!(read_ledger(&r.repo()).unwrap().records, first);
+        assert!(write_ledger(&r.repo(), saved.tree.as_deref(), &second, &none).unwrap());
+        assert!(!write_ledger(&r.repo(), saved.tree.as_deref(), &first, &none).unwrap());
+        assert_eq!(read_ledger(&r.repo()).unwrap().records, second);
+    }
+
+    #[test]
+    fn a_snapshot_that_no_longer_exists_is_left_out() {
+        let r = TempRepo::new(true);
+        let base = r.snap();
+        let gone = "0123456789012345678901234567890123456789".to_string();
+        let trees = [base.tree.clone(), gone].into();
+        assert!(write_ledger(&r.repo(), None, &[], &trees).unwrap());
+        let saved = read_ledger(&r.repo()).unwrap();
+        let listed = sh(
+            &r.dir,
+            &[
+                "git",
+                "ls-tree",
+                "--name-only",
+                saved.tree.as_deref().unwrap(),
+            ],
+        );
+        assert_eq!(
+            listed.lines().collect::<Vec<_>>(),
+            vec![base.tree.as_str(), "turns.jsonl"]
+        );
     }
 }

@@ -80,6 +80,9 @@ pub enum Cmd {
         json: bool,
         #[arg(long = "label")]
         labels: Vec<String>,
+        /// Also list earlier runs restored from saved ledgers, which hold turns only.
+        #[arg(long)]
+        all: bool,
     },
     /// One terminal's facts as JSON.
     Get {
