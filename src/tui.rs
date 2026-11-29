@@ -680,6 +680,24 @@ impl Ui {
         if let Some(m) = &t.end_msg {
             lines.push(format!("{} · {m}", t.end_state.clone().unwrap_or_default()));
         }
+        // What the agent ran. Reads and searches are only counted, unless they failed.
+        if !t.ran.is_empty() {
+            let more = match t.ran_more {
+                0 => String::new(),
+                n => format!(" · {n} more"),
+            };
+            lines.push(format!("ran {}{more}", crate::proto::ran_summary(&t.ran)));
+            let looked = |r: &&crate::proto::RanInfo| {
+                matches!(r.tool.as_str(), "Read" | "NotebookRead" | "Grep" | "Glob")
+                    && r.ok != Some(false)
+            };
+            for r in t.ran.iter().filter(|r| !looked(r)) {
+                lines.push(format!("  {}", r.line()));
+                if let Some(e) = &r.error {
+                    lines.push(format!("    → {e}"));
+                }
+            }
+        }
         if !t.overlaps.is_empty() {
             lines.push(format!(
                 "⚠ shared checkout: may include changes from {}",

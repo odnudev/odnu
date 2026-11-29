@@ -951,7 +951,28 @@ class Trial:
         if expect_files:
             missing = [f for f in expect_files if f not in files]
             self.check(scenario, "expected files are in the turn", not missing, f"missing={missing}" if missing else ", ".join(files))
+        if self.agent == "claude":
+            self.check_ran(scenario, tid, turn, files)
         return now
+
+    def check_ran(self, scenario, tid, turn, files):
+        """What the turn ran, from Claude Code's session log: listed, and accounting for
+        every file the turn changed."""
+        # corral reads the log when the turn ends and again 2 s later.
+        wait = turn["ended_ms"] / 1000 + 3 - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        turn = next((t for t in self.c.turns(tid) if t["turn"] == turn["turn"]), turn)
+        self.save_turn(tid, turn)
+        ran = turn.get("ran") or []
+        listed = "; ".join(f"{r['tool']} {r.get('what', '')[:40]}" for r in ran[:8])
+        self.check(scenario, "the turn lists what the agent ran", bool(ran) or not files, f"{len(ran)} call(s): {listed}")
+        if files:
+            edited = {r.get("what") for r in ran if r["tool"] in ("Edit", "MultiEdit", "Write", "NotebookEdit")}
+            command = any(r["tool"] == "Bash" for r in ran)
+            unexplained = [f for f in files if f not in edited and not command]
+            self.check(scenario, "each changed file was edited by a call, or a command ran", not unexplained,
+                       ", ".join(unexplained) if unexplained else f"{len(edited & set(files))} of {len(files)} edited by a call, commands {'ran' if command else 'none'}")
 
     def run(self):
         make_repo(self.repo)
