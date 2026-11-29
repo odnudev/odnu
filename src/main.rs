@@ -54,6 +54,11 @@ pub enum Cmd {
         /// Don't record agent turns (snapshots and diffs) for this terminal.
         #[arg(long)]
         no_ledger: bool,
+        /// Infer its turns from typing and quiet while it reports no status: a turn
+        /// opens on an Enter on typed text and ends once output stops. On by itself for
+        /// Gemini CLI.
+        #[arg(long)]
+        infer_turns: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -71,6 +76,10 @@ pub enum Cmd {
         /// Don't record its turns (snapshots and diffs).
         #[arg(long)]
         no_ledger: bool,
+        /// Infer its turns from typing and quiet while it reports no status. On by
+        /// itself for Gemini CLI.
+        #[arg(long)]
+        infer_turns: bool,
         /// The program and its arguments, e.g. `-- claude`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,

@@ -683,6 +683,10 @@ impl Ui {
         let mut lines = Vec::new();
         match t.input.lines().find(|l| !l.trim().is_empty()) {
             Some(first) => lines.push(format!("› {first}")),
+            None if t.inferred => lines.push(
+                "› (nothing typed: Up, then Enter, sent a prompt from history or picked from a menu)"
+                    .into(),
+            ),
             None => lines.push("› (no prompt: the agent started this turn on its own)".into()),
         }
         for n in &t.notices {
@@ -714,6 +718,12 @@ impl Ui {
         }
         if t.gap {
             lines.push("· files changed before this turn started are not counted".into());
+        }
+        if t.inferred {
+            lines.push(
+                "~ inferred: this program reports no status, so the turn ran from your Enter until its output stopped"
+                    .into(),
+            );
         }
         lines.push(String::new());
         match diff {
@@ -937,7 +947,12 @@ impl Ui {
             let minus = format!(" −{}", t.removed);
             let stats_w = plus.chars().count() + minus.chars().count();
             let sx = list_w.saturating_sub(stats_w as u16 + 1);
-            let label = format!("{} · turn {}", t.name, t.turn);
+            let label = format!(
+                "{} · turn {}{}",
+                t.name,
+                t.turn,
+                if t.inferred { "~" } else { "" }
+            );
             let label_style = if selected {
                 base.add_modifier(Modifier::BOLD)
             } else {

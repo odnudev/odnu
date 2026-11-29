@@ -24,7 +24,8 @@ OSC 7501 behaves the same way.)
 
 `~` marks a status that was *inferred* from output timing because the program
 reports nothing. Reported words (`idle`, `working`, `blocked`, `done`, `error`)
-only ever come from the program.
+only ever come from the program. An agent that reports nothing, such as Gemini CLI,
+still gets its turns recorded, inferred from typing and quiet and marked the same way.
 
 ## Why it is built this way
 
@@ -33,14 +34,14 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | Decision | What corral does | Why |
 |---|---|---|
 | **Runtime first** | A headless server owns the PTYs, the screens and the status. The TUI is one client of the public API, with no private socket and no server-side UI. | Every surface (TUI, CLI, agents, services, a future phone app) sees the same facts, and an API the TUI depends on can't be incomplete. |
-| **Status is a protocol** | [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (rev 0.4), implemented to the letter. Claude Code (2.1.295+), Pi and Crush emit it; Codex has merged support. | No regexes against other vendors' UIs, so no breakage every time an agent changes its spinner. Status arrives in order with the output, so there are no stale or out-of-order hook reports, and it passes through SSH, containers and wrappers. |
-| **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
+| **Status is a protocol** | [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (rev 0.4), implemented to the letter. Claude Code (2.1.295+), Codex (0.172), Pi and Crush emit it. | No regexes against other vendors' UIs, so no breakage every time an agent changes its spinner. Status arrives in order with the output, so there are no stale or out-of-order hook reports, and it passes through SSH, containers and wrappers. |
+| **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. Agents among them (Gemini CLI) get turns inferred from typing and quiet, marked as inferred. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
 | **Tools can report too** | `status.report` lets a hook, a gate or CI attach a record to a terminal under a source name. | Agent hooks can't emit OSC 7501 through the agent itself, so a tool outside the terminal needs another way to say "this pane needs you, and why". |
 | **Desktop notifications need you** | An OSC 777 `notify` from any program raises attention (`notice`) until you look, flashes in the TUI, and is kept on the turn it happened in. | Termaxa refuses a command under Claude Code by sending one through the agent's hook, and the agent keeps working, so no status ever shows the refusal. A notification that only pops up once is easy to miss. |
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 7,400 lines of Rust plus about 2,700 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 9,400 lines of Rust plus about 4,100 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -126,7 +127,9 @@ How it stays safe and honest:
 
 Limits:
 
-- Only agents that report OSC 7501 get turns, and only in a git repository.
+- Turns follow an agent's own reports (OSC 7501). An agent that reports nothing
+  gets turns inferred from typing and quiet (below) if it is Gemini CLI or was
+  started with `--infer-turns`. Turns are recorded only in a git repository.
 - Ignored files aren't snapshotted. Untracked files over 5 MB are skipped and listed.
 - The prompt shown with a turn is reconstructed from what was typed or sent, so
   it is best effort. Ctrl-C throws away what was typed before it, and a prompt
@@ -144,6 +147,41 @@ review stay until reviewed; reviewed ones are dropped after 30 days, and their
 snapshots go at the next `git gc`. The repositories with a ledger are listed in
 `~/.local/state/corral/ledgers`, so they are found again; deleting the ref
 (`git update-ref -d refs/corral/ledger`) forgets a repository's ledger.
+
+### Agents that report nothing
+
+Claude Code, Codex, Pi and Crush say when they start and finish work. Gemini CLI
+(0.71) doesn't, so corral infers its turns from what is typed and what it prints, and
+marks them with `~` (`turn 3~` in `corral turns`, and a note in the review queue):
+
+- A turn opens when Enter is pressed on typed text: a prompt. So does Enter after Up
+  or Down with nothing typed, which sends a prompt from the agent's history; that
+  turn shows "(nothing typed: …)" for its prompt. An Enter alone answers a menu, and
+  a line break inside a paste is text, so neither opens one.
+- It ends once the agent has printed nothing of its own for 2 seconds. The echo of
+  what you type and the redraw after a resize don't count as the agent's output.
+- An agent waiting on a menu is quiet too (Gemini CLI asks before edits and most
+  commands), so the turn ends there. When the agent goes back to work for at least a
+  second without a new prompt, the turn picks up again, and its diff covers it all.
+- Text sent while a turn is open went to the working agent, and belongs to that turn.
+
+This is on by itself for Gemini CLI, found by its command name (`gemini`, also
+behind `env`, `npx` or `node`). Any other program that reports nothing gets it with
+`corral run --infer-turns` or `corral wrap --infer-turns`. A program that reports
+its status, even once, has turns that follow its reports instead.
+
+Because the edges are guessed, a few things come out differently than with an agent
+that reports:
+
+- A slash command such as `/help` gets a turn of its own. It changes nothing, so it
+  never reaches the review queue.
+- A menu answered with typed text and Enter (`y`, Enter), or with Up or Down and
+  then Enter, starts a new turn for the rest of the work, if the first one had already
+  ended at the menu. A menu answered with a key (`1`) or a bare Enter doesn't.
+- Work after an answered menu that lasts under a second can fall between two turns.
+  The next turn then notes that files changed before it started.
+- No attention is raised and no status is shown beyond `active` and `quiet`, because
+  nothing was reported.
 
 ### What each turn ran
 
@@ -332,7 +370,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 71 unit tests and 33 end-to-end tests against a real server process:
+`cargo test` runs 75 unit tests and 36 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -344,6 +382,15 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   without a prompt is recorded and labelled as such.
 - **Inferred activity:** for silent programs, status only ever comes from output
   timing, and it never creates status records.
+- **Inferred turns:** a stand-in agent that reports nothing
+  (`examples/fake-quiet-agent.py`) gets a turn per prompt, with its files, from an
+  Enter on typed text until its output stops. Typing without Enter, an Enter alone,
+  and line breaks inside a paste open no turn; Up and then Enter, a prompt from
+  history, does. A turn that ended at a menu picks up again once the menu is answered
+  and the agent works on, and undo works on it. Echoes and redraws don't count as the
+  agent's output, and a turn already kept isn't picked up again. A program named
+  `gemini` gets inferred turns by itself, also behind a launcher; the same program
+  under another name doesn't, and a program that reports status never does.
 - **External reports:** they raise attention, refuse control characters, and drop on exit.
 - **`corral wrap`:**
   - The API feeds a terminal whose program runs elsewhere. Status comes from its
@@ -556,15 +603,30 @@ the first's. Each file of each turn was credited to the session that wrote it. U
 of the first turn stopped at the file both wrote, and with `--force` removed the
 first session's files and left the second's as it was.
 
+Codex 0.172.0 and Gemini CLI 0.71.1 were run the same way, each against a stand-in
+for its own model API on localhost. Codex reported its status over OSC 7501: `working`,
+`blocked` with `kind=permission` at its approval prompt, then `working` and `done` once
+it was answered, so its turns were recorded like Claude Code's, with their files.
+Gemini CLI reported nothing. Its turns were inferred: one prompt that asked to run a
+command, write a file and edit it stopped twice at Gemini's approval menu, once
+answered with `1` and once with Enter, and came out as one turn with the file's final
+content. `/help` came out as an empty turn of its own, and a prompt sent again from
+history (Up, Enter) as a turn of its own. A menu answered with Down and Enter after
+the turn had ended there split it in two, as described above. The same stand-in ran
+under `corral wrap --infer-turns` in tmux, where what was typed in tmux opened the
+turn. What each turn ran is read only from Claude Code's session log, so Codex's and
+Gemini's turns list no calls.
+
 Not covered yet: long turns with compaction, several agents in one checkout on a real
-repository, and other agents (Codex, Gemini CLI).
+repository, and Codex or Gemini CLI with a real model.
 
 ## Not yet
 
 - **Persistence:** the turn ledger survives a restart, but terminals end when the
   server stops. There is no layout restore and no live handoff on upgrade.
-- **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one
-  (above); not yet with Codex or other agents.
+- **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
+  and with Codex 0.172.0 and Gemini CLI 0.71.1 against a stand-in model (above). What
+  a turn ran comes only from Claude Code's session log.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
@@ -593,7 +655,7 @@ repository, and other agents (Codex, Gemini CLI).
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `scripts/real-agent-trial.py` | Runs a real agent inside corral and checks its turns against the disk |
 | `docker/` | Linux image with corral and Claude Code, for the trial (works from Windows and macOS) |
-| `examples/` | Stand-in agents (one keeps a session log like Claude Code's) and an example service |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing) and an example service |
 
 ## License
 

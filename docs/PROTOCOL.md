@@ -51,7 +51,7 @@ Terminals are addressed by id (`t3`) or by name.
 
 | method | params | result |
 |---|---|---|
-| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?` | TerminalInfo |
+| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name) | TerminalInfo |
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
@@ -102,7 +102,7 @@ feeds the server a terminal for it (feature `wrap`):
 
 | method | params | result |
 |---|---|---|
-| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?` | TerminalInfo with `wrapped: true` |
+| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?`, `infer_turns?` (as for `terminal.run`) | TerminalInfo with `wrapped: true` |
 | `wrap.started` | `id`, `pid` | `ok` |
 | `wrap.output` (notification) | `id`, `data` (base64): what the program wrote | |
 | `wrap.typed` (notification) | `id`, `data` (base64): what was typed in the outer terminal, kept for the next turn's prompt | |
@@ -144,6 +144,29 @@ and `corral turns` label it "(started by the agent)".
 The repository is snapshotted at both ends as git tree objects, written from a
 copy of the index, so the repository's own index, HEAD and refs are untouched.
 
+A program that reports nothing has no status to follow. If its turns are inferred
+(`infer_turns` in TerminalInfo, feature `turns.inferred`), they come from what is
+typed and what it prints instead, and are marked `inferred`:
+
+- A turn opens on an Enter on typed text, from `terminal.send`, `terminal.keys` or
+  `wrap.typed`: a carriage return, or the kitty keyboard protocol's `CSI 13 u`. An
+  Enter after Up or Down with nothing typed opens one too, since it sends a prompt
+  from the agent's history; its `input` is empty. Any other Enter with nothing typed
+  before it, or a line break inside a bracketed paste, opens nothing.
+- It ends, as `quiet`, once the program has printed nothing of its own for 2 s.
+  Output within 150 ms of input or of a resize is an echo or a redraw, not its own.
+  `ended_ms` is its last output of its own.
+- If the program then prints on its own for 1 s (with no gap over 0.5 s) before
+  the next turn opens, the turn opens again: the agent was waiting on a menu and has
+  been answered, or it paused. Keys pressed meanwhile were the answer, not the next
+  prompt. A turn that was kept or undone in between stays closed.
+- Text sent with an Enter while a turn is open went to the working agent: it belongs
+  to that turn and opens no other.
+- Gemini CLI gets inferred turns by itself: its command is `gemini`, also behind
+  `env`, `npx`, `bunx`, `pnpx`, `node` or `bun`, and its package `@google/gemini-cli`.
+  Any program can ask for them with `infer_turns: true`. A program that sends any
+  OSC 7501 report stops inferring: from then on its turns follow its reports.
+
 | method | params | result |
 |---|---|---|
 | `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
@@ -169,8 +192,8 @@ TurnInfo:
 | `terminal`, `name`, `turn` | which turn; numbered per terminal from 1 |
 | `state` | `open` · `finished` |
 | `started_ms`, `ended_ms` | server clock |
-| `input` | what was typed or sent while no turn was open (best effort); Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…` |
-| `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, or `stopped`: the server stopped during it) with its message |
+| `input` | what was typed or sent while no turn was open (best effort); Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…`. For an inferred turn, what was typed before the Enter that opened it |
+| `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, `quiet` for an inferred turn, or `stopped`: the server stopped during it) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |
 | `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files), and `by[]`: the agents, by terminal name, whose edit calls (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) wrote the file while the turn was open, this turn's own and others' in the same checkout. `by` is absent when no call wrote the file or no session log could be read |
@@ -184,6 +207,7 @@ TurnInfo:
 | `ran[]` | the agent's tool calls, in order, as RanInfo (below); absent when there is no session log to read (feature `turns.ran`) |
 | `ran_more` | calls past the 400 a turn keeps: counted, not listed; absent when none |
 | `log` | the session log they were read from |
+| `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
 
 RanInfo:
 
@@ -260,6 +284,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `created_ms`, `last_output_ms` | server clock |
 | `wrapped` | its program runs in another terminal through `corral wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
+| `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 
 ## OSC 7501 inside terminals
 

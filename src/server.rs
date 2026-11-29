@@ -34,6 +34,19 @@ const QUIET_AFTER_MS: u64 = 1500;
 const ANSWERED_QUIET_MS: u64 = 5000;
 /// Pause between pasted text and the Enter that submits it.
 const ENTER_GAP: Duration = Duration::from_millis(150);
+/// An inferred turn ends once the program has printed nothing of its own for this long.
+const TURN_QUIET_MS: u64 = 2000;
+/// Output this soon after input or a resize is its echo or redraw, not the program's own.
+const ECHO_MS: u64 = 150;
+/// The program's own output for this long, with no pause over `STREAK_GAP_MS`, takes up
+/// an inferred turn that ended on quiet again: the agent went back to work, say after
+/// a menu was answered.
+const RESUME_MS: u64 = 1000;
+const STREAK_GAP_MS: u64 = 500;
+/// Agents that report nothing, whose turns are inferred unless told otherwise: Gemini
+/// CLI 0.71 sends no OSC 7501. Matched against the program's name, or a launcher's
+/// first argument (`npx @google/gemini-cli`).
+const INFERRED_AGENTS: &[&str] = &["gemini", "gemini-cli"];
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -124,6 +137,8 @@ struct Turn {
     /// When the end snapshot was taken: other agents' calls up to then count toward
     /// who changed this turn's files. Not saved.
     snapped_ms: Option<u64>,
+    /// Its start and end were inferred from typing and quiet: the program reports nothing.
+    inferred: bool,
 }
 
 impl Turn {
@@ -151,6 +166,7 @@ impl Turn {
             ran_more: 0,
             log: None,
             snapped_ms: None,
+            inferred: false,
         }
     }
 
@@ -186,6 +202,7 @@ impl Turn {
             ran: self.ran.clone(),
             ran_more: self.ran_more,
             log: self.log.as_ref().map(|l| l.display().to_string()),
+            inferred: self.inferred,
         }
     }
 }
@@ -264,17 +281,7 @@ fn turn_hook(
         t.answered_ms = None;
     }
     if t.open_turn.is_none() && !exited && after == Some(State::Working) && !busy(before) {
-        let n = t.turns.len() as u32 + 1;
-        let input = clean_input(&std::mem::take(&mut t.pending_input));
-        let app = t.status.effective_app("");
-        t.turns.push(Turn::new(n, now, input, app));
-        t.open_turn = Some(t.turns.len() - 1);
-        let _ = jobs.send(Job::Open {
-            term: id,
-            turn: n,
-            cwd: t.spec.cwd.clone(),
-            pid: t.pid(),
-        });
+        start_turn(t, jobs, id, now, false);
         return true;
     }
     if t.open_turn.is_some() && (exited || !busy(after)) {
@@ -288,6 +295,125 @@ fn turn_hook(
         return close_turn(t, jobs, id, end, now);
     }
     false
+}
+
+/// Open a turn whose prompt is what was typed since the last one, and queue its start
+/// snapshot.
+fn start_turn(
+    t: &mut Term,
+    jobs: &std::sync::mpsc::Sender<Job>,
+    id: u64,
+    now: u64,
+    inferred: bool,
+) {
+    let n = t.turns.len() as u32 + 1;
+    let input = clean_input(&std::mem::take(&mut t.pending_input));
+    let app = t.status.effective_app("");
+    let mut turn = Turn::new(n, now, input, app);
+    turn.inferred = inferred;
+    t.turns.push(turn);
+    t.open_turn = Some(t.turns.len() - 1);
+    t.resumable = None;
+    let _ = jobs.send(Job::Open {
+        term: id,
+        turn: n,
+        cwd: t.spec.cwd.clone(),
+        pid: t.pid(),
+    });
+}
+
+/// Input on its way to the program. While no turn is open it is kept as the next
+/// turn's prompt. For a terminal whose turns are inferred it is always kept, and an
+/// Enter on typed text (outside a paste) opens a turn if none is open; text sent while
+/// one is open went to the working agent and belongs to that turn. Returns whether a
+/// turn opened.
+fn typed(
+    t: &mut Term,
+    jobs: &std::sync::mpsc::Sender<Job>,
+    id: u64,
+    bytes: &[u8],
+    now: u64,
+) -> bool {
+    t.last_input_ms = now;
+    let s = String::from_utf8_lossy(bytes);
+    if !t.infers() {
+        if t.open_turn.is_none() {
+            capture_input(&mut t.pending_input, &mut t.keys, &s, false);
+        }
+        return false;
+    }
+    let mut rest: &str = &s;
+    let mut opened = false;
+    while let Some(used) = capture_input(&mut t.pending_input, &mut t.keys, rest, true) {
+        // An Enter after Up or Down with nothing typed sends a prompt from the agent's
+        // history (or picks from a menu): a turn of its own, with no prompt to show.
+        let prompt = !t.pending_input.trim().is_empty() || std::mem::take(&mut t.keys.arrows);
+        if prompt && t.open_turn.is_none() {
+            start_turn(t, jobs, id, now, true);
+            opened = true;
+        } else {
+            // A menu answered with Enter, or a message to the agent mid-turn.
+            t.pending_input.clear();
+        }
+        t.keys.arrows = false;
+        rest = &rest[used..];
+    }
+    opened
+}
+
+/// The program printed something of its own (not the echo of input or a redraw after
+/// a resize). Keeps an inferred turn open, and takes up the last one again once the
+/// program has kept at it for `RESUME_MS`. Returns whether a turn reopened.
+fn own_output(t: &mut Term, now: u64) -> bool {
+    if now.saturating_sub(t.last_input_ms.max(t.last_resize_ms)) < ECHO_MS {
+        return false;
+    }
+    if now.saturating_sub(t.last_own_ms) > STREAK_GAP_MS {
+        t.streak_ms = now;
+    }
+    t.last_own_ms = now;
+    if !t.infers() || t.open_turn.is_some() || now.saturating_sub(t.streak_ms) < RESUME_MS {
+        return false;
+    }
+    let Some(i) = t.resumable.take() else {
+        return false;
+    };
+    let last = i + 1 == t.turns.len();
+    let tr = &mut t.turns[i];
+    // Only the last turn, while nobody has kept or undone it.
+    if !last
+        || !tr.inferred
+        || !matches!(tr.review, Review::Open | Review::Unreviewed | Review::Empty)
+    {
+        return false;
+    }
+    tr.ended_ms = None;
+    tr.end_state = None;
+    tr.end_msg = None;
+    tr.review = Review::Open;
+    tr.head = None;
+    tr.files.clear();
+    tr.overlaps.clear();
+    tr.snapped_ms = None;
+    t.open_turn = Some(i);
+    // Keys pressed since it ended answered the agent; they aren't the next prompt.
+    t.pending_input.clear();
+    true
+}
+
+/// End an inferred turn once the program has printed nothing of its own for
+/// `TURN_QUIET_MS`, as of its last own output. Returns whether it ended.
+fn quiet_close(t: &mut Term, jobs: &std::sync::mpsc::Sender<Job>, id: u64, now: u64) -> bool {
+    let Some(i) = t.open_turn else {
+        return false;
+    };
+    let since = t.last_own_ms.max(t.turns[i].started_ms);
+    if !t.turns[i].inferred || t.status.reported || now.saturating_sub(since) < TURN_QUIET_MS {
+        return false;
+    }
+    close_turn(t, jobs, id, "quiet".into(), since);
+    t.resumable = Some(i);
+    true
 }
 
 /// Close the open turn, if any, and queue its end snapshot.
@@ -318,43 +444,72 @@ fn close_turn(
     true
 }
 
+/// What the keys typed so far say, beyond their text.
+#[derive(Default)]
+struct Keys {
+    /// A bracketed paste is under way.
+    paste: bool,
+    /// Up or Down was pressed since the last Enter: a prompt from the agent's history,
+    /// or a pick in a menu.
+    arrows: bool,
+}
+
 /// The most a turn keeps of what was typed, in bytes. A longer prompt keeps its end,
 /// marked with `…` where it was cut.
 const INPUT_MAX: usize = 64 * 1024;
 
-/// Keep what was typed while no turn was open: it becomes the next turn's input.
-/// Escape sequences are dropped, backspace and Ctrl-U edit, Ctrl-C throws away what
-/// was typed so far, and Enter is a newline.
-fn capture_input(buf: &mut String, bytes: &[u8]) {
-    let s = String::from_utf8_lossy(bytes);
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+/// Keep what was typed: it becomes the next turn's input. Escape sequences are dropped,
+/// backspace and Ctrl-U edit, Ctrl-C throws away what was typed so far, and Enter is a
+/// newline. A bracketed paste is kept whole (`keys.paste` says whether one is under
+/// way): its line breaks are text, not Enters. Up and Down set `keys.arrows`. With
+/// `stop_at_enter`, it stops after the first Enter outside a paste and returns how many
+/// bytes of `s` that took.
+fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool) -> Option<usize> {
+    let mut chars = s.char_indices().peekable();
+    let mut stopped = None;
+    while let Some((_, c)) = chars.next() {
+        let mut enter = false;
         match c {
-            '\x1b' => match chars.next() {
+            '\x1b' => match chars.next().map(|(_, n)| n) {
                 // Keys and short answers: up to the final byte.
                 Some('[') => {
-                    for n in chars.by_ref() {
+                    let mut params = String::new();
+                    for (_, n) in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&n) {
+                            match (params.as_str(), n) {
+                                ("200", '~') => keys.paste = true,
+                                ("201", '~') => keys.paste = false,
+                                // Enter in the kitty keyboard protocol, unmodified.
+                                ("13" | "13;1", 'u') if !keys.paste => {
+                                    buf.push('\n');
+                                    enter = true;
+                                }
+                                (_, 'A' | 'B') => keys.arrows = true,
+                                _ => {}
+                            }
                             break;
                         }
+                        params.push(n);
                     }
                 }
                 // A string (OSC, DCS, APC, PM, SOS), such as a terminal's answer to a
                 // colour query: up to BEL or ST.
                 Some(']' | 'P' | '_' | '^' | 'X') => {
-                    while let Some(n) = chars.next() {
+                    while let Some((_, n)) = chars.next() {
                         if n == '\x07' {
                             break;
                         }
                         if n == '\x1b' {
-                            chars.next_if_eq(&'\\');
+                            chars.next_if(|(_, c)| *c == '\\');
                             break;
                         }
                     }
                 }
                 // SS3: F1 to F4, and arrows in application mode.
                 Some('O') => {
-                    chars.next();
+                    if let Some((_, 'A' | 'B')) = chars.next() {
+                        keys.arrows = true;
+                    }
                 }
                 _ => {}
             },
@@ -369,9 +524,17 @@ fn capture_input(buf: &mut String, bytes: &[u8]) {
             // Ctrl-C: whatever was typed so far was abandoned, as agents and shells
             // clear it.
             '\x03' => buf.clear(),
+            '\r' if !keys.paste => {
+                buf.push('\n');
+                enter = true;
+            }
             '\r' | '\n' => buf.push('\n'),
             c if c.is_control() => {}
             c => buf.push(c),
+        }
+        if enter && stop_at_enter {
+            stopped = Some(chars.peek().map_or(s.len(), |(i, _)| *i));
+            break;
         }
     }
     if buf.len() > INPUT_MAX {
@@ -382,6 +545,7 @@ fn capture_input(buf: &mut String, bytes: &[u8]) {
         buf.drain(..cut);
         buf.insert(0, '…');
     }
+    stopped
 }
 
 fn clean_input(s: &str) -> String {
@@ -441,6 +605,19 @@ struct Term {
     session: Option<String>,
     /// The session log of the agent running here, as last found.
     agent_log: Option<PathBuf>,
+    /// Infer turns from typing and quiet while the program reports no status.
+    infer_turns: bool,
+    /// What the keys typed so far say: a paste under way, arrows since the last Enter.
+    keys: Keys,
+    last_input_ms: u64,
+    last_resize_ms: u64,
+    /// The program's own output (not an echo or a redraw): the latest, and when the
+    /// current run of it began.
+    last_own_ms: u64,
+    streak_ms: u64,
+    /// The last turn, inferred and ended on quiet, until the next prompt: the agent may
+    /// carry on with it, say once a menu is answered.
+    resumable: Option<usize>,
 }
 
 impl Term {
@@ -500,11 +677,23 @@ impl Term {
             restored: false,
             session: None,
             agent_log: None,
+            infer_turns: false,
+            keys: Keys::default(),
+            last_input_ms: 0,
+            last_resize_ms: 0,
+            last_own_ms: 0,
+            streak_ms: 0,
+            resumable: None,
         }
     }
 
     fn label(&self) -> String {
         format!("t{}", self.id)
+    }
+
+    /// Its turns are inferred now: asked for, recorded, and nothing reported.
+    fn infers(&self) -> bool {
+        self.infer_turns && self.ledger_on && !self.status.reported && !self.restored
     }
 
     fn pid(&self) -> Option<u32> {
@@ -695,11 +884,15 @@ impl Term {
             notice: self.notice.clone(),
             wrapped: self.wrapped,
             restored: self.restored,
+            infer_turns: self.infers(),
         }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = (rows.max(2), cols.max(2));
+        if (rows, cols) != self.emu.size() {
+            self.last_resize_ms = now_ms();
+        }
         self.emu.resize(rows, cols);
         if let Some(m) = &self.master {
             let _ = m.resize(PtySize {
@@ -808,6 +1001,9 @@ impl Core {
             t.active = true;
             changes.push("activity");
         }
+        if own_output(t, now) {
+            changes.push("turns");
+        }
         for fx in effects {
             match fx {
                 // A wrapped program's own terminal answers its queries, and corral
@@ -911,6 +1107,9 @@ impl Core {
         t.input = None;
         t.master = None;
         t.active = false;
+        // The program that might have carried on with its last turn is gone.
+        t.resumable = None;
+        t.keys = Keys::default();
         t.status.on_exit_or_prompt();
         let turns_changed = turn_hook(t, &self.jobs, id, None, true, false);
         t.external
@@ -1211,6 +1410,9 @@ fn not_found(key: &str) -> (i64, String) {
 struct RunParams {
     /// Record agent turns (default true).
     ledger: Option<bool>,
+    /// Infer turns from typing and quiet while the program reports nothing (default:
+    /// only for agents known to report nothing, such as Gemini CLI).
+    infer_turns: Option<bool>,
     argv: Vec<String>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, String>>,
@@ -1449,9 +1651,9 @@ async fn dispatch(
                 bytes.extend(proto::key_bytes(k, app_cursor).ok_or((code::PARAMS, format!("unknown key {k:?}")))?);
             }
             let _ = tx.send(bytes.clone());
-            let t = core.terms.get_mut(&id).unwrap();
-            if t.open_turn.is_none() {
-                capture_input(&mut t.pending_input, &bytes);
+            let jobs = core.jobs.clone();
+            if typed(core.terms.get_mut(&id).unwrap(), &jobs, id, &bytes, now_ms()) {
+                core.emit(id, "updated", vec!["turns"]);
             }
             Ok(json!({"sent": q.keys.len()}))
         }),
@@ -1723,6 +1925,35 @@ async fn dispatch(
     Some(reply)
 }
 
+/// Whether a program is an agent known to report nothing, so its turns are inferred
+/// unless told otherwise. Looks at its name, past a launcher (`env`, `npx`, `node`
+/// and the like) with its options and variables, and drops an npm scope, a version
+/// and a `.js`: `npx -y @google/gemini-cli@latest` is `gemini-cli`.
+fn infers_by_default(argv: &[String]) -> bool {
+    const LAUNCHERS: &[&str] = &["env", "npx", "bunx", "pnpx", "node", "bun"];
+    let mut launcher: Option<&str> = None;
+    for arg in argv {
+        if launcher.is_some() && arg.starts_with('-') {
+            continue;
+        }
+        if launcher == Some("env") && arg.contains('=') {
+            continue;
+        }
+        let base = arg.rsplit('/').next().unwrap_or(arg);
+        let base = base.split('@').next().unwrap_or(base);
+        let name = [".js", ".mjs", ".cjs"]
+            .iter()
+            .find_map(|ext| base.strip_suffix(ext))
+            .unwrap_or(base);
+        if let Some(l) = LAUNCHERS.iter().find(|l| **l == name) {
+            launcher = Some(l);
+            continue;
+        }
+        return INFERRED_AGENTS.contains(&name);
+    }
+    false
+}
+
 fn run(shared: &Shared, p: Value) -> Reply {
     let q: RunParams = params(p)?;
     let mut core = lock(shared);
@@ -1767,19 +1998,19 @@ fn run(shared: &Shared, p: Value) -> Reply {
             .unwrap_or_else(|| "term".into())
     });
     let name = core.unique_name(&base);
-    core.terms.insert(
+    let infer_turns = q.infer_turns.unwrap_or_else(|| infers_by_default(&argv));
+    let mut t = Term::new(
         id,
-        Term::new(
-            id,
-            name,
-            Spec { argv, cwd, env },
-            q.labels,
-            q.parent.filter(|p| !p.is_empty()),
-            restart,
-            (rows, cols),
-            q.ledger.unwrap_or(true),
-        ),
+        name,
+        Spec { argv, cwd, env },
+        q.labels,
+        q.parent.filter(|p| !p.is_empty()),
+        restart,
+        (rows, cols),
+        q.ledger.unwrap_or(true),
     );
+    t.infer_turns = infer_turns;
+    core.terms.insert(id, t);
     match spawn_term(shared, &mut core, id) {
         Ok(()) => {
             core.emit(id, "created", vec![]);
@@ -1802,6 +2033,7 @@ struct WrapOpenParams {
     rows: Option<u16>,
     cols: Option<u16>,
     ledger: Option<bool>,
+    infer_turns: Option<bool>,
 }
 
 /// `corral wrap` registers a terminal whose program runs in another terminal (tmux,
@@ -1836,6 +2068,7 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
         q.rows.unwrap_or(24).clamp(2, 1000),
         q.cols.unwrap_or(80).clamp(2, 1000),
     );
+    let infer_turns = q.infer_turns.unwrap_or_else(|| infers_by_default(&q.argv));
     let spec = Spec {
         argv: q.argv,
         cwd,
@@ -1867,6 +2100,7 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
         })
         .map_err(|e| (code::SPAWN, e.to_string()))?;
     t.wrapped = true;
+    t.infer_turns = infer_turns;
     t.input = Some(tx);
     t.generation = 1;
     // pid 0 until wrap.started: nothing to signal yet.
@@ -1924,9 +2158,9 @@ fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply 
         }
         "wrap.typed" => {
             let data = data()?;
-            let t = core.terms.get_mut(&id).unwrap();
-            if t.open_turn.is_none() {
-                capture_input(&mut t.pending_input, &data);
+            let jobs = core.jobs.clone();
+            if typed(core.terms.get_mut(&id).unwrap(), &jobs, id, &data, now_ms()) {
+                core.emit(id, "updated", vec!["turns"]);
             }
         }
         "wrap.resize" => {
@@ -1976,12 +2210,15 @@ async fn send(shared: &Shared, p: Value) -> Reply {
             );
         }
         let turn = t.status.turn;
+        let jobs = core.jobs.clone();
         let t = core.terms.get_mut(&id).unwrap();
-        if t.open_turn.is_none() {
-            capture_input(&mut t.pending_input, &payload);
-            if q.enter {
-                t.pending_input.push('\n');
-            }
+        let now = now_ms();
+        let mut opened = typed(t, &jobs, id, &payload, now);
+        if q.enter {
+            opened |= typed(t, &jobs, id, b"\r", now);
+        }
+        if opened {
+            core.emit(id, "updated", vec!["turns"]);
         }
         (tx, payload, turn)
     };
@@ -1993,6 +2230,11 @@ async fn send(shared: &Shared, p: Value) -> Reply {
     if q.enter {
         if had_text {
             tokio::time::sleep(ENTER_GAP).await;
+            // What the program prints next answers this Enter: not its own output.
+            let mut core = lock(shared);
+            if let Some(t) = core.find(&q.id).and_then(|id| core.terms.get_mut(&id)) {
+                t.last_input_ms = now_ms();
+            }
         }
         let _ = tx.send(b"\r".to_vec());
     }
@@ -2311,6 +2553,8 @@ struct TurnRecord {
     ran_more: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     log: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inferred: bool,
     /// Fields this version doesn't know, written by a newer one: kept as they are
     /// when another run's records are saved again.
     #[serde(flatten)]
@@ -2350,6 +2594,7 @@ impl TurnRecord {
             ran: tr.ran.clone(),
             ran_more: tr.ran_more,
             log: tr.log.clone(),
+            inferred: tr.inferred,
             extra: serde_json::Map::new(),
         }
     }
@@ -2384,6 +2629,7 @@ impl TurnRecord {
             ran_more: self.ran_more,
             log: self.log.clone(),
             snapped_ms: None,
+            inferred: self.inferred,
         }
     }
 
@@ -2915,6 +3161,10 @@ fn ledger_worker(
                 let Some(t) = core.terms.get_mut(&term) else {
                     continue;
                 };
+                // An inferred turn the agent took up again: its next close snapshots it.
+                if t.open_turn == Some(turn as usize - 1) {
+                    continue;
+                }
                 let Some(tr) = t.turns.get_mut(turn as usize - 1) else {
                     continue;
                 };
@@ -3335,6 +3585,17 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
                     core.emit(id, "updated", vec!["turns"]);
                 }
             }
+            // An inferred turn ends once the program has printed nothing of its own
+            // for a while.
+            let jobs = core.jobs.clone();
+            let ended: Vec<u64> = core
+                .terms
+                .values_mut()
+                .filter_map(|t| quiet_close(t, &jobs, t.id, now).then_some(t.id))
+                .collect();
+            for id in ended {
+                core.emit(id, "updated", vec!["turns"]);
+            }
         }
     });
 
@@ -3381,7 +3642,8 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INPUT_MAX, LEDGER_KEEP_MS, TurnRecord, capture_input, clean_input, credit, merged,
+        INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, TurnRecord, capture_input,
+        clean_input, credit, infers_by_default, merged, own_output, quiet_close, typed,
     };
     use crate::ledger::FileChange;
     use crate::proto::RanInfo;
@@ -3521,22 +3783,32 @@ mod tests {
         assert!(!kept("empty", Some(now - 31 * day)));
     }
 
+    /// Keep typed bytes the way a terminal whose turns follow its reports does.
+    fn keep(buf: &mut String, bytes: &[u8]) {
+        capture_input(
+            buf,
+            &mut Keys::default(),
+            &String::from_utf8_lossy(bytes),
+            false,
+        );
+    }
+
     #[test]
     fn typed_input_keeps_the_text_and_drops_keys_and_terminal_answers() {
         let mut buf = String::new();
-        capture_input(
+        keep(
             &mut buf,
             b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c\x1bP>|tmux 3.4\x1b\\\x1b]7501;?:states=idle\x07",
         );
-        capture_input(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
+        keep(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
         assert_eq!(buf, "fix the bug\n");
     }
 
     #[test]
     fn ctrl_c_throws_away_what_was_typed_before_it() {
         let mut buf = String::new();
-        capture_input(&mut buf, b"half a\rthought\x03");
-        capture_input(&mut buf, b"fix the bug\r");
+        keep(&mut buf, b"half a\rthought\x03");
+        keep(&mut buf, b"fix the bug\r");
         assert_eq!(clean_input(&buf), "fix the bug");
     }
 
@@ -3545,7 +3817,7 @@ mod tests {
         // About 3,000 characters, more than the 1,000 a turn used to keep.
         let prompt = "The task starts here. ".to_string() + &"a word ".repeat(425);
         let mut buf = String::new();
-        capture_input(&mut buf, prompt.as_bytes());
+        keep(&mut buf, prompt.as_bytes());
         assert_eq!(clean_input(&buf), prompt.trim());
     }
 
@@ -3553,9 +3825,9 @@ mod tests {
     fn a_prompt_past_the_limit_keeps_its_end_and_marks_the_cut() {
         let mut buf = String::new();
         for _ in 0..70 {
-            capture_input(&mut buf, "é".repeat(500).as_bytes());
+            keep(&mut buf, "é".repeat(500).as_bytes());
         }
-        capture_input(&mut buf, b" the end");
+        keep(&mut buf, b" the end");
         assert!(
             buf.starts_with('…'),
             "{:?}",
@@ -3563,5 +3835,171 @@ mod tests {
         );
         assert!(buf.ends_with("é the end"));
         assert!(buf.len() <= INPUT_MAX + '…'.len_utf8(), "{}", buf.len());
+    }
+
+    #[test]
+    fn an_enter_ends_a_prompt_but_line_breaks_in_a_paste_are_text() {
+        let (mut buf, mut keys) = (String::new(), Keys::default());
+        // A paste, even one split in two, keeps its line breaks as text.
+        let first = "\x1b[200~line one\rline";
+        assert_eq!(capture_input(&mut buf, &mut keys, first, true), None);
+        assert!(keys.paste);
+        let second = " two\x1b[201~\rnext";
+        assert_eq!(
+            capture_input(&mut buf, &mut keys, second, true),
+            Some(second.len() - "next".len())
+        );
+        assert_eq!(buf, "line one\nline two\n");
+        assert!(!keys.paste);
+        // Enter in the kitty keyboard protocol counts; Ctrl-J (a line feed) doesn't.
+        buf.clear();
+        assert_eq!(capture_input(&mut buf, &mut keys, "a\nb", true), None);
+        assert_eq!(
+            capture_input(&mut buf, &mut keys, "\x1b[13u", true),
+            Some(5)
+        );
+        assert_eq!(buf, "a\nb\n");
+        // Up and Down are noted, in either cursor mode; Left and Right aren't.
+        capture_input(&mut buf, &mut keys, "\x1b[D\x1b[C", true);
+        assert!(!keys.arrows);
+        capture_input(&mut buf, &mut keys, "\x1bOA", true);
+        assert!(keys.arrows);
+    }
+
+    #[test]
+    fn gemini_cli_gets_inferred_turns_by_its_name_even_through_a_launcher() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for yes in [
+            &["gemini"][..],
+            &["/usr/local/bin/gemini", "--yolo"],
+            &["npx", "-y", "@google/gemini-cli@latest"],
+            &["env", "-i", "HOME=/tmp/h", "gemini"],
+            &[
+                "node",
+                "/usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+            ],
+        ] {
+            assert!(infers_by_default(&argv(yes)), "{yes:?}");
+        }
+        for no in [
+            &[][..],
+            &["claude"],
+            &["codex"],
+            &["bash", "-l"],
+            &["env", "GEMINI=1", "bash"],
+            &["npx", "prettier"],
+            &["vim", "gemini"],
+        ] {
+            assert!(!infers_by_default(&argv(no)), "{no:?}");
+        }
+    }
+
+    fn quiet_agent() -> (
+        Term,
+        std::sync::mpsc::Receiver<Job>,
+        std::sync::mpsc::Sender<Job>,
+    ) {
+        let spec = Spec {
+            argv: vec!["gemini".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+        };
+        let mut t = Term::new(
+            1,
+            "gemini".into(),
+            spec,
+            Default::default(),
+            None,
+            crate::supervise::Restart::Never,
+            (24, 80),
+            true,
+        );
+        t.infer_turns = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        (t, rx, tx)
+    }
+
+    /// The program prints something of its own every 50 ms from `from` to `to`.
+    fn busy(t: &mut Term, from: u64, to: u64) -> bool {
+        let mut reopened = false;
+        for at in (from..=to).step_by(50) {
+            reopened |= own_output(t, at);
+        }
+        reopened
+    }
+
+    #[test]
+    fn an_inferred_turn_runs_from_an_enter_on_typed_text_until_the_output_stops() {
+        let (mut t, jobs_rx, jobs) = quiet_agent();
+        // Typing, and an Enter on nothing (a menu), open nothing.
+        assert!(!typed(&mut t, &jobs, 1, b"\r", 1_000));
+        assert!(!typed(&mut t, &jobs, 1, b"fix the bug", 1_100));
+        assert!(t.open_turn.is_none());
+        assert!(typed(&mut t, &jobs, 1, b"\r", 1_200));
+        assert!(matches!(jobs_rx.try_recv(), Ok(Job::Open { turn: 1, .. })));
+        assert_eq!(t.turns[0].input, "fix the bug");
+        assert!(t.turns[0].inferred);
+        // Working: its own output keeps the turn open, and so does a pause under 2 s.
+        busy(&mut t, 1_300, 4_000);
+        assert!(!quiet_close(&mut t, &jobs, 1, 5_900));
+        // A message typed mid-turn belongs to the turn.
+        assert!(!typed(&mut t, &jobs, 1, b"and the tests\r", 5_000));
+        assert!(!quiet_close(&mut t, &jobs, 1, 5_900));
+        assert!(quiet_close(&mut t, &jobs, 1, 6_000));
+        assert_eq!(t.turns[0].ended_ms, Some(4_000));
+        assert_eq!(t.turns[0].end_state.as_deref(), Some("quiet"));
+        assert!(matches!(jobs_rx.try_recv(), Ok(Job::Close { turn: 1, .. })));
+        // It was waiting on a menu: the answer is a key, then the agent works again.
+        assert!(!typed(&mut t, &jobs, 1, b"1", 9_000));
+        assert!(!busy(&mut t, 9_100, 9_900), "under a second of work");
+        assert!(
+            busy(&mut t, 9_950, 10_200),
+            "a second of work takes the turn up again"
+        );
+        assert_eq!(t.open_turn, Some(0));
+        assert_eq!(t.turns[0].review, Review::Open);
+        assert!(t.turns[0].ended_ms.is_none());
+        assert!(
+            t.pending_input.is_empty(),
+            "the answer isn't the next prompt"
+        );
+        assert!(quiet_close(&mut t, &jobs, 1, 12_200));
+        // The next prompt is a new turn, and a redraw or an echo doesn't take this one up.
+        t.last_resize_ms = 13_000;
+        assert!(!busy(&mut t, 13_000, 13_100));
+        assert!(!typed(&mut t, &jobs, 1, b"now the docs", 14_000));
+        assert!(!busy(&mut t, 14_000, 14_100));
+        assert!(typed(&mut t, &jobs, 1, b"\r", 15_000));
+        assert_eq!(t.turns.len(), 2);
+        assert_eq!(t.turns[1].input, "now the docs");
+        busy(&mut t, 15_200, 16_000);
+        assert!(quiet_close(&mut t, &jobs, 1, 18_000));
+        // Up, then Enter, sends a prompt from the agent's history: a turn of its own,
+        // though nothing was typed.
+        assert!(!typed(&mut t, &jobs, 1, b"\x1b[A", 19_000));
+        assert!(typed(&mut t, &jobs, 1, b"\r", 19_500));
+        assert_eq!(t.turns.len(), 3);
+        assert_eq!(t.turns[2].input, "");
+    }
+
+    #[test]
+    fn a_kept_turn_is_not_taken_up_again_and_a_program_that_reports_never_infers() {
+        let (mut t, _rx, jobs) = quiet_agent();
+        assert!(typed(&mut t, &jobs, 1, b"fix it\r", 1_000));
+        busy(&mut t, 1_200, 2_000);
+        assert!(quiet_close(&mut t, &jobs, 1, 4_000));
+        t.turns[0].review = Review::Kept;
+        assert!(!busy(&mut t, 5_000, 7_000));
+        assert!(t.open_turn.is_none());
+        // Once it reports status, its turns follow the reports.
+        t.status.apply(
+            crate::status::Report::Set {
+                id: String::new(),
+                record: crate::status::Record::new(crate::status::State::Idle),
+            },
+            8_000,
+        );
+        assert!(!typed(&mut t, &jobs, 1, b"go on\r", 9_000));
+        assert_eq!(t.turns.len(), 1);
     }
 }

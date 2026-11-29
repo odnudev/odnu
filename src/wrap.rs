@@ -33,6 +33,8 @@ pub struct Options {
     pub name: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub ledger: bool,
+    /// Infer turns from typing and quiet; unset leaves it to the server.
+    pub infer_turns: Option<bool>,
     pub argv: Vec<String>,
 }
 
@@ -191,7 +193,8 @@ pub async fn run(opts: Options) -> Result<i32> {
         .call(
             "wrap.open",
             json!({"argv": opts.argv, "cwd": cwd, "name": opts.name, "labels": opts.labels,
-                   "rows": rows, "cols": cols, "ledger": opts.ledger}),
+                   "rows": rows, "cols": cols, "ledger": opts.ledger,
+                   "infer_turns": opts.infer_turns}),
         )
         .await;
     let id = match opened {
