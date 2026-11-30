@@ -9,8 +9,8 @@ use crate::hold;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
-    self, Attention, Event, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo, TurnInfo, code,
-    now_ms,
+    self, Attention, Event, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo, TurnBrief,
+    TurnInfo, code, now_ms,
 };
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
@@ -935,7 +935,36 @@ impl Term {
             wrapped: self.wrapped,
             restored: self.restored,
             infer_turns: self.infers(),
+            brief: self.brief(),
         }
+    }
+
+    /// The turn a board shows: the open one, else the latest waiting for review, else
+    /// the latest.
+    fn brief(&self) -> Option<TurnBrief> {
+        let i = self
+            .open_turn
+            .or_else(|| {
+                self.turns
+                    .iter()
+                    .rposition(|t| t.review == Review::Unreviewed)
+            })
+            .or_else(|| self.turns.len().checked_sub(1))?;
+        let t = self.turns.get(i)?;
+        Some(TurnBrief {
+            turn: t.n,
+            state: if t.ended_ms.is_none() {
+                "open"
+            } else {
+                "finished"
+            }
+            .into(),
+            started_ms: t.started_ms,
+            ended_ms: t.ended_ms,
+            input: proto::first_line(&t.input, proto::BRIEF_MAX),
+            files: t.files.len() as u32,
+            review: t.review.as_str().into(),
+        })
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -4463,7 +4492,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, TurnRecord, capture_input,
+        INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord, capture_input,
         clean_input, credit, infers_by_default, merged, own_output, quiet_close, typed,
     };
     use crate::ledger::FileChange;
@@ -4724,6 +4753,62 @@ mod tests {
         ] {
             assert!(!infers_by_default(&argv(no)), "{no:?}");
         }
+    }
+
+    #[test]
+    fn a_board_is_told_the_open_turn_else_the_latest_waiting_for_review_else_the_latest() {
+        let (mut t, _jobs_rx, _jobs) = quiet_agent();
+        assert_eq!(t.info().brief, None, "no turn yet");
+        let change = |path: &str| FileChange {
+            path: path.into(),
+            status: "M".into(),
+            added: Some(1),
+            removed: None,
+            by: Vec::new(),
+        };
+        let finished = |n: u32, input: &str, review: Review, files: usize| {
+            let mut tr = Turn::new(n, 1000 * n as u64, input.into(), None);
+            tr.ended_ms = Some(1000 * n as u64 + 500);
+            tr.review = review;
+            tr.files = (0..files).map(|i| change(&format!("f{i}.rs"))).collect();
+            tr
+        };
+        t.turns.push(finished(
+            1,
+            "\n  add a README\nwith a section on setup",
+            Review::Unreviewed,
+            3,
+        ));
+        t.turns
+            .push(finished(2, "what does main.rs do?", Review::Empty, 0));
+        let b = t.info().brief.unwrap();
+        assert_eq!(
+            (
+                b.turn,
+                b.state.as_str(),
+                b.input.as_str(),
+                b.files,
+                b.review.as_str(),
+                b.ended_ms
+            ),
+            (1, "finished", "add a README", 3, "unreviewed", Some(1500)),
+            "the latest waiting for review, before a later one with nothing to review"
+        );
+        t.turns[0].review = Review::Kept;
+        assert_eq!(t.info().brief.unwrap().turn, 2, "else the latest");
+        t.turns.push(Turn::new(3, 3000, "x".repeat(300), None));
+        t.open_turn = Some(2);
+        let b = t.info().brief.unwrap();
+        assert_eq!(
+            (b.turn, b.state.as_str(), b.started_ms, b.ended_ms),
+            (3, "open", 3000, None)
+        );
+        assert_eq!(b.input.chars().count(), crate::proto::BRIEF_MAX);
+        assert!(b.input.ends_with('…'));
+        assert_eq!(
+            crate::proto::first_line("\u{1b}[31mred\u{7}\nnext", 10),
+            "[31mred"
+        );
     }
 
     fn quiet_agent() -> (

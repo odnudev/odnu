@@ -20,7 +20,7 @@
 //! terminal, q goes back.
 
 use crate::client::{Client, Note};
-use crate::proto::{Event, TerminalInfo, TurnInfo};
+use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use ratatui::backend::CrosstermBackend;
@@ -35,9 +35,13 @@ use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
+mod board;
+
 pub struct Options {
     /// Start in the review queue.
     pub review: bool,
+    /// Start on the board.
+    pub board: bool,
     pub focus: Option<String>,
     pub sidebar: bool,
     /// `corral run`: leave when the program exits, with its exit code.
@@ -58,7 +62,9 @@ const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const BOARD_KEYS: &str =
+    "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · c new · q back";
 const SCROLL_KEYS: &str = "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom";
 const SELECT_HINT: &str =
     "Shift-drag selects text · Ctrl-b m hands the mouse back to your terminal";
@@ -177,6 +183,8 @@ struct ReviewView {
 
 struct Ui {
     review: Option<ReviewView>,
+    /// The board (Ctrl-b b), shown instead of the terminal.
+    board: Option<board::Board>,
     client: Client,
     terms: Vec<TerminalInfo>,
     selected: Option<String>,
@@ -840,6 +848,9 @@ impl Ui {
             if self.review.is_some() {
                 return self.on_review_keys(rest, prefix).await;
             }
+            if self.board.is_some() {
+                return self.on_board_keys(rest, prefix).await;
+            }
             if self.reading().is_some() {
                 match self.on_scroll_keys(rest) {
                     Some(at) => rest = &rest[at..],
@@ -879,6 +890,11 @@ impl Ui {
                 b"v" => {
                     self.open_review().await?;
                     // Whatever followed in this read belongs to the review keys.
+                    return Ok(Step::Rest(i));
+                }
+                b"b" => {
+                    self.open_board(self.selected.clone());
+                    // Whatever followed in this read belongs to the board's keys.
                     return Ok(Step::Rest(i));
                 }
                 // Scrollback; PgUp starts a page up, as in tmux.
@@ -1041,6 +1057,9 @@ impl Ui {
     async fn on_mouse(&mut self, m: Mouse) -> Result<()> {
         if self.review.is_some() {
             return self.on_review_mouse(m).await;
+        }
+        if self.board.is_some() {
+            return self.on_board_mouse(m).await;
         }
         let l = self.layout();
         if let Some(sb) = l.sidebar
@@ -1222,6 +1241,144 @@ impl Ui {
             _ => {}
         }
         Ok(Flow::Continue)
+    }
+
+    /// The board fills the screen above the footer.
+    fn board_area(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height.saturating_sub(1),
+        }
+    }
+
+    /// The board, on `want` if it is there, else on the card that needs you most.
+    fn open_board(&mut self, want: Option<String>) {
+        self.scroll = None;
+        self.board = Some(board::Board::new(want.as_deref(), &self.terms));
+    }
+
+    /// The terminal selected on the board.
+    fn board_pick(&self) -> Option<TerminalInfo> {
+        let id = self.board.as_ref()?.current(&self.terms)?;
+        self.terms.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// The board's keys: move, open a terminal or its turn's diff, start a stopped one.
+    async fn on_board_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
+        let area = self.board_area();
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = next_key(bytes, &mut i);
+            if *prefix {
+                *prefix = false;
+                match key {
+                    b"d" => return Ok(Flow::Quit(0)),
+                    b"b" => {
+                        self.board = None;
+                        return Ok(Flow::Continue);
+                    }
+                    b"v" => {
+                        self.board = None;
+                        self.open_review().await?;
+                        return Ok(Flow::Continue);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let step = match key {
+                b"h" | b"\x1b[D" | b"\x1bOD" => Some((-1, 0)),
+                b"l" | b"\x1b[C" | b"\x1bOC" => Some((1, 0)),
+                b"k" | b"\x1b[A" | b"\x1bOA" => Some((0, -1)),
+                b"j" | b"\x1b[B" | b"\x1bOB" => Some((0, 1)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = step {
+                if let Some(b) = self.board.as_mut() {
+                    b.step(&self.terms, area, dx, dy);
+                }
+                continue;
+            }
+            match key {
+                [PREFIX] => *prefix = true,
+                // Back to the terminal shown before; with none (`corral board`), out.
+                b"q" | b"\x1b" if self.view.is_none() => return Ok(Flow::Quit(0)),
+                b"q" | b"\x1b" => {
+                    self.board = None;
+                    return Ok(Flow::Continue);
+                }
+                b"\r" | b"o" => {
+                    if let Some(t) = self.board_pick() {
+                        self.board = None;
+                        self.select(t.id).await?;
+                        return Ok(Flow::Continue);
+                    }
+                }
+                b"v" => {
+                    let Some(t) = self.board_pick() else { continue };
+                    if t.turns_unreviewed == 0 {
+                        self.flash(format!("{} {}: no turn waits for review", t.name, t.id));
+                        continue;
+                    }
+                    self.board = None;
+                    self.open_review().await?;
+                    if let Some(r) = self.review.as_mut()
+                        && let Some(at) = r.items.iter().position(|x| x.terminal == t.id)
+                    {
+                        r.sel = at;
+                        self.load_diff().await?;
+                    }
+                    return Ok(Flow::Continue);
+                }
+                b"r" => {
+                    let Some(t) = self.board_pick() else { continue };
+                    if t.life == "running" || t.life == "restarting" {
+                        self.flash(format!(
+                            "{} {} is running; Ctrl-b r in its terminal restarts it",
+                            t.name, t.id
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = self
+                        .client
+                        .call("terminal.restart", json!({"id": t.id}))
+                        .await
+                    {
+                        self.flash(format!("{e:#}"));
+                    }
+                }
+                b"c" => {
+                    self.board = None;
+                    self.new_shell().await?;
+                    return Ok(Flow::Continue);
+                }
+                _ => self.flash(BOARD_KEYS),
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// On the board, a click opens a card's terminal and the wheel moves along.
+    async fn on_board_mouse(&mut self, m: Mouse) -> Result<()> {
+        let area = self.board_area();
+        if let Some(d) = m.wheel() {
+            if let Some(b) = self.board.as_mut() {
+                b.step(&self.terms, area, 0, d);
+            }
+            return Ok(());
+        }
+        if m.left_press()
+            && let Some(id) = self
+                .board
+                .as_ref()
+                .and_then(|b| b.hit(area, &self.terms, m.x, m.y))
+        {
+            self.board = None;
+            self.select(id).await?;
+        }
+        Ok(())
     }
 
     async fn open_review(&mut self) -> Result<()> {
@@ -1620,6 +1777,13 @@ impl Ui {
             self.draw_footer(buf, l.footer);
             return;
         }
+        if let Some(b) = &self.board {
+            let area = self.board_area();
+            let buf = f.buffer_mut();
+            b.draw(buf, area, &self.terms, now_ms(), self.spin);
+            self.draw_footer(buf, l.footer);
+            return;
+        }
         let mut cursor = None;
         {
             let buf = f.buffer_mut();
@@ -1816,6 +1980,7 @@ impl Ui {
             _ if self.review.is_some() => {
                 "y keep · u undo · U undo anyway · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
             }
+            _ if self.board.is_some() => BOARD_KEYS.to_string(),
             _ if self.reading().is_some() => {
                 let newer = self.reading().is_some_and(|s| s.newer);
                 let since = if newer { " · more output since: q shows it" } else { "" };
@@ -1824,7 +1989,7 @@ impl Ui {
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
                 let review = if waiting > 0 { format!("v review ({waiting})") } else { "v review".into() };
-                format!("^b c new · n/p switch · 1-9 pick · a needs-you · {review} · [ scroll · x kill · r restart · s sidebar · d detach")
+                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · [ scroll · x kill · r restart · s sidebar · d detach")
             }
             _ => match self.current() {
                 Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
@@ -1915,6 +2080,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         exit_with_program: opts.exit_with_program,
         local: opts.local,
         review: None,
+        board: None,
         flash: None,
         notices_shown: HashMap::new(),
         spin: 0,
@@ -1937,21 +2103,27 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
-    let first = match opts.focus.clone() {
-        Some(id) => Some(id),
-        None => ui
-            .terms
-            .iter()
-            .find(|t| t.attention.is_some())
-            .or_else(|| ui.terms.first())
-            .map(|t| t.id.clone()),
-    };
-    match first {
-        Some(id) => ui.select(id).await?,
-        None => ui.new_shell().await?,
-    }
-    if opts.review {
-        ui.open_review().await?;
+    if opts.board {
+        // The board looks at no terminal: none is resized, acknowledged or started
+        // until one is opened from it.
+        ui.open_board(None);
+    } else {
+        let first = match opts.focus.clone() {
+            Some(id) => Some(id),
+            None => ui
+                .terms
+                .iter()
+                .find(|t| t.attention.is_some())
+                .or_else(|| ui.terms.first())
+                .map(|t| t.id.clone()),
+        };
+        match first {
+            Some(id) => ui.select(id).await?,
+            None => ui.new_shell().await?,
+        }
+        if opts.review {
+            ui.open_review().await?;
+        }
     }
 
     let result = event_loop(&mut ui, &mut terminal, &mut notes).await;

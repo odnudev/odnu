@@ -293,6 +293,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `wrapped` | its program runs in another terminal through `corral wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
+| `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). |
 
 ## OSC 7501 inside terminals
 

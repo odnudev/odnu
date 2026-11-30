@@ -340,6 +340,52 @@ pub struct TerminalInfo {
     /// status and is known to (Gemini CLI) or was started with `infer_turns`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub infer_turns: bool,
+    /// The turn a board shows for this terminal: the open one, else the latest that
+    /// waits for review, else the latest. None before its first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<TurnBrief>,
+}
+
+/// A turn in a few words, for a board: its prompt's first line and how far it got.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnBrief {
+    pub turn: u32,
+    /// open | finished
+    pub state: String,
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
+    /// The prompt's first line that has text, cut to `BRIEF_MAX` characters; empty
+    /// when the agent started the turn itself.
+    #[serde(default)]
+    pub input: String,
+    /// How many files it changed (known once it ends).
+    #[serde(default)]
+    pub files: u32,
+    /// open | unreviewed | kept | undone | empty
+    #[serde(default)]
+    pub review: String,
+}
+
+/// The longest prompt line a `TurnBrief` carries, in characters.
+pub const BRIEF_MAX: usize = 120;
+
+/// A prompt's first line with text, without control characters, cut to `max`
+/// characters with an ellipsis.
+pub fn first_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let clean: String = line.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// One agent turn: from the moment it starts working until done, idle or error
