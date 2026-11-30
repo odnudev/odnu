@@ -2,7 +2,17 @@
 //! terminal with its reported status (or inferred activity, marked as such) and
 //! what needs you; the selected terminal is drawn from its own screen model.
 //! Keys: Ctrl-b then c new · n/p next/prev · 1-9 pick · a attention · x kill ·
-//! r restart · s sidebar · v review · d detach · Ctrl-b sends Ctrl-b.
+//! r restart · s sidebar · v review · [ scrollback · m mouse · d detach ·
+//! Ctrl-b sends Ctrl-b.
+//!
+//! Scrollback (Ctrl-b [ or Ctrl-b PgUp, or the wheel) reads a copy of the selected
+//! terminal's history, taken when you start, drawn as it showed: j/k line, PgUp/PgDn
+//! page, g/G top and bottom, q back. The wheel scrolling down to the bottom goes back.
+//!
+//! The mouse is on by default: the wheel scrolls back, a click in the sidebar picks a
+//! terminal, and a program that asked for the mouse gets its clicks and wheel (Shift
+//! and the wheel still scroll back). Shift-drag selects text; Ctrl-b m turns the
+//! mouse off, so a plain drag does.
 //!
 //! Review mode (Ctrl-b v, or `corral review`) lists every finished agent turn
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
@@ -39,6 +49,16 @@ pub struct Options {
 const PREFIX: u8 = 0x02; // Ctrl-b
 const SIDEBAR_W: u16 = 30;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// What the TUI asks of the terminal it runs in: presses, releases, drags and the
+/// wheel, as SGR reports. Not every move (1003), which would wake it on each twitch.
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+/// Lines a notch of the wheel moves.
+const WHEEL_LINES: isize = 3;
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const SCROLL_KEYS: &str = "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom";
+const SELECT_HINT: &str =
+    "Shift-drag selects text · Ctrl-b m hands the mouse back to your terminal";
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -58,10 +78,94 @@ enum Flow {
     Quit(i32),
 }
 
+/// What became of a read of keys: done, or a mode began (review, scrollback) and its
+/// keys start at this index.
+enum Step {
+    Done(Flow),
+    Rest(usize),
+}
+
+/// A terminal's scrollback being read: a copy taken when reading began, one string
+/// per line with the escape codes that draw it.
+struct Scrollback {
+    id: String,
+    lines: Vec<String>,
+    /// The first line shown.
+    top: usize,
+    /// The width the lines were drawn at.
+    cols: u16,
+    /// The terminal has printed more since the copy was taken.
+    newer: bool,
+}
+
+impl Scrollback {
+    fn max_top(&self, rows: usize) -> usize {
+        self.lines.len().saturating_sub(rows)
+    }
+}
+
+/// A mouse report from the terminal the TUI runs in, at a 0-based cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mouse {
+    /// As SGR reports it: the button in the low two bits (3 is none), then +4 Shift,
+    /// +8 Alt, +16 Ctrl, +32 a move, +64 the wheel.
+    code: u16,
+    x: u16,
+    y: u16,
+    release: bool,
+}
+
+impl Mouse {
+    /// A notch of the wheel: -1 up, 1 down.
+    fn wheel(&self) -> Option<isize> {
+        match self.code & (64 | 32 | 3) {
+            64 => Some(-1),
+            65 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn left_press(&self) -> bool {
+        !self.release && self.code & (64 | 32 | 3) == 0
+    }
+
+    /// A move with the left button held.
+    fn left_drag(&self) -> bool {
+        self.code & (64 | 32 | 3) == 32
+    }
+
+    fn shift(&self) -> bool {
+        self.code & 4 != 0
+    }
+
+    fn within(&self, r: Rect) -> bool {
+        self.x >= r.x && self.x < r.x + r.width && self.y >= r.y && self.y < r.y + r.height
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Input {
+    Keys(Vec<u8>),
+    Mouse(Mouse),
+}
+
+/// A mouse report at the start of what was read.
+#[derive(Debug, PartialEq)]
+enum Report {
+    /// A report, and how many bytes it took.
+    Whole(Mouse, usize),
+    /// The start of one, cut off by the end of the read.
+    Partial,
+    No,
+}
+
 /// The review queue: unreviewed turns and the diff of the selected one.
 struct ReviewView {
     items: Vec<TurnInfo>,
     sel: usize,
+    /// The first turn in the list's window, so it stays put while the selection moves
+    /// inside it.
+    first: usize,
     /// Which (terminal, turn) `lines` shows.
     shown: Option<(String, u32)>,
     lines: Vec<String>,
@@ -83,6 +187,14 @@ struct Ui {
     spin: usize,
     width: u16,
     height: u16,
+    /// Scrollback being read, instead of the live screen.
+    scroll: Option<Scrollback>,
+    /// The mouse is ours (on by default); Ctrl-b m hands it back to the terminal.
+    mouse: bool,
+    /// A mouse report cut off at the end of the last read.
+    pending: Vec<u8>,
+    /// The server can give scrollback (a server started before 0.8 can't).
+    history: bool,
 }
 
 struct Layout {
@@ -97,6 +209,7 @@ struct Restore;
 
 impl Drop for Restore {
     fn drop(&mut self) {
+        set_mouse(false);
         let _ = crossterm::execute!(
             std::io::stdout(),
             crossterm::terminal::LeaveAlternateScreen,
@@ -222,6 +335,208 @@ fn fill(buf: &mut Buffer, area: Rect, style: Style) {
     }
 }
 
+fn set_mouse(on: bool) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(if on { MOUSE_ON } else { MOUSE_OFF });
+    let _ = out.flush();
+}
+
+/// Splits a read into keys and mouse reports (SGR, or the old X10 form from terminals
+/// without it). A report cut off at the end waits in `rest` for the next read. A lone
+/// ESC never waits: it is the Escape key.
+fn split_input(rest: &mut Vec<u8>, bytes: &[u8]) -> Vec<Input> {
+    let mut data = std::mem::take(rest);
+    data.extend_from_slice(bytes);
+    let mut out = Vec::new();
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
+            match mouse_report(&data[i..]) {
+                Report::Whole(m, len) => {
+                    if !keys.is_empty() {
+                        out.push(Input::Keys(std::mem::take(&mut keys)));
+                    }
+                    out.push(Input::Mouse(m));
+                    i += len;
+                    continue;
+                }
+                Report::Partial => {
+                    rest.extend_from_slice(&data[i..]);
+                    break;
+                }
+                Report::No => {}
+            }
+        }
+        keys.push(data[i]);
+        i += 1;
+    }
+    if !keys.is_empty() {
+        out.push(Input::Keys(keys));
+    }
+    out
+}
+
+/// The mouse report at the start of `s`, which starts with ESC [.
+fn mouse_report(s: &[u8]) -> Report {
+    match s.get(2) {
+        // ESC [ < code ; x ; y, then M (press) or m (release), 1-based.
+        Some(b'<') => {
+            let body = &s[3..];
+            let Some(end) = body
+                .iter()
+                .position(|b| !(b.is_ascii_digit() || *b == b';'))
+            else {
+                return if body.len() < 16 {
+                    Report::Partial
+                } else {
+                    Report::No
+                };
+            };
+            if !matches!(body[end], b'M' | b'm') {
+                return Report::No;
+            }
+            let nums: Option<Vec<u16>> = std::str::from_utf8(&body[..end])
+                .ok()
+                .and_then(|t| t.split(';').map(|n| n.parse().ok()).collect());
+            match nums.as_deref() {
+                Some(&[code, x, y]) if x > 0 && y > 0 => Report::Whole(
+                    Mouse {
+                        code,
+                        x: x - 1,
+                        y: y - 1,
+                        release: body[end] == b'm',
+                    },
+                    3 + end + 1,
+                ),
+                _ => Report::No,
+            }
+        }
+        // ESC [ M, then the code and the cell as bytes from 32 (cells from 1).
+        Some(b'M') => {
+            if s.len() < 6 {
+                return Report::Partial;
+            }
+            let (b, x, y) = (s[3], s[4], s[5]);
+            if b < 32 || x < 33 || y < 33 {
+                return Report::No;
+            }
+            let code = u16::from(b - 32);
+            Report::Whole(
+                Mouse {
+                    code,
+                    x: u16::from(x - 33),
+                    y: u16::from(y - 33),
+                    // This form says only that a button went up, not which.
+                    release: code & (64 | 32 | 3) == 3,
+                },
+                6,
+            )
+        }
+        _ => Report::No,
+    }
+}
+
+/// The report a program asked for (its mouse mode and encoding) of `m`, at `col`,
+/// `row` of its screen (1-based); None when its mode leaves this one out.
+fn mouse_for_program(
+    m: &Mouse,
+    col: u16,
+    row: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    use vt100::MouseProtocolEncoding as Enc;
+    use vt100::MouseProtocolMode as Mode;
+    let moved = m.code & 32 != 0;
+    let held = m.code & 3 != 3;
+    let wanted = match mode {
+        Mode::None => false,
+        Mode::Press => !m.release && !moved,
+        Mode::PressRelease => !moved,
+        Mode::ButtonMotion => !moved || held,
+        Mode::AnyMotion => true,
+    };
+    if !wanted {
+        return None;
+    }
+    let mut code = m.code;
+    if mode == Mode::Press {
+        // The oldest mode reports no modifier keys.
+        code &= !(4 | 8 | 16);
+    }
+    if encoding == Enc::Sgr {
+        let end = if m.release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{col};{row}{end}").into_bytes());
+    }
+    if m.release {
+        // The other encodings say only that a button went up.
+        code = (code & !3) | 3;
+    }
+    let mut out = b"\x1b[M".to_vec();
+    for v in [code, col, row] {
+        let v = u32::from(v) + 32;
+        match encoding {
+            Enc::Utf8 => out.extend(char::from_u32(v).filter(|_| v < 2048)?.to_string().bytes()),
+            _ => out.push(u8::try_from(v).ok()?),
+        }
+    }
+    Some(out)
+}
+
+/// The key at `*i`: an escape sequence whole (CSI or SS3), else one byte. Moves `*i`
+/// past it.
+fn next_key<'a>(bytes: &'a [u8], i: &mut usize) -> &'a [u8] {
+    let start = *i;
+    let end = match (bytes[start], bytes.get(start + 1)) {
+        (0x1b, Some(b'[')) => (start + 2..bytes.len())
+            .find(|&j| (0x40..=0x7e).contains(&bytes[j]))
+            .unwrap_or(bytes.len() - 1),
+        (0x1b, Some(b'O')) if start + 2 < bytes.len() => start + 2,
+        _ => start,
+    };
+    *i = end + 1;
+    &bytes[start..=end]
+}
+
+/// The review list's width, and how many turns it has room for (two rows each).
+fn review_list(w: u16, h: u16) -> (u16, usize) {
+    let list_w = (w / 3).clamp(24, 46).min(w.saturating_sub(20));
+    let body_h = h.max(3).saturating_sub(2);
+    (list_w, (body_h / 2).max(1) as usize)
+}
+
+/// The first turn in the list's window: where it was, moved only as far as it takes
+/// to show the selected one.
+fn review_first(r: &ReviewView, visible: usize) -> usize {
+    r.first.clamp(r.sel.saturating_sub(visible - 1), r.sel)
+}
+
+/// Scrollback lines drawn as they showed, with where they are in the top right.
+fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
+    let rows = area.height.max(1) as usize;
+    let top = s.top.min(s.max_top(rows));
+    let mut parser = vt100::Parser::new(nz(rows as u64), nz(u64::from(s.cols)), 0);
+    for (i, line) in s.lines.iter().skip(top).take(rows).enumerate() {
+        parser.process(format!("\x1b[{};1H\x1b[0m", i + 1).as_bytes());
+        parser.process(line.as_bytes());
+    }
+    draw_screen(buf, area, parser.screen());
+    let last = (top + rows).min(s.lines.len());
+    let marker = format!(" lines {}–{last} of {} ", top + 1, s.lines.len());
+    let w = marker.chars().count() as u16;
+    if area.width > w {
+        buf.set_stringn(
+            area.x + area.width - w,
+            area.y,
+            &marker,
+            w as usize,
+            Style::default().fg(Color::Black).bg(Color::Yellow),
+        );
+    }
+}
+
 impl Ui {
     fn layout(&self) -> Layout {
         let (w, h) = (self.width, self.height.max(3));
@@ -307,6 +622,7 @@ impl Ui {
     }
 
     async fn select(&mut self, id: String) -> Result<()> {
+        self.scroll = None;
         // Picking the terminal you're already on attaches nothing new, but it still
         // counts as looking at it: Ctrl-b a clears a refusal on the terminal you're on.
         if self.view.as_ref().is_none_or(|v| v.id != id) {
@@ -432,6 +748,7 @@ impl Ui {
             self.client.call("terminal.rm", json!({"id": t.id})).await?;
             self.terms.retain(|x| x.id != t.id);
             self.view = None;
+            self.scroll = None;
             self.selected = None;
             if let Some(first) = self.terms.first().map(|x| x.id.clone()) {
                 self.select(first).await?;
@@ -480,35 +797,91 @@ impl Ui {
         }
     }
 
-    async fn on_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
-        if self.review.is_some() {
-            return self.on_review_keys(bytes, prefix).await;
+    /// What was read from the terminal: keys, and mouse reports while the mouse is ours.
+    async fn on_input(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
+        for input in split_input(&mut self.pending, bytes) {
+            match input {
+                Input::Keys(keys) => {
+                    if let Flow::Quit(code) = self.on_keys(&keys, prefix).await? {
+                        return Ok(Flow::Quit(code));
+                    }
+                }
+                Input::Mouse(m) => {
+                    if let Err(e) = self.on_mouse(m).await {
+                        self.flash(format!("{e:#}"));
+                    }
+                }
+            }
         }
+        Ok(Flow::Continue)
+    }
+
+    async fn on_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
+        let mut rest = bytes;
+        loop {
+            if self.review.is_some() {
+                return self.on_review_keys(rest, prefix).await;
+            }
+            if self.reading().is_some() {
+                match self.on_scroll_keys(rest) {
+                    Some(at) => rest = &rest[at..],
+                    None => return Ok(Flow::Continue),
+                }
+                continue;
+            }
+            match self.on_terminal_keys(rest, prefix).await? {
+                Step::Done(flow) => return Ok(flow),
+                Step::Rest(at) => rest = &rest[at..],
+            }
+        }
+    }
+
+    /// Keys for the selected terminal, and Ctrl-b commands.
+    async fn on_terminal_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Step> {
         let mut pass = Vec::new();
-        for (idx, &b) in bytes.iter().enumerate() {
+        let mut i = 0;
+        while i < bytes.len() {
             if !*prefix {
-                if b == PREFIX {
+                if bytes[i] == PREFIX {
                     *prefix = true;
                 } else {
-                    pass.push(b);
+                    pass.push(bytes[i]);
                 }
+                i += 1;
                 continue;
             }
             *prefix = false;
             self.send_input(&mut pass).await;
-            let result = match b {
-                b'd' => return Ok(Flow::Quit(0)),
-                b'c' => self.new_shell().await,
-                b'n' | b'j' => self.cycle(1).await,
-                b'p' | b'k' => self.cycle(-1).await,
-                b'a' => self.next_attention().await,
-                b'v' => {
+            let result = match next_key(bytes, &mut i) {
+                b"d" => return Ok(Step::Done(Flow::Quit(0))),
+                b"c" => self.new_shell().await,
+                b"n" | b"j" => self.cycle(1).await,
+                b"p" | b"k" => self.cycle(-1).await,
+                b"a" => self.next_attention().await,
+                b"v" => {
                     self.open_review().await?;
                     // Whatever followed in this read belongs to the review keys.
-                    return self.on_review_keys(&bytes[idx + 1..], prefix).await;
+                    return Ok(Step::Rest(i));
                 }
-                b'x' => self.kill_or_remove().await,
-                b'r' => match self.current().map(|t| t.id.clone()) {
+                // Scrollback; PgUp starts a page up, as in tmux.
+                key @ (b"[" | b"\x1b[5~") => match self.open_scrollback(true).await {
+                    Ok(true) => {
+                        if key != b"[" {
+                            let rows = self.layout().pane.height as isize;
+                            self.scroll_by(-rows, false);
+                        }
+                        // Whatever followed in this read belongs to the scrollback keys.
+                        return Ok(Step::Rest(i));
+                    }
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                },
+                b"m" => {
+                    self.toggle_mouse();
+                    Ok(())
+                }
+                b"x" => self.kill_or_remove().await,
+                b"r" => match self.current().map(|t| t.id.clone()) {
                     Some(id) => self
                         .client
                         .call("terminal.restart", json!({"id": id}))
@@ -516,21 +889,23 @@ impl Ui {
                         .map(|_| ()),
                     None => Ok(()),
                 },
-                b's' => {
+                b"s" => {
                     self.sidebar = !self.sidebar;
                     self.resize_view().await;
                     Ok(())
                 }
-                b'1'..=b'9' => match self.terms.get((b - b'1') as usize).map(|t| t.id.clone()) {
-                    Some(id) => self.select(id).await,
-                    None => Ok(()),
-                },
-                PREFIX => {
+                &[n @ b'1'..=b'9'] => {
+                    match self.terms.get((n - b'1') as usize).map(|t| t.id.clone()) {
+                        Some(id) => self.select(id).await,
+                        None => Ok(()),
+                    }
+                }
+                &[PREFIX] => {
                     pass.push(PREFIX);
                     Ok(())
                 }
                 _ => {
-                    self.flash("Ctrl-b then: c new · n/p switch · a attention · x kill · r restart · s sidebar · d detach");
+                    self.flash(HELP);
                     Ok(())
                 }
             };
@@ -539,7 +914,203 @@ impl Ui {
             }
         }
         self.send_input(&mut pass).await;
-        Ok(Flow::Continue)
+        Ok(Step::Done(Flow::Continue))
+    }
+
+    /// The scrollback being read, if it is the selected terminal's.
+    fn reading(&self) -> Option<&Scrollback> {
+        let s = self.scroll.as_ref()?;
+        (self.view.as_ref()?.id == s.id).then_some(s)
+    }
+
+    /// Starts reading the selected terminal's scrollback, from a copy taken now, at the
+    /// bottom. `say` why not when there is nothing to read (Ctrl-b [ asked; the wheel
+    /// says only when the program draws a full screen of its own).
+    async fn open_scrollback(&mut self, say: bool) -> Result<bool> {
+        if self.reading().is_some() {
+            return Ok(true);
+        }
+        let Some(id) = self.view.as_ref().map(|v| v.id.clone()) else {
+            return Ok(false);
+        };
+        if !self.history {
+            self.flash("no scrollback from this server: it started before corral 0.8, and has it once it restarts");
+            return Ok(false);
+        }
+        let r = self
+            .client
+            .call("terminal.history", json!({"id": id}))
+            .await?;
+        if r["alternate_screen"].as_bool() == Some(true) {
+            self.flash("this program draws a full screen of its own: its own keys scroll it");
+            return Ok(false);
+        }
+        let lines = strings(&r["lines"]);
+        let rows = self.layout().pane.height as usize;
+        if lines.len() <= rows {
+            if say {
+                self.flash("nothing has scrolled off this screen yet");
+            }
+            return Ok(false);
+        }
+        self.scroll = Some(Scrollback {
+            id,
+            top: lines.len() - rows,
+            cols: r["cols"].as_u64().unwrap_or(80) as u16,
+            lines,
+            newer: false,
+        });
+        Ok(true)
+    }
+
+    /// Moves through the scrollback. The wheel scrolling down to the bottom goes back to
+    /// the live screen, as in most terminals; keys stay until q.
+    fn scroll_by(&mut self, delta: isize, wheel: bool) {
+        let rows = self.layout().pane.height as usize;
+        let Some(s) = self.scroll.as_mut() else {
+            return;
+        };
+        let max = s.max_top(rows);
+        s.top = (s.top.min(max) as isize)
+            .saturating_add(delta)
+            .clamp(0, max as isize) as usize;
+        if wheel && delta > 0 && s.top == max {
+            self.scroll = None;
+        }
+    }
+
+    /// Keys while reading scrollback. If one leaves it, returns where the rest of
+    /// `bytes` starts, to go on as ordinary input.
+    fn on_scroll_keys(&mut self, bytes: &[u8]) -> Option<usize> {
+        let rows = self.layout().pane.height.max(1) as isize;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == PREFIX {
+                // Ctrl-b works as ever.
+                self.scroll = None;
+                return Some(i);
+            }
+            match next_key(bytes, &mut i) {
+                // Nothing here reaches the program: not even Ctrl-c, which leaves.
+                b"q" | b"\x1b" | b"\r" | b"\x03" => {
+                    self.scroll = None;
+                    return Some(i);
+                }
+                b"j" | b"\x1b[B" | b"\x1bOB" => self.scroll_by(1, false),
+                b"k" | b"\x1b[A" | b"\x1bOA" => self.scroll_by(-1, false),
+                b" " | b"f" | b"\x1b[6~" => self.scroll_by(rows, false),
+                b"b" | b"\x1b[5~" => self.scroll_by(-rows, false),
+                b"d" | b"\x04" => self.scroll_by(rows / 2, false),
+                b"u" | b"\x15" => self.scroll_by(-rows / 2, false),
+                b"g" | b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => self.scroll_by(isize::MIN, false),
+                b"G" | b"\x1b[F" | b"\x1b[4~" | b"\x1bOF" => self.scroll_by(isize::MAX, false),
+                _ => self.flash(format!("scrollback: {SCROLL_KEYS}")),
+            }
+        }
+        None
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse = !self.mouse;
+        set_mouse(self.mouse);
+        self.flash(if self.mouse {
+            "mouse on: the wheel scrolls back, a click picks a terminal · Shift-drag selects text"
+        } else {
+            "mouse off: drag to select text as usual · Ctrl-b m turns it back on"
+        });
+    }
+
+    async fn on_mouse(&mut self, m: Mouse) -> Result<()> {
+        if self.review.is_some() {
+            return self.on_review_mouse(m).await;
+        }
+        let l = self.layout();
+        if let Some(sb) = l.sidebar
+            && m.within(sb)
+        {
+            // Each terminal takes two rows.
+            if m.left_press()
+                && let Some(id) = self
+                    .terms
+                    .get(((m.y - sb.y) / 2) as usize)
+                    .map(|t| t.id.clone())
+            {
+                self.select(id).await?;
+            }
+            return Ok(());
+        }
+        if !m.within(l.pane) {
+            return Ok(());
+        }
+        if self.reading().is_some() {
+            match m.wheel() {
+                Some(d) => self.scroll_by(d * WHEEL_LINES, true),
+                None if m.left_drag() => self.flash(SELECT_HINT),
+                None => {}
+            }
+            return Ok(());
+        }
+        let Some(v) = &self.view else { return Ok(()) };
+        let screen = v.parser.screen();
+        let (mode, encoding) = (
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        );
+        let (rows, cols) = screen.size();
+        // A program that asked for the mouse gets it, at its own cells; Shift and the
+        // wheel still read corral's scrollback.
+        if mode != vt100::MouseProtocolMode::None && !(m.wheel().is_some() && m.shift()) {
+            let (col, row) = (m.x - l.pane.x + 1, m.y - l.pane.y + 1);
+            let running = self.current().is_some_and(|t| t.life == "running");
+            if running
+                && col <= cols.get()
+                && row <= rows.get()
+                && let Some(mut bytes) = mouse_for_program(&m, col, row, mode, encoding)
+            {
+                self.send_input(&mut bytes).await;
+            }
+            return Ok(());
+        }
+        match m.wheel() {
+            Some(-1) => {
+                if self.open_scrollback(false).await? {
+                    self.scroll_by(-WHEEL_LINES, true);
+                }
+            }
+            None if m.left_drag() => self.flash(SELECT_HINT),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn on_review_mouse(&mut self, m: Mouse) -> Result<()> {
+        let (list_w, visible) = review_list(self.width, self.height);
+        let Some(r) = self.review.as_mut() else {
+            return Ok(());
+        };
+        if r.items.is_empty() {
+            return Ok(());
+        }
+        // The wheel scrolls the diff over the diff, and moves through the list over it.
+        if m.x >= list_w {
+            if let Some(d) = m.wheel() {
+                self.scroll_review(d * WHEEL_LINES);
+            }
+            return Ok(());
+        }
+        if let Some(d) = m.wheel() {
+            return self.move_review(d).await;
+        }
+        if m.left_press() && m.y >= 1 {
+            let first = review_first(r, visible);
+            let at = first + ((m.y - 1) / 2) as usize;
+            if at < r.items.len() && at < first + visible {
+                r.sel = at;
+                r.first = first;
+                return self.load_diff().await;
+            }
+        }
+        Ok(())
     }
 
     async fn on_note(&mut self, note: Note) -> Result<Flow> {
@@ -555,6 +1126,11 @@ impl Ui {
                     .unwrap_or_default();
                 if let Some(v) = &mut self.view {
                     v.parser.process(&data);
+                }
+                if let Some(s) = &mut self.scroll
+                    && p["id"].as_str() == Some(s.id.as_str())
+                {
+                    s.newer = true;
                 }
             }
             "terminal.snapshot" if is_view(&self.view) => {
@@ -580,6 +1156,7 @@ impl Ui {
                     self.terms.retain(|t| t.id != id);
                     if mine {
                         self.view = None;
+                        self.scroll = None;
                         self.selected = None;
                         if self.exit_with_program {
                             return Ok(Flow::Quit(0));
@@ -630,9 +1207,11 @@ impl Ui {
     }
 
     async fn open_review(&mut self) -> Result<()> {
+        self.scroll = None;
         self.review = Some(ReviewView {
             items: Vec::new(),
             sel: 0,
+            first: 0,
             shown: None,
             lines: Vec::new(),
             scroll: 0,
@@ -745,11 +1324,13 @@ impl Ui {
     }
 
     async fn move_review(&mut self, delta: isize) -> Result<()> {
+        let (_, visible) = review_list(self.width, self.height);
         if let Some(r) = self.review.as_mut() {
             if r.items.is_empty() {
                 return Ok(());
             }
             r.sel = (r.sel as isize + delta).clamp(0, r.items.len() as isize - 1) as usize;
+            r.first = review_first(r, visible);
         }
         self.load_diff().await
     }
@@ -836,18 +1417,7 @@ impl Ui {
                 continue;
             }
             // Arrows and page keys arrive as escape sequences; a lone ESC goes back.
-            let key: Vec<u8> = if b == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-                let end = (i + 2..bytes.len())
-                    .find(|&j| (0x40..=0x7e).contains(&bytes[j]))
-                    .unwrap_or(bytes.len() - 1);
-                let seq = bytes[i..=end].to_vec();
-                i = end + 1;
-                seq
-            } else {
-                i += 1;
-                vec![b]
-            };
-            match key.as_slice() {
+            match next_key(bytes, &mut i) {
                 [PREFIX] => *prefix = true,
                 b"q" | b"\x1b" => {
                     self.review = None;
@@ -907,10 +1477,9 @@ impl Ui {
             buf.set_stringn(2, 2, msg, w.saturating_sub(2) as usize, dim);
             return;
         }
-        let list_w = (w / 3).clamp(24, 46).min(w.saturating_sub(20));
+        let (list_w, visible) = review_list(w, h);
         let body_h = h.saturating_sub(2);
-        let visible = (body_h / 2).max(1) as usize;
-        let first = r.sel.saturating_sub(visible - 1);
+        let first = review_first(r, visible);
         for (row, (i, t)) in r
             .items
             .iter()
@@ -1045,8 +1614,9 @@ impl Ui {
             if let Some(h) = l.header {
                 self.draw_header(buf, h);
             }
-            match &self.view {
-                Some(v) => {
+            match (&self.view, self.reading()) {
+                (Some(_), Some(s)) => draw_scrollback(buf, l.pane, s),
+                (Some(v), None) => {
                     let screen = v.parser.screen();
                     draw_screen(buf, l.pane, screen);
                     let (r, c) = screen.cursor_position();
@@ -1054,7 +1624,7 @@ impl Ui {
                         cursor = Some((l.pane.x + c, l.pane.y + r));
                     }
                 }
-                None => {
+                (None, _) => {
                     let msg = "No terminal selected. Ctrl-b c starts a shell.";
                     buf.set_stringn(
                         l.pane.x + 2,
@@ -1214,13 +1784,18 @@ impl Ui {
             _ if self.review.is_some() => {
                 "y keep · u undo · U undo anyway · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
             }
+            _ if self.reading().is_some() => {
+                let newer = self.reading().is_some_and(|s| s.newer);
+                let since = if newer { " · more output since: q shows it" } else { "" };
+                format!("scrollback{since} · {SCROLL_KEYS}")
+            }
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
                 let review = if waiting > 0 { format!("v review ({waiting})") } else { "v review".into() };
-                format!("^b c new · n/p switch · 1-9 pick · a needs-you · {review} · x kill · r restart · s sidebar · d detach")
+                format!("^b c new · n/p switch · 1-9 pick · a needs-you · {review} · [ scroll · x kill · r restart · s sidebar · d detach")
             }
             _ => match self.current() {
-                Some(t) => format!("{} {} · {} · ^b d detach · ^b s sidebar", t.name, t.id, t.summary),
+                Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
                 None => "^b d detach".to_string(),
             },
         };
@@ -1246,6 +1821,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
             crate::proto::PROTOCOL
         ));
     }
+    let history = strings(&hello["features"]).iter().any(|f| f == "history");
     let snap = client.call("events.subscribe", json!({})).await?;
     let mut terms: Vec<TerminalInfo> = serde_json::from_value(snap["terminals"].clone())?;
     terms.sort_by_key(|t| sort_key(&t.id));
@@ -1264,11 +1840,16 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         spin: 0,
         width,
         height,
+        scroll: None,
+        mouse: true,
+        pending: Vec::new(),
+        history,
     };
 
     crossterm::terminal::enable_raw_mode()?;
     let restore = Restore;
     crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+    set_mouse(ui.mouse);
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
@@ -1327,7 +1908,7 @@ async fn event_loop(
                 if n == 0 {
                     return Ok(0);
                 }
-                if let Flow::Quit(code) = ui.on_keys(&buf[..n], &mut prefix).await? {
+                if let Flow::Quit(code) = ui.on_input(&buf[..n], &mut prefix).await? {
                     return Ok(code);
                 }
                 dirty = true;
@@ -1360,5 +1941,187 @@ async fn event_loop(
                 dirty |= animating || flashing;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vt100::MouseProtocolEncoding as Enc;
+    use vt100::MouseProtocolMode as Mode;
+
+    fn mouse(code: u16, x: u16, y: u16, release: bool) -> Mouse {
+        Mouse {
+            code,
+            x,
+            y,
+            release,
+        }
+    }
+
+    fn keys(b: &[u8]) -> Input {
+        Input::Keys(b.to_vec())
+    }
+
+    #[test]
+    fn mouse_reports_come_out_from_between_the_keys() {
+        let mut rest = Vec::new();
+        let got = split_input(&mut rest, b"ab\x1b[<0;12;5Mc\x1b[<0;12;5m\x1b[A");
+        assert_eq!(
+            got,
+            [
+                keys(b"ab"),
+                Input::Mouse(mouse(0, 11, 4, false)),
+                keys(b"c"),
+                Input::Mouse(mouse(0, 11, 4, true)),
+                keys(b"\x1b[A"),
+            ]
+        );
+        assert!(rest.is_empty());
+        let m = mouse(64, 0, 0, false);
+        assert_eq!(m.wheel(), Some(-1));
+        assert_eq!(mouse(65, 0, 0, false).wheel(), Some(1));
+        assert!(mouse(0, 0, 0, false).left_press() && !mouse(0, 0, 0, true).left_press());
+        assert!(mouse(32, 0, 0, false).left_drag() && mouse(68, 0, 0, false).shift());
+    }
+
+    #[test]
+    fn a_report_cut_off_by_the_read_waits_for_the_rest_but_the_escape_key_never_does() {
+        let mut rest = Vec::new();
+        assert_eq!(split_input(&mut rest, b"x\x1b[<64;3"), [keys(b"x")]);
+        assert_eq!(rest, b"\x1b[<64;3");
+        assert_eq!(
+            split_input(&mut rest, b"0;7M"),
+            [Input::Mouse(mouse(64, 29, 6, false))]
+        );
+        assert!(rest.is_empty());
+        assert_eq!(split_input(&mut rest, b"\x1b"), [keys(b"\x1b")]);
+        assert_eq!(split_input(&mut rest, b"\x1b["), [keys(b"\x1b[")]);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn the_old_x10_form_is_read_too_and_anything_else_stays_keys() {
+        let mut rest = Vec::new();
+        // A left press at column 1, row 1, then a release (button 3: it can't say which).
+        assert_eq!(
+            split_input(&mut rest, b"\x1b[M !!\x1b[M#!!"),
+            [
+                Input::Mouse(mouse(0, 0, 0, false)),
+                Input::Mouse(mouse(3, 0, 0, true))
+            ]
+        );
+        for not_a_report in [&b"\x1b[<1;2Mz"[..], b"\x1b[<1;2;3X", b"\x1b[<0;0;5M"] {
+            assert_eq!(split_input(&mut rest, not_a_report), [keys(not_a_report)]);
+            assert!(rest.is_empty());
+        }
+    }
+
+    #[test]
+    fn programs_get_the_mouse_in_the_mode_and_encoding_they_asked_for() {
+        let (press, release) = (mouse(0, 0, 0, false), mouse(0, 0, 0, true));
+        let (drag, wheel, hover) = (
+            mouse(32, 0, 0, false),
+            mouse(64, 0, 0, false),
+            mouse(35, 0, 0, false),
+        );
+        let sgr = |m: Mouse, mode| {
+            mouse_for_program(&m, 10, 5, mode, Enc::Sgr).map(|b| String::from_utf8(b).unwrap())
+        };
+        assert_eq!(sgr(press, Mode::None), None);
+        assert_eq!(sgr(press, Mode::PressRelease).unwrap(), "\x1b[<0;10;5M");
+        assert_eq!(sgr(release, Mode::PressRelease).unwrap(), "\x1b[<0;10;5m");
+        assert_eq!(sgr(wheel, Mode::PressRelease).unwrap(), "\x1b[<64;10;5M");
+        assert_eq!(sgr(drag, Mode::PressRelease), None);
+        assert_eq!(sgr(drag, Mode::ButtonMotion).unwrap(), "\x1b[<32;10;5M");
+        assert_eq!(sgr(hover, Mode::ButtonMotion), None);
+        assert_eq!(sgr(hover, Mode::AnyMotion).unwrap(), "\x1b[<35;10;5M");
+        // The oldest mode: presses only, and no modifier keys.
+        assert_eq!(sgr(release, Mode::Press), None);
+        assert_eq!(
+            sgr(mouse(4, 0, 0, false), Mode::Press).unwrap(),
+            "\x1b[<0;10;5M"
+        );
+        // X10: bytes from 32, and a release is button 3.
+        let x10 = |m: Mouse, col| mouse_for_program(&m, col, 5, Mode::PressRelease, Enc::Default);
+        assert_eq!(x10(press, 10).unwrap(), b"\x1b[M *%");
+        assert_eq!(x10(release, 10).unwrap(), b"\x1b[M#*%");
+        // Past column 223 a byte can't say where; UTF-8 can.
+        assert_eq!(x10(press, 300), None);
+        assert_eq!(
+            mouse_for_program(&press, 300, 5, Mode::PressRelease, Enc::Utf8).unwrap(),
+            "\x1b[M Ō%".as_bytes()
+        );
+    }
+
+    #[test]
+    fn keys_come_whole() {
+        let b = b"a\x1b[5~\x1bOAq\x1b";
+        let mut i = 0;
+        let mut got = Vec::new();
+        while i < b.len() {
+            got.push(next_key(b, &mut i).to_vec());
+        }
+        assert_eq!(got, [&b"a"[..], b"\x1b[5~", b"\x1bOA", b"q", b"\x1b"]);
+    }
+
+    #[test]
+    fn scrollback_draws_its_lines_as_they_showed_and_says_where_they_are() {
+        let lines = (1..=10).map(|i| format!("\x1b[31mline {i}")).collect();
+        let s = Scrollback {
+            id: "t1".into(),
+            lines,
+            top: 4,
+            cols: 40,
+            newer: false,
+        };
+        let area = Rect {
+            x: 2,
+            y: 1,
+            width: 40,
+            height: 3,
+        };
+        let mut buf = Buffer::empty(Rect {
+            x: 0,
+            y: 0,
+            width: 42,
+            height: 4,
+        });
+        draw_scrollback(&mut buf, area, &s);
+        fn row(buf: &Buffer, y: u16) -> String {
+            (2..42).map(|x| buf[(x, y)].symbol().to_string()).collect()
+        }
+        assert!(row(&buf, 1).starts_with("line 5 "), "{}", row(&buf, 1));
+        assert!(
+            row(&buf, 1).ends_with(" lines 5–7 of 10 "),
+            "{}",
+            row(&buf, 1)
+        );
+        assert!(row(&buf, 3).starts_with("line 7 "), "{}", row(&buf, 3));
+        assert_eq!(buf[(2, 2)].fg, Color::Indexed(1));
+        // A window past the end (the pane grew) shows the last lines.
+        let s = Scrollback { top: 99, ..s };
+        draw_scrollback(&mut buf, area, &s);
+        assert!(row(&buf, 3).starts_with("line 10"), "{}", row(&buf, 3));
+    }
+
+    #[test]
+    fn the_review_list_stays_put_while_the_selection_moves_inside_it() {
+        let mut r = ReviewView {
+            items: Vec::new(),
+            sel: 7,
+            first: 0,
+            shown: None,
+            lines: Vec::new(),
+            scroll: 0,
+        };
+        // Five fit: the window follows the selection down...
+        assert_eq!(review_first(&r, 5), 3);
+        r.first = 3;
+        // ...but not back up while it is still in sight.
+        r.sel = 4;
+        assert_eq!(review_first(&r, 5), 3);
+        r.sel = 1;
+        assert_eq!(review_first(&r, 5), 1);
     }
 }

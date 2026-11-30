@@ -41,7 +41,7 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 9,400 lines of Rust plus about 4,100 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 10,000 lines of Rust plus about 4,500 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -58,9 +58,11 @@ In the TUI, press **Ctrl-b** then:
 | `n` / `p`, `1`–`9` | next / previous, pick |
 | `a` | jump to the next terminal that needs you |
 | `v` | the review queue (below) |
+| `[` or `PgUp` | read the scrollback (below) |
 | `x` | end the program (again to remove it) |
 | `r` | restart |
 | `s` | toggle the sidebar |
+| `m` | mouse on or off |
 | `d` | detach (everything keeps running) |
 | `Ctrl-b` | send a literal Ctrl-b |
 
@@ -68,6 +70,19 @@ The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and t
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
 from output timing. `!` means it needs you: blocked, an unseen error or done, a
 failed exit, or the bell. Looking at a terminal clears done, error and the bell.
+
+**Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
+of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
+or the arrows move a line, `PgUp`/`PgDn` (or space and `b`) a page, `g` and `G` go
+to the top and bottom, and `q` goes back. So does the wheel scrolling down to the
+bottom. A program that draws a full screen of its own (an editor, a pager) has no
+scrollback here; its own keys scroll it.
+
+**Mouse.** On by default. The wheel scrolls back, and a click in the sidebar picks a
+terminal; in the review queue a click picks a turn and the wheel scrolls its diff. A
+program that asks for the mouse gets its clicks and its wheel, at its own cells;
+Shift and the wheel still scroll back. To select text, drag with Shift held, or turn
+the mouse off with Ctrl-b `m` and drag as usual.
 
 ## Review: every agent turn is a diff you can keep or undo
 
@@ -370,7 +385,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 75 unit tests and 36 end-to-end tests against a real server process:
+`cargo test` runs 84 unit tests and 38 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -427,6 +442,14 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   get JSON-RPC errors.
 - **The TUI:** it runs inside a corral terminal, draws the sidebar, starts a shell on
   Ctrl-b c, and exits cleanly on Ctrl-b d.
+- **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1, `q`
+  goes back, the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp`
+  goes a page up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
+  terminal. A program that asked for the mouse gets clicks and the wheel at its own
+  cells, but not Shift and the wheel. Unit tests cover reading reports (SGR and the
+  old X10 form, one cut off between reads, and the Escape key never held back),
+  writing them in each mode and encoding a program asks for, drawing scrollback in
+  its colours, and mouse reports never ending up in a turn's prompt.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
   files. The index, HEAD and refs are verified unchanged.
@@ -630,7 +653,9 @@ repository, and Codex or Gemini CLI with a real model.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
-- **TUI:** no mouse, no scrollback viewer, no splits. One terminal is shown at a time.
+- **TUI:** no splits; one terminal is shown at a time. The scrollback viewer has no
+  search yet, and a program that asks for every mouse move gets moves only while a
+  button is held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface

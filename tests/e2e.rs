@@ -549,6 +549,181 @@ fn the_tui_is_just_another_client() {
     let _ = s.cli(&["--session", "inner", "server", "stop"]);
 }
 
+/// The TUI (with its sidebar) in a 24x100 terminal of the outer session, showing the
+/// inner session. The pane starts at column 32, row 2; the sidebar takes columns 1-30.
+fn tui_on_inner(s: &Server) -> String {
+    first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x100",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]))
+}
+
+/// What the TUI shows right of the sidebar's border: the header, then the pane.
+fn right_of_sidebar(screen: &str) -> Vec<String> {
+    screen
+        .lines()
+        .filter_map(|l| l.split_once('│').map(|(_, r)| r.to_string()))
+        .collect()
+}
+
+#[test]
+fn the_tui_reads_back_what_scrolled_off_the_screen() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "lines",
+        "--",
+        "sh",
+        "-c",
+        "i=1; while [ $i -le 300 ]; do echo \"line $i\"; i=$((i+1)); done; exec sleep 600",
+    ]);
+    s.eventually("all printed", Duration::from_secs(5), || {
+        let text = inner(&["read", "lines"]);
+        (!text.contains("line 300")).then_some(text)
+    });
+    // Attaching makes it 22 rows (the pane), which pushes two more into the scrollback:
+    // 279 lines there, and 22 on the screen, the last of them empty.
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    let footer = |text: &str| text.lines().last().unwrap_or("").trim().to_string();
+    s.eventually("the lines", Duration::from_secs(6), || {
+        let text = screen();
+        (!text.contains("line 29")).then_some(text)
+    });
+    // Ctrl-b [ reads the scrollback; g goes to the top, where line 1 is.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "["]);
+    s.eventually("scrollback", Duration::from_secs(5), || {
+        let text = screen();
+        (!footer(&text).starts_with("scrollback · q back")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "g"]);
+    s.eventually("the top", Duration::from_secs(5), || {
+        let text = screen();
+        let pane = right_of_sidebar(&text);
+        let top = pane.get(1).cloned().unwrap_or_default();
+        (!(top.starts_with("line 1 ") && top.trim_end().ends_with("lines 1–22 of 301")))
+            .then_some(text)
+    });
+    // q goes back to the live screen.
+    s.ok(&["send", &tui, "--no-enter", "q"]);
+    s.eventually("live again", Duration::from_secs(5), || {
+        let text = screen();
+        (!footer(&text).starts_with("^b c new") || text.contains("lines 1–")).then_some(text)
+    });
+    // The wheel up starts reading; down to the bottom goes back.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<64;50;12M"]);
+    s.eventually("wheel up", Duration::from_secs(5), || {
+        let text = screen();
+        (!(footer(&text).starts_with("scrollback") && text.contains("lines 277–298 of 301")))
+            .then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<65;50;12M"]);
+    s.eventually("wheel down", Duration::from_secs(5), || {
+        let text = screen();
+        (!footer(&text).starts_with("^b c new")).then_some(text)
+    });
+    // Ctrl-b PgUp reads a page up, and Ctrl-b still works from there: d detaches.
+    s.ok(&["keys", &tui, "ctrl-b", "pageup"]);
+    s.eventually("a page up", Duration::from_secs(5), || {
+        let text = screen();
+        (!text.contains("lines 258–279 of 301")).then_some(text)
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
+/// Asks for mouse reports (press and release, SGR), then shows each read it gets.
+const MOUSE_ECHO: &str = r#"
+import os, tty
+os.write(1, b"\x1b[?1000h\x1b[?1006hready\r\n")
+tty.setraw(0)
+while True:
+    b = os.read(0, 1024)
+    if not b:
+        break
+    os.write(1, repr(b).encode() + b"\r\n")
+"#;
+
+#[test]
+fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    inner(&["run", "--bg", "--name", "plain", "--", "sleep", "600"]);
+    let clicky = first_field(&inner(&[
+        "run", "--bg", "--name", "clicky", "--", "python3", "-c", MOUSE_ECHO,
+    ]));
+    let tui = tui_on_inner(&s);
+    let header = || {
+        right_of_sidebar(&s.ok(&["read", &tui]))
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    };
+    s.eventually("plain selected", Duration::from_secs(6), || {
+        let h = header();
+        (!h.trim_start().starts_with("plain")).then_some(h)
+    });
+    // A click on the second terminal in the sidebar (rows 3-4) picks it.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;3M\x1b[<0;5;3m"]);
+    s.eventually("clicky selected", Duration::from_secs(5), || {
+        let h = header();
+        (!h.trim_start().starts_with("clicky")).then_some(h)
+    });
+    // A click at column 41, row 6 is column 10, row 5 of the program's screen.
+    let got = || inner(&["read", &clicky]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;41;6M\x1b[<0;41;6m"]);
+    s.eventually("the click", Duration::from_secs(5), || {
+        let text = got();
+        (!(text.contains("[<0;10;5M") && text.contains("[<0;10;5m"))).then_some(text)
+    });
+    // Its wheel too; Shift and the wheel stay corral's (nothing to scroll back here).
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<64;41;6M"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<68;41;6M"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;42;6M"]);
+    s.eventually("the wheel", Duration::from_secs(5), || {
+        let text = got();
+        (!(text.contains("[<64;10;5M") && text.contains("[<0;11;5M"))).then_some(text)
+    });
+    let text = got();
+    assert!(!text.contains("[<68;"), "{text}");
+    assert!(
+        !s.ok(&["read", &tui]).contains("scrollback ·"),
+        "the wheel went to the program, not the scrollback"
+    );
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+}
+
 fn base64_decode(s: &str) -> Vec<u8> {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();
