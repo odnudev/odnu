@@ -44,6 +44,9 @@ pub struct Options {
     pub exit_with_program: bool,
     /// The server is on this machine (not --via): new shells get our env and cwd.
     pub local: bool,
+    /// How to reach the server again after it restarts.
+    pub session: String,
+    pub via: Option<String>,
 }
 
 const PREFIX: u8 = 0x02; // Ctrl-b
@@ -195,6 +198,12 @@ struct Ui {
     pending: Vec<u8>,
     /// The server can give scrollback (a server started before 0.8 can't).
     history: bool,
+    /// The server went away, since then: the TUI waits for the next one.
+    away: Option<Instant>,
+    /// The last server said it ended every terminal as it stopped.
+    ended: bool,
+    session: String,
+    via: Option<String>,
 }
 
 struct Layout {
@@ -243,6 +252,10 @@ fn label_of(t: &TerminalInfo) -> (&'static str, Color) {
         "idle" => ("○", Color::Gray),
         "active" => ("~", Color::Blue),
         "restarting" => ("↻", Color::Magenta),
+        // Brought back after the machine restarted: Ctrl-b r starts it again.
+        "stopped" => ("□", Color::DarkGray),
+        // A wrapped agent the server expects back.
+        "waiting" => ("⋯", Color::Magenta),
         "exited" if t.attention.is_some() => ("■", Color::Red),
         "exited" => ("■", Color::DarkGray),
         _ => ("·", Color::DarkGray),
@@ -759,6 +772,11 @@ impl Ui {
 
     async fn send_input(&mut self, bytes: &mut Vec<u8>) {
         if bytes.is_empty() {
+            return;
+        }
+        if self.away.is_some() {
+            bytes.clear();
+            self.flash("the server is restarting: one moment");
             return;
         }
         let data = b64().encode(&*bytes);
@@ -1776,6 +1794,20 @@ impl Ui {
     fn draw_footer(&self, buf: &mut Buffer, area: Rect) {
         let style = Style::default().fg(Color::DarkGray);
         fill(buf, area, Style::default());
+        if let Some(since) = self.away {
+            let msg = format!(
+                "the server went away ({}s ago): its terminals are still running; reconnecting · ^b d detach",
+                since.elapsed().as_secs()
+            );
+            buf.set_stringn(
+                area.x + 1,
+                area.y,
+                msg,
+                area.width.saturating_sub(1) as usize,
+                Style::default().fg(Color::Yellow),
+            );
+            return;
+        }
         let text = match &self.flash {
             Some((m, at, ttl)) if at.elapsed() < *ttl => {
                 buf.set_stringn(area.x + 1, area.y, m, area.width.saturating_sub(1) as usize, Style::default().fg(Color::Yellow));
@@ -1809,8 +1841,8 @@ impl Ui {
     }
 }
 
-pub async fn run(client: Client, opts: Options) -> Result<i32> {
-    let mut notes = client.take_notes();
+/// Greet a server and take its terminals: whether it gives scrollback, and the list.
+async fn greet(client: &Client) -> Result<(bool, Vec<TerminalInfo>)> {
     let hello = client
         .call("hello", json!({"client": "corral-tui"}))
         .await?;
@@ -1825,6 +1857,54 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     let snap = client.call("events.subscribe", json!({})).await?;
     let mut terms: Vec<TerminalInfo> = serde_json::from_value(snap["terminals"].clone())?;
     terms.sort_by_key(|t| sort_key(&t.id));
+    Ok((history, terms))
+}
+
+impl Ui {
+    /// Try once to reach the next server (starting one if need be). Back, the same
+    /// terminal is on screen, or the first if it's gone.
+    async fn reconnect(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Note>> {
+        let client = Client::open(&self.session, self.via.as_deref())
+            .await
+            .ok()?;
+        let notes = client.take_notes();
+        let (history, terms) = greet(&client).await.ok()?;
+        self.client = client;
+        self.history = history;
+        self.terms = terms;
+        self.away = None;
+        self.ended = false;
+        self.view = None;
+        self.scroll = None;
+        let pick = self
+            .selected
+            .clone()
+            .filter(|id| self.terms.iter().any(|t| &t.id == id))
+            .or_else(|| self.terms.first().map(|t| t.id.clone()));
+        self.selected = None;
+        if let Some(id) = pick {
+            let _ = self.select(id).await;
+        }
+        if self.review.is_some() {
+            let _ = self.refresh_review().await;
+        }
+        self.flash("back: the server restarted, and the terminals are as they were");
+        Some(notes)
+    }
+
+    /// `corral run`, and its program ended while the server was away: leave with its code.
+    fn program_gone(&self) -> Option<i32> {
+        let t = self.current()?;
+        (self.exit_with_program && t.life == "exited").then(|| {
+            t.exit_code
+                .unwrap_or(if t.exit_signal.is_some() { 128 } else { 0 })
+        })
+    }
+}
+
+pub async fn run(client: Client, opts: Options) -> Result<i32> {
+    let mut notes = client.take_notes();
+    let (history, terms) = greet(&client).await?;
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     let mut ui = Ui {
         client,
@@ -1844,6 +1924,10 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         mouse: true,
         pending: Vec::new(),
         history,
+        away: None,
+        ended: false,
+        session: opts.session.clone(),
+        via: opts.via.clone(),
     };
 
     crossterm::terminal::enable_raw_mode()?;
@@ -1874,6 +1958,10 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     drop(terminal);
     drop(restore);
     let code = result?;
+    if ui.ended {
+        println!("the server stopped, and ended every terminal");
+        return Ok(code);
+    }
     if opts.exit_with_program
         && let Some(id) = opts.focus
         && let Ok(r) = ui
@@ -1913,8 +2001,21 @@ async fn event_loop(
                 }
                 dirty = true;
             }
-            note = notes.recv() => {
-                let Some(note) = note else { return Err(anyhow!("the server went away")) };
+            note = notes.recv(), if ui.away.is_none() => {
+                // The server went away. If it ended every terminal, so does this view;
+                // otherwise they're all still running, and the TUI waits for the next.
+                let Some(note) = note else {
+                    if ui.ended {
+                        return Ok(0);
+                    }
+                    ui.away = Some(Instant::now());
+                    dirty = true;
+                    continue;
+                };
+                if note.method == "server.stopping" {
+                    ui.ended = note.params["terminals"] == "ended";
+                    continue;
+                }
                 if let Flow::Quit(code) = ui.on_note(note).await? {
                     return Ok(code);
                 }
@@ -1935,6 +2036,18 @@ async fn event_loop(
                 dirty = true;
             }
             _ = tick.tick() => {
+                if let Some(since) = ui.away {
+                    dirty = true;
+                    if since.elapsed() >= Duration::from_millis(300)
+                        && let Some(n) = ui.reconnect().await
+                    {
+                        *notes = n;
+                        if let Some(code) = ui.program_gone() {
+                            return Ok(code);
+                        }
+                    }
+                    continue;
+                }
                 ui.spin += 1;
                 let animating = ui.terms.iter().any(|t| t.summary == "working");
                 let flashing = ui.flash.as_ref().is_some_and(|(_, at, ttl)| at.elapsed() < *ttl + Duration::from_secs(1));

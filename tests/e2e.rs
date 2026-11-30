@@ -49,9 +49,11 @@ impl Server {
         c
     }
 
-    /// Stop the server and start it again, keeping this test's directories.
+    /// Stop the server, ending its terminals, and start it again, keeping this test's
+    /// directories: everything but the ledger is gone, as after a reboot with nothing
+    /// written down.
     fn restart(&self) {
-        self.ok(&["server", "stop"]);
+        self.ok(&["server", "stop", "--kill"]);
         let out = self.cli(&["server", "start"]);
         assert!(
             out.status.success(),
@@ -152,7 +154,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.cli(&["server", "stop"]);
+        let _ = self.cli(&["server", "stop", "--kill"]);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -411,7 +413,7 @@ fn restart_policies_back_off_and_kill_stops_them() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn stopping_the_server_ends_whole_sessions_including_nohup_jobs() {
+fn stopping_the_server_with_kill_ends_whole_sessions_including_nohup_jobs() {
     let marker = format!("{}", 40000 + std::process::id() % 20000);
     let alive = |m: &str| {
         std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
@@ -428,7 +430,7 @@ fn stopping_the_server_ends_whole_sessions_including_nohup_jobs() {
         s.eventually("jobs running", Duration::from_secs(3), || {
             (!alive(&marker)).then(|| "none yet".into())
         });
-        s.ok(&["server", "stop"]);
+        s.ok(&["server", "stop", "--kill"]);
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(
@@ -546,7 +548,7 @@ fn the_tui_is_just_another_client() {
         (t["life"] != "exited").then(|| t.to_string())
     });
     assert_eq!(s.get(&tui)["exit_code"], 0);
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 /// The TUI (with its sidebar) in a 24x100 terminal of the outer session, showing the
@@ -650,7 +652,7 @@ fn the_tui_reads_back_what_scrolled_off_the_screen() {
         (t["life"] != "exited").then(|| t.to_string())
     });
     assert_eq!(s.get(&tui)["exit_code"], 0);
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 /// Asks for mouse reports (press and release, SGR), then shows each read it gets.
@@ -721,7 +723,7 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
         let t = s.get(&tui);
         (t["life"] != "exited").then(|| t.to_string())
     });
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 fn base64_decode(s: &str) -> Vec<u8> {
@@ -993,7 +995,7 @@ fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
         .map(|t| t["review"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(reviews, vec!["kept", "undone"]);
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 #[test]
@@ -1334,7 +1336,7 @@ fn the_tui_flashes_a_notice_and_acks_it_only_once_you_look() {
         (!(text.contains("⚠1 ") && text.contains("⚠ Termaxa: refused: Force pushes")))
             .then_some(text)
     });
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 #[test]
@@ -1386,7 +1388,7 @@ fn a_tui_started_after_a_refusal_shows_it_and_acks_it() {
         let t = in_get(&a);
         (!t["attention"].is_null()).then(|| t.to_string())
     });
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 #[test]
@@ -1458,7 +1460,7 @@ done"#;
         let t = in_get(&a);
         (!t["attention"].is_null()).then(|| t.to_string())
     });
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 fn wrap_note(method: &str, id: &str, data: &[u8]) -> String {
@@ -1863,7 +1865,9 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     ]));
     let mut id = String::new();
     s.eventually("the wrapped agent", Duration::from_secs(10), || {
-        let list: Vec<Value> = serde_json::from_str(&inner(&["ls", "--json"])).ok()?;
+        let Ok(list) = serde_json::from_str::<Vec<Value>>(&inner(&["ls", "--json"])) else {
+            return Some("no list yet".into());
+        };
         match list.iter().find(|t| t["name"] == "agent") {
             Some(t) if t["summary"] == "idle" && t["wrapped"] == true => {
                 id = t["id"].as_str().unwrap().to_string();
@@ -1932,7 +1936,7 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
             || p["exit_code"] != 0)
             .then(|| format!("{a} {p}"))
     });
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 #[test]
@@ -2001,7 +2005,7 @@ fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
         text.contains("without recording it") && text.contains("still runs"),
         "{text}"
     );
-    let _ = s.cli(&["--session", "inner", "server", "stop"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 /// The answers to `CSI c` and to the status probe in `data`, in order.
@@ -2506,4 +2510,602 @@ fn gemini_cli_gets_inferred_turns_by_itself_and_other_programs_do_not() {
         (t["summary"] != "idle").then(|| t.to_string())
     });
     assert!(s.get(&reporting)["infer_turns"].is_null());
+}
+
+/// The program's lines on its screen and in its scrollback, as `corral read` gives them.
+fn lines_of(s: &Server, id: &str) -> Vec<String> {
+    s.ok(&["read", id, "--lines", "5000"])
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+fn server_pid(s: &Server) -> u64 {
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    status["pid"].as_u64().unwrap()
+}
+
+#[test]
+fn terminals_keep_running_while_the_server_restarts_and_come_back_as_they_were() {
+    let s = Server::start("");
+    let ticker = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "ticker",
+        "--",
+        "sh",
+        "-c",
+        "i=0; while :; do i=$((i+1)); echo \"tick $i\"; sleep 0.05; done",
+    ]));
+    let echo = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "echo",
+        "--",
+        "sh",
+        "-c",
+        "printf '\\033[31mred ready\\033[0m\\n'; while read l; do echo \"got: $l\"; done",
+    ]));
+    s.eventually("ready", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &echo]);
+        (!text.contains("red ready")).then_some(text)
+    });
+    let (ticker_pid, echo_pid) = (s.get(&ticker)["pid"].clone(), s.get(&echo)["pid"].clone());
+    let old = server_pid(&s);
+
+    // The server stops; both programs keep running, and the ticker keeps ticking.
+    let out = s.ok(&["server", "stop"]);
+    assert!(out.contains("2 terminal(s) keep running"), "{out}");
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&["server", "start"]);
+    assert_ne!(server_pid(&s), old, "a new server");
+
+    // Back as they were: same ids, names and programs, still running.
+    for (id, name, pid) in [(&ticker, "ticker", &ticker_pid), (&echo, "echo", &echo_pid)] {
+        let t = s.get(id);
+        assert_eq!(
+            (t["name"].as_str(), t["life"].as_str(), &t["pid"]),
+            (Some(name), Some("running"), pid),
+            "{t}"
+        );
+    }
+    // The echo program's screen came back with it, colour and all, and it still answers.
+    assert!(lines_of(&s, &echo).iter().any(|l| l == "red ready"));
+    let mut rpc = Rpc::connect(&s);
+    let snap = rpc.call("terminal.attach", json!({"id": echo}));
+    let screen =
+        String::from_utf8_lossy(&base64_decode(snap["result"]["snapshot"].as_str().unwrap()))
+            .into_owned();
+    assert!(
+        screen.contains("\x1b[31m") || screen.contains(";31m"),
+        "{screen:?}"
+    );
+    s.ok(&["send", &echo, "hello"]);
+    s.eventually("an answer", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &echo]);
+        (!text.contains("got: hello")).then_some(text)
+    });
+    // Not one tick was lost while no server was there: what the holder kept came first.
+    s.eventually("ticks since", Duration::from_secs(5), || {
+        let ticks: Vec<u64> = lines_of(&s, &ticker)
+            .iter()
+            .filter_map(|l| l.strip_prefix("tick ")?.parse().ok())
+            .collect();
+        let whole =
+            !ticks.is_empty() && ticks.windows(2).all(|w| w[1] == w[0] + 1) && ticks[0] == 1;
+        (!(whole && *ticks.last().unwrap() > 20))
+            .then(|| format!("{:?}", &ticks[ticks.len().saturating_sub(5)..]))
+    });
+}
+
+#[test]
+fn a_program_that_ends_while_no_server_is_there_is_reported_by_the_next() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        "sh",
+        "-c",
+        "echo bye; sleep 0.5; exit 7",
+    ]));
+    let pid = s.get(&id)["pid"].as_u64().unwrap();
+    s.ok(&["server", "stop"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!alive(pid), "the program ended");
+    s.ok(&["server", "start"]);
+    let t = s.get(&id);
+    assert_eq!(
+        (t["life"].as_str(), t["exit_code"].as_i64()),
+        (Some("exited"), Some(7)),
+        "{t}"
+    );
+    assert!(lines_of(&s, &id).iter().any(|l| l == "bye"));
+    // Its holder had nothing left to keep, and went.
+    s.eventually("the holder gone", Duration::from_secs(3), || {
+        let held = std::fs::read_dir(s.dir.join("default.held"))
+            .unwrap()
+            .flatten()
+            .count();
+        (held > 0).then(|| format!("{held} file(s) left"))
+    });
+}
+
+#[test]
+fn terminals_outlive_a_crashed_server_too() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "counter",
+        "--",
+        "sh",
+        "-c",
+        "i=0; while :; do i=$((i+1)); echo \"count $i\"; sleep 0.05; done",
+    ]));
+    let pid = s.get(&id)["pid"].clone();
+    s.eventually("counting", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("count 3")).then_some(text)
+    });
+    unsafe { libc_kill(server_pid(&s) as i32, 9) };
+    std::thread::sleep(Duration::from_millis(500));
+    // Any command starts a server again, which takes the terminal over.
+    let t = s.get(&id);
+    assert_eq!(
+        (t["name"].as_str(), t["life"].as_str(), &t["pid"]),
+        (Some("counter"), Some("running"), &pid),
+        "{t}"
+    );
+    s.eventually("counting on", Duration::from_secs(5), || {
+        let counts: Vec<u64> = lines_of(&s, &id)
+            .iter()
+            .filter_map(|l| l.strip_prefix("count ")?.parse().ok())
+            .collect();
+        (counts.last().copied().unwrap_or(0) < 30).then(|| format!("{counts:?}"))
+    });
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+    #[link_name = "flock"]
+    fn libc_flock(fd: i32, op: i32) -> i32;
+}
+
+#[test]
+fn one_server_per_socket_and_the_next_waits_for_the_last_to_go() {
+    use std::os::fd::AsRawFd;
+    let s = Server::start("");
+    let sock = s.dir.join("solo.sock");
+    // Another server, still stopping: it holds the lock and no longer listens.
+    let lock = std::fs::File::create(s.dir.join("solo.lock")).unwrap();
+    assert_eq!(unsafe { libc_flock(lock.as_raw_fd(), 2 | 4) }, 0);
+    // Ended if the test fails, so nothing is left running.
+    struct Ends(std::process::Child);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut next = Ends(
+        s.cmd()
+            .args(["--session", "solo", "server", "run"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(next.0.try_wait().unwrap().is_none(), "it waits");
+    assert!(
+        !sock.exists(),
+        "and doesn't take the socket while the last holds on"
+    );
+    drop(lock);
+    s.eventually("the next server", Duration::from_secs(5), || {
+        let out = s.cli(&["--session", "solo", "server", "status"]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        (v["pid"] != next.0.id()).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
+    });
+    // One that starts while a server listens leaves at once.
+    let out = s
+        .cmd()
+        .args(["--session", "solo", "server", "run"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already listening"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    s.ok(&["--session", "solo", "server", "stop", "--kill"]);
+    assert!(next.0.wait().unwrap().success());
+}
+
+#[test]
+fn stop_with_kill_ends_every_terminal_and_none_comes_back() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sleep", "300"]));
+    let pid = s.get(&id)["pid"].as_u64().unwrap();
+    let out = s.ok(&["server", "stop", "--kill"]);
+    assert!(out.contains("ended 1 terminal(s)"), "{out}");
+    assert!(!alive(pid), "the program ended");
+    s.ok(&["server", "start"]);
+    assert_eq!(s.ok(&["ls", "--json"]).trim(), "[]", "nothing comes back");
+    let held = std::fs::read_dir(s.dir.join("default.held"))
+        .unwrap()
+        .flatten()
+        .count();
+    assert_eq!(held, 0, "no holder left");
+}
+
+#[test]
+fn an_open_turn_goes_on_across_a_server_restart() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let config = s.dir.join("claude-config");
+    let out = s
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .env("FAKE_AGENT_STEP", "1.2")
+        .args([
+            "run",
+            "--bg",
+            "--name",
+            "agent",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "python3",
+            FAKE_CLAUDE,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&[
+        "send",
+        &id,
+        "[write one.txt: 1] `sleep 1` [write two.txt: 2]",
+    ]);
+    s.eventually("the first file", Duration::from_secs(8), || {
+        (!repo.join("one.txt").exists()).then(|| "not yet".into())
+    });
+    assert!(
+        !repo.join("two.txt").exists(),
+        "restarting in the middle of the turn"
+    );
+    s.ok(&["server", "stop"]);
+    s.ok(&["server", "start"]);
+    // Still working, the same turn still open, and it ends as it would have, with
+    // every call the agent made, before the restart and after.
+    let t = s.get(&id);
+    assert_eq!(t["summary"], "working", "{t}");
+    let turns = s.turns(&[&id]);
+    assert_eq!(
+        (turns.len(), turns[0]["review"].as_str()),
+        (1, Some("open")),
+        "{turns:?}"
+    );
+    let t1 = s.settled_turn(&id, 1);
+    assert_eq!(t1["end_state"], "done");
+    assert_eq!(
+        paths(&t1),
+        vec![
+            ("one.txt".into(), "A".into()),
+            ("two.txt".into(), "A".into())
+        ]
+    );
+    s.eventually("every call", Duration::from_secs(6), || {
+        let t1 = &s.turns(&[&id])[0];
+        let ran: Vec<(String, bool)> = t1["ran"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|r| {
+                        (
+                            r["tool"].as_str().unwrap_or("").to_string(),
+                            r["gap"] == true,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let want = vec![
+            ("Write".to_string(), false),
+            ("Bash".to_string(), false),
+            ("Write".to_string(), false),
+        ];
+        (ran != want).then(|| format!("{ran:?}"))
+    });
+}
+
+/// Running, not just waiting to be reaped.
+fn alive(pid: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let rest = stat[stat.rfind(')')? + 1..].to_string();
+            rest.split_whitespace().next().map(|state| state != "Z")
+        })
+        .unwrap_or(false)
+}
+
+fn parent_of(pid: u64) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = &stat[stat.rfind(')').unwrap() + 1..];
+    rest.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Two terminals, run with FOO set; the server stops leaving them running, and then
+/// their holders die, as at a reboot. What comes back, and with which environment.
+fn reboot_with(config: &str) -> (Server, String, String) {
+    let s = Server::start(config);
+    let run = |name: &str, extra: &[&str]| {
+        let mut args = vec!["run", "--bg", "--name", name];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "sh", "-c", "echo \"foo=$FOO\"; sleep 300"]);
+        let out = s.cmd().env("FOO", "bar").args(&args).output().unwrap();
+        assert!(out.status.success());
+        first_field(&String::from_utf8_lossy(&out.stdout))
+    };
+    let quiet = run("quiet", &[]);
+    let keeper = run("keeper", &["--restart", "always"]);
+    let pids: Vec<u64> = [&quiet, &keeper]
+        .iter()
+        .map(|id| s.get(id)["pid"].as_u64().unwrap())
+        .collect();
+    s.ok(&["server", "stop"]);
+    for pid in &pids {
+        unsafe { libc_kill(parent_of(*pid) as i32, 9) };
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    for pid in &pids {
+        assert!(!alive(*pid), "gone with its holder");
+    }
+    s.ok(&["server", "start"]);
+    (s, quiet, keeper)
+}
+
+#[test]
+fn after_a_reboot_terminals_come_back_stopped_and_start_again_with_the_login_environment() {
+    let (s, quiet, keeper) = reboot_with("");
+    let t = s.get(&quiet);
+    assert_eq!(
+        (t["name"].as_str(), t["life"].as_str()),
+        (Some("quiet"), Some("stopped")),
+        "{t}"
+    );
+    assert_eq!(t["attention"], Value::Null, "a stop isn't a failure");
+    // Set to restart always: running again by itself, in the login environment.
+    s.eventually("keeper again", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &keeper]);
+        let again =
+            s.get(&keeper)["life"] == "running" && text.lines().any(|l| l.trim_end() == "foo=");
+        (!again).then_some(text)
+    });
+    // The other starts again when asked.
+    s.ok(&["restart", &quiet]);
+    s.eventually("quiet again", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &quiet]);
+        (!text.lines().any(|l| l.trim_end() == "foo=")).then_some(text)
+    });
+    assert_eq!(s.get(&quiet)["life"], "running");
+}
+
+#[test]
+fn with_restore_env_saved_a_terminal_started_after_a_reboot_gets_its_own_environment() {
+    let (s, quiet, _) = reboot_with("restore_env = \"saved\"\n");
+    s.ok(&["restart", &quiet]);
+    s.eventually("its own environment", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &quiet]);
+        (!text.lines().any(|l| l.trim_end() == "foo=bar")).then_some(text)
+    });
+    let layout = std::fs::read_to_string(s.dir.join("state").join("default.layout.json")).unwrap();
+    assert!(layout.contains("\"FOO\""));
+}
+
+#[test]
+fn a_wrapped_agent_comes_back_to_the_next_server_with_its_turn() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let pane = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "pane",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--size",
+        "20x90",
+        "--",
+        "env",
+        "FAKE_AGENT_STEP=1",
+        BIN,
+        "--session",
+        "inner",
+        "wrap",
+        "--name",
+        "agent",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let mut id = String::new();
+    s.eventually("the wrapped agent", Duration::from_secs(10), || {
+        let Ok(list) = serde_json::from_str::<Vec<Value>>(&inner(&["ls", "--json"])) else {
+            return Some("no list yet".into());
+        };
+        match list.iter().find(|t| t["name"] == "agent") {
+            Some(t) if t["summary"] == "idle" => {
+                id = t["id"].as_str().unwrap().to_string();
+                None
+            }
+            other => Some(format!("{other:?}")),
+        }
+    });
+    let program = in_get(&id)["pid"].clone();
+    let inner_turn = |n: usize| {
+        let mut last = Value::Null;
+        s.eventually(
+            &format!("turn {n} recorded"),
+            Duration::from_secs(15),
+            || {
+                let turns: Vec<Value> =
+                    serde_json::from_str(&inner(&["turns", "--json", &id])).unwrap();
+                match turns.get(n - 1) {
+                    Some(t) if t["state"] == "finished" && t["review"] != "open" => {
+                        last = t.clone();
+                        None
+                    }
+                    other => Some(format!("{other:?}")),
+                }
+            },
+        );
+        last
+    };
+
+    // Typed in the pane; the inner server stops while the agent works on it.
+    s.ok(&["send", &pane, "fix the bug"]);
+    s.eventually("working", Duration::from_secs(5), || {
+        let t = in_get(&id);
+        (t["summary"] != "working").then(|| t.to_string())
+    });
+    s.ok(&["--session", "inner", "server", "stop"]);
+    // The wrapper starts the next server and comes back as the same terminal.
+    s.eventually("back", Duration::from_secs(10), || {
+        let out = s.cli(&["--session", "inner", "get", &id]);
+        let Ok(t) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return Some(String::from_utf8_lossy(&out.stderr).into_owned());
+        };
+        (!(t["life"] == "running" && t["wrapped"] == true)).then(|| t.to_string())
+    });
+    assert_eq!(in_get(&id)["pid"], program, "the same program");
+    let t1 = inner_turn(1);
+    assert_eq!(
+        (t1["input"].as_str(), t1["end_state"].as_str()),
+        (Some("fix the bug"), Some("done"))
+    );
+    assert!(!paths(&t1).is_empty(), "{t1}");
+
+    // A crash: it comes back again, and records the next turn.
+    let status: Value = serde_json::from_str(&inner(&["server", "status"])).unwrap();
+    unsafe { libc_kill(status["pid"].as_u64().unwrap() as i32, 9) };
+    std::thread::sleep(Duration::from_millis(300));
+    s.eventually("back after a crash", Duration::from_secs(10), || {
+        let out = s.cli(&["--session", "inner", "get", &id]);
+        let Ok(t) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return Some(String::from_utf8_lossy(&out.stderr).into_owned());
+        };
+        (t["life"] != "running").then(|| t.to_string())
+    });
+    s.ok(&["send", &pane, "write the docs"]);
+    assert_eq!(inner_turn(2)["input"], "write the docs");
+
+    // Stopped with --kill: every terminal ends, the wrapped agent too, and nothing
+    // starts a server again.
+    s.ok(&["--session", "inner", "server", "stop", "--kill"]);
+    s.eventually("the pane done", Duration::from_secs(5), || {
+        let t = s.get(&pane);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!s.dir.join("inner.sock").exists(), "no server came back");
+}
+
+#[test]
+fn the_tui_waits_for_the_next_server_and_comes_back_to_the_same_terminal() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "first",
+        "--",
+        "sh",
+        "-c",
+        "echo first here; sleep 300",
+    ]);
+    let second = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "second",
+        "--",
+        "sh",
+        "-c",
+        "echo second here; sleep 300",
+    ]));
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    s.eventually("the TUI", Duration::from_secs(6), || {
+        let text = screen();
+        (!text.contains("first here")).then_some(text)
+    });
+    // On the second terminal when the server stops.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "2"]);
+    s.eventually("second", Duration::from_secs(5), || {
+        let text = screen();
+        (!text.contains("second here")).then_some(text)
+    });
+    let pid = serde_json::from_str::<Value>(&inner(&["get", &second])).unwrap()["pid"].clone();
+    s.ok(&["--session", "inner", "server", "stop"]);
+    // It says so, starts the next server, and is back on the same terminal.
+    s.eventually("back", Duration::from_secs(10), || {
+        let text = screen();
+        (!(text.contains("back: the server restarted") && text.contains("second here")))
+            .then_some(text)
+    });
+    assert_eq!(s.get(&tui)["life"], "running");
+    let t: Value = serde_json::from_str(&inner(&["get", &second])).unwrap();
+    assert_eq!(t["pid"], pid, "the same program");
+    // Stopped with --kill, it leaves.
+    s.ok(&["--session", "inner", "server", "stop", "--kill"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+}
+
+#[test]
+fn a_program_never_blocks_on_its_terminal_while_no_server_reads_it() {
+    let s = Server::start("");
+    let done = s.dir.join("done");
+    // Far more than a terminal holds unread, then a mark that it got past it.
+    let script = format!(
+        "sleep 1; i=0; while [ $i -lt 4000 ]; do echo \"line $i of a long burst of output\"; i=$((i+1)); done; echo finished; touch {}; sleep 300",
+        done.display()
+    );
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", &script]));
+    s.ok(&["server", "stop"]);
+    s.eventually("the program got through", Duration::from_secs(10), || {
+        (!done.exists()).then(|| "still writing".into())
+    });
+    s.ok(&["server", "start"]);
+    let text = s.ok(&["read", &id]);
+    assert!(text.contains("finished"), "{text}");
 }

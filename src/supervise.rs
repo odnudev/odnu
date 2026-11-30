@@ -73,6 +73,11 @@ pub struct Config {
     pub shell: Vec<String>,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// The environment of a terminal started again after the machine restarted:
+    /// "login" (the default: the login environment, and nothing written to disk) or
+    /// "saved" (its own, kept in a private file, API keys and tokens included).
+    #[serde(default)]
+    pub restore_env: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

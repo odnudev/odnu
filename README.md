@@ -1,7 +1,8 @@
 # corral
 
 **A runtime for coding agents.** Terminals that keep running after you leave,
-one API that the TUI, the CLI, your agents and your tools all share, agent
+and through a restart, upgrade or crash of corral itself, one API that the TUI,
+the CLI, your agents and your tools all share, agent
 status that comes from the agents themselves (OSC 7501), never from scraping
 their screens, and **a review queue where every agent turn is a diff you can
 keep or undo.**
@@ -38,10 +39,11 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. Agents among them (Gemini CLI) get turns inferred from typing and quiet, marked as inferred. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
 | **Tools can report too** | `status.report` lets a hook, a gate or CI attach a record to a terminal under a source name. | Agent hooks can't emit OSC 7501 through the agent itself, so a tool outside the terminal needs another way to say "this pane needs you, and why". |
 | **Desktop notifications need you** | An OSC 777 `notify` from any program raises attention (`notice`) until you look, flashes in the TUI, and is kept on the turn it happened in. | Termaxa refuses a command under Claude Code by sending one through the agent's hook, and the agent keeps working, so no status ever shows the refusal. A notification that only pops up once is easy to miss. |
+| **Terminals outlive the server** | Each program runs under a small holder process that keeps its terminal open. When the server stops, crashes or is upgraded, the programs keep running, and the next server takes them over: the same ids, screens, status and open turns. After a reboot they come back stopped, a key away from running again. | Upgrading corral, or a bug in it, must never cost you a running agent or the turn it is in. |
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 10,000 lines of Rust plus about 4,500 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 12,000 lines of Rust plus about 5,200 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -77,6 +79,18 @@ or the arrows move a line, `PgUp`/`PgDn` (or space and `b`) a page, `g` and `G` 
 to the top and bottom, and `q` goes back. So does the wheel scrolling down to the
 bottom. A program that draws a full screen of its own (an editor, a pager) has no
 scrollback here; its own keys scroll it.
+
+**Restarts and upgrades.** `corral server stop` stops only the server: every
+terminal keeps running, and the next server takes them all over as they were, with
+the same ids and names, screens, status and open turns. Any corral command starts
+it, the TUI waits for it, and agents run through `corral wrap` come back to it. So
+upgrading is `cargo install --path . --locked && corral server stop`.
+`corral server stop --kill` ends every terminal too. After the machine restarts, the
+terminals come back stopped, with their names, folders and commands: Ctrl-b `r` (or
+`corral restart ID`) starts one again, and ones set to `--restart always` start by
+themselves. Each running terminal has a small `corral-hold` process that keeps it
+open. One server runs per session: one started while the last is still stopping
+waits for it.
 
 **Mouse.** On by default. The wheel scrolls back, and a click in the sidebar picks a
 terminal; in the review queue a click picks a turn and the wheel scrolls its diff. A
@@ -154,10 +168,11 @@ The ledger survives a restart. Each repository's turns, with their prompts and
 reviews, are saved under one ref, `refs/corral/ledger`: a tree holding
 `turns.jsonl` and every snapshot those turns name, so `git gc` keeps them. It sits
 outside branches and tags, so it isn't pushed or cloned unless you ask, and
-`git log --all` doesn't show it. When the server starts again, each earlier run comes
-back as a restored terminal: its turns are in `corral turns` and the review queue,
-with keep, undo and redo, and `corral ls --all` lists it. A turn still open when the
-server stopped is closed then, diffed to the files as they are. Turns waiting for
+`git log --all` doesn't show it. A terminal that outlives the server keeps its turns,
+an open one included. Each earlier run whose terminal is gone (ended with `--kill`,
+say) comes back as a restored terminal: its turns are in `corral turns` and the
+review queue, with keep, undo and redo, and `corral ls --all` lists it. A turn still
+open when its terminal went is closed then, diffed to the files as they are. Turns waiting for
 review stay until reviewed; reviewed ones are dropped after 30 days, and their
 snapshots go at the next `git gc`. The repositories with a ledger are listed in
 `~/.local/state/corral/ledgers`, so they are found again; deleting the ref
@@ -353,6 +368,10 @@ External records follow the spec's lifetime rules. `working`, `blocked` and
 
 ```toml
 # shell = ["zsh"]            # default program for new terminals
+# restore_env = "saved"      # after a reboot, terminals start again with their own
+#                            # environment, kept in a private file, API keys and
+#                            # tokens included (default "login": the login
+#                            # environment, and nothing written to disk)
 
 [[service]]
 name = "attention"
@@ -363,10 +382,11 @@ argv = ["sh", "/path/to/corral/examples/attention-service.sh"]
 ```
 
 Services start with the server, get the environment your login shell would
-give, restart with backoff, and are ended (with their whole session) when the
-server stops. `examples/attention-service.sh` is a complete one: it follows
-`corral events` and announces every terminal that starts needing you. Swap its
-`print` for `notify-send`, `osascript`, or a webhook.
+give, restart with backoff, keep running when the server restarts, and are ended
+(with their whole session) by `corral server stop --kill`.
+`examples/attention-service.sh` is a complete one: it follows `corral events` and
+announces every terminal that starts needing you. Swap its `print` for
+`notify-send`, `osascript`, or a webhook.
 
 ## Other machines
 
@@ -385,7 +405,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 84 unit tests and 38 end-to-end tests against a real server process:
+`cargo test` runs 88 unit tests and 49 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -435,7 +455,29 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   switch to it (also when the TUI starts after it arrived), type into it, or pick
   it again.
 - **Restarts:** policies back off, and an explicit kill stops them.
-- **Stop:** ends every process in each terminal's session, including `nohup` jobs (Linux).
+- **Terminals that outlive the server:** through `corral server stop` and a new
+  server, terminals keep their ids, names, programs (the same processes) and screens,
+  colours included, and still take input. A program printing all along loses not one
+  line, and one that prints far more than a terminal holds unread never blocks while
+  no server reads it. A program that ends while no server is there is reported with
+  its exit code by the next. A crashed server (`kill -9`) loses no terminal either.
+  An agent's open turn stays open across the restart and ends with every file and
+  every call it made, before the restart and after. An agent run through
+  `corral wrap` comes back to the next server with its turn, after a stop and after a
+  crash, and lets go after `--kill`. The TUI waits for the next server and comes back
+  to the terminal it showed. After a reboot (holders killed), terminals come back
+  stopped, without raising attention, and start again on `corral restart`; one set
+  to restart always starts by itself. They get the login environment, or their own
+  with `restore_env = "saved"`. A server started while the last one still holds the
+  session waits for it, and one started while a server listens leaves at once. Unit
+  tests cover a screen carried to the next server (scrollback, colours, cursor, modes,
+  the alternate screen) and passing a terminal between processes.
+- **Checked with real Claude Code 2.1.332** against a stand-in model: a server restart
+  in the middle of a turn left it running and `working`, and the turn ended on the
+  new server as one turn, with the file written before the restart and the one after,
+  and both calls.
+- **Stop with `--kill`:** ends every process in each terminal's session, including
+  `nohup` jobs (Linux), and nothing comes back.
 - **Services:** start from config, labelled and supervised.
 - **Attach and events:** a snapshot, then ordered output; events are sequenced.
 - **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
@@ -645,8 +687,10 @@ repository, and Codex or Gemini CLI with a real model.
 
 ## Not yet
 
-- **Persistence:** the turn ledger survives a restart, but terminals end when the
-  server stops. There is no layout restore and no live handoff on upgrade.
+- **Persistence:** terminals survive a server restart, an upgrade and a crash, and
+  come back stopped after a reboot. After a crash, a terminal's earlier screen and
+  scrollback are gone: its program draws its screen again. A holder whose program
+  ended waits for a server to hear it.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
   and with Codex 0.172.0 and Gemini CLI 0.71.1 against a stand-in model (above). What
   a turn ran comes only from Claude Code's session log.
@@ -674,6 +718,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/agentlog.rs` | What each turn ran, from the agent's own session log |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
+| `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |

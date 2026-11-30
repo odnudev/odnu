@@ -27,6 +27,7 @@ pub const FEATURES: &[&str] = &[
     "turns.ran",
     "turns.inferred",
     "history",
+    "survive",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
@@ -42,7 +43,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "server.stop",
-        "Stop every terminal's processes, then the server.",
+        "Stop the server; its terminals keep running for the next one (kill: end them too).",
     ),
     (
         "terminal.run",
@@ -106,9 +107,13 @@ pub const METHODS: &[(&str, &str)] = &[
     ("terminal.label", "Set or remove labels."),
     (
         "wrap.open",
-        "corral wrap: register a terminal whose program runs elsewhere; its input arrives as wrap.input notifications.",
+        "corral wrap: register a terminal whose program runs elsewhere (or resume one after a server restart); its input arrives as wrap.input notifications.",
     ),
     ("wrap.started", "corral wrap: the wrapped program's pid."),
+    (
+        "wrap.pause",
+        "corral wrap: the server is stopping; the wrapper sends the rest to the next one.",
+    ),
     (
         "wrap.output",
         "corral wrap (notification): output the wrapped program wrote.",

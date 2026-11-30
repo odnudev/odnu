@@ -6,8 +6,11 @@
 //! unchanged, and a copy goes to the server; what you type reaches the program and
 //! the server. Input sent through corral (`corral send`, the TUI) comes back from
 //! the server. corral never stands in the program's way: if no server can be
-//! reached, or this already is one of its terminals, the program just runs, and if
-//! the server goes away mid-run, recording stops and the program carries on.
+//! reached, or this already is one of its terminals, the program just runs. If the
+//! server goes away mid-run (a restart, an upgrade, a crash), the program carries on,
+//! and the wrapper comes back to the next server, starting it if need be: the same
+//! terminal, its turns, and what the program printed in between. Only a server
+//! stopped with `--kill` lets it go for good.
 //!
 //! This terminal answers the program's queries, as it would without corral. The one
 //! it may not know, the OSC 7501 status probe, corral answers in its place (see
@@ -24,9 +27,107 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
+
+/// The wrapper's way to the server. It comes back after the server restarts: the next
+/// server gets the same terminal (`resume`), and what the program printed meanwhile.
+#[derive(Default)]
+struct Line {
+    client: Mutex<Option<Arc<Client>>>,
+    id: Mutex<String>,
+    /// The run the terminal is (its turns are saved under it), to come back as.
+    session: Mutex<Option<String>>,
+    /// What the program printed while no server was there: the newest `GAP_MAX` bytes.
+    gap: Mutex<VecDeque<u8>>,
+}
+
+/// Output kept while no server is there, as a holder keeps it.
+const GAP_MAX: usize = crate::hold::HOLD_MAX;
+
+impl Line {
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.lock().unwrap().clone()
+    }
+
+    fn id(&self) -> String {
+        self.id.lock().unwrap().clone()
+    }
+
+    fn notify(&self, method: &str, params: serde_json::Value) {
+        if let Some(c) = self.client() {
+            let _ = c.notify(method, params);
+        }
+    }
+
+    /// The program's output: to the server, or kept for the next one. Deciding under
+    /// the gap's lock keeps the order when a server comes back.
+    fn output(&self, data: &[u8]) {
+        let mut gap = self.gap.lock().unwrap();
+        let sent = self.client().is_some_and(|c| {
+            c.notify("wrap.output", json!({"id": self.id(), "data": b64(data)}))
+                .is_ok()
+        });
+        if !sent {
+            gap.extend(data);
+            let over = gap.len().saturating_sub(GAP_MAX);
+            gap.drain(..over);
+        }
+    }
+
+    fn gone(&self) {
+        let _gap = self.gap.lock().unwrap();
+        *self.client.lock().unwrap() = None;
+    }
+
+    /// The server is stopping and leaves its terminals to the next: from here on the
+    /// output waits for that one. The server hears so after everything sent before.
+    fn pause(&self) {
+        let _gap = self.gap.lock().unwrap();
+        if let Some(c) = self.client.lock().unwrap().take() {
+            let _ = c.notify("wrap.pause", json!({"id": self.id()}));
+        }
+    }
+
+    /// Open (or reopen) the terminal on `client`: a new one the first time, the same
+    /// one after. Then what was kept goes first, and the connection is the line's.
+    async fn open(
+        &self,
+        client: Client,
+        opts: &Options,
+        cwd: &std::path::Path,
+        pid: u32,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::client::Note>> {
+        let (rows, cols) = outer_size();
+        let back = self.client().is_none() && !self.id().is_empty();
+        let info = client
+            .call(
+                "wrap.open",
+                json!({"argv": opts.argv, "cwd": cwd, "name": opts.name, "labels": opts.labels,
+                       "rows": rows, "cols": cols, "ledger": opts.ledger,
+                       "infer_turns": opts.infer_turns,
+                       "resume": back.then(|| self.id()),
+                       "session": back.then(|| self.session.lock().unwrap().clone()).flatten()}),
+            )
+            .await?;
+        *self.id.lock().unwrap() = info["id"].as_str().unwrap_or_default().to_string();
+        *self.session.lock().unwrap() = info["session"].as_str().map(String::from);
+        let client = Arc::new(client);
+        if pid > 0 {
+            let _ = client.notify("wrap.started", json!({"id": self.id(), "pid": pid}));
+        }
+        let notes = client.take_notes();
+        let mut gap = self.gap.lock().unwrap();
+        if !gap.is_empty() {
+            let kept: Vec<u8> = gap.drain(..).collect();
+            let _ = client.notify("wrap.output", json!({"id": self.id(), "data": b64(&kept)}));
+        }
+        *self.client.lock().unwrap() = Some(client);
+        Ok(notes)
+    }
+}
 
 pub struct Options {
     pub session: String,
@@ -179,7 +280,7 @@ pub async fn run(opts: Options) -> Result<i32> {
         return exec(&opts.argv, None);
     }
     let client = match Client::connect_or_start(&opts.session).await {
-        Ok(c) => Arc::new(c),
+        Ok(c) => c,
         Err(e) => {
             return exec(
                 &opts.argv,
@@ -189,16 +290,9 @@ pub async fn run(opts: Options) -> Result<i32> {
     };
     let cwd = std::env::current_dir()?;
     let (rows, cols) = outer_size();
-    let opened = client
-        .call(
-            "wrap.open",
-            json!({"argv": opts.argv, "cwd": cwd, "name": opts.name, "labels": opts.labels,
-                   "rows": rows, "cols": cols, "ledger": opts.ledger,
-                   "infer_turns": opts.infer_turns}),
-        )
-        .await;
-    let id = match opened {
-        Ok(info) => info["id"].as_str().unwrap_or_default().to_string(),
+    let line = Arc::new(Line::default());
+    let notes = match line.open(client, &opts, &cwd, 0).await {
+        Ok(notes) => notes,
         Err(e) => {
             return exec(
                 &opts.argv,
@@ -206,6 +300,7 @@ pub async fn run(opts: Options) -> Result<i32> {
             );
         }
     };
+    let id = line.id();
 
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -224,15 +319,17 @@ pub async fn run(opts: Options) -> Result<i32> {
     let mut child = match pty.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(e) => {
-            let _ = client
-                .call("wrap.exit", json!({"id": id, "code": 127}))
-                .await;
+            if let Some(client) = line.client() {
+                let _ = client
+                    .call("wrap.exit", json!({"id": id, "code": 127}))
+                    .await;
+            }
             bail!("{}: {e}", opts.argv[0]);
         }
     };
     drop(pty.slave);
     let pid = child.process_id().unwrap_or(0);
-    let _ = client.notify("wrap.started", json!({"id": id, "pid": pid}));
+    line.notify("wrap.started", json!({"id": id, "pid": pid}));
     show_as(&opts.argv[0]);
     let raw = RawMode::enable();
 
@@ -255,7 +352,7 @@ pub async fn run(opts: Options) -> Result<i32> {
     // What you type, and this terminal's answers: to the program, and to the server
     // for the next turn's prompt.
     {
-        let (tx, client, id) = (to_program.clone(), client.clone(), id.clone());
+        let (tx, line) = (to_program.clone(), line.clone());
         let relay = relay.clone();
         std::thread::spawn(move || {
             let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
@@ -263,7 +360,7 @@ pub async fn run(opts: Options) -> Result<i32> {
             let mut held = Vec::new();
             let deliver = |data: Vec<u8>| {
                 if !data.is_empty() {
-                    let _ = client.notify("wrap.typed", json!({"id": id, "data": b64(&data)}));
+                    line.notify("wrap.typed", json!({"id": line.id(), "data": b64(&data)}));
                     let _ = tx.send(data);
                 }
             };
@@ -290,12 +387,11 @@ pub async fn run(opts: Options) -> Result<i32> {
         .try_clone_reader()
         .map_err(|e| anyhow!("pty reader: {e}"))?;
     let drained = {
-        let (client, id) = (client.clone(), id.clone());
+        let line = line.clone();
         std::thread::spawn(move || {
             let mut stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
             let mut buf = vec![0u8; 64 * 1024];
             let mut held = Vec::new();
-            let mut recording = true;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -303,11 +399,7 @@ pub async fn run(opts: Options) -> Result<i32> {
                         let _ = stdout.write_all(&relay.outgoing(&mut held, &buf[..n]));
                         let _ = stdout.flush();
                         // The server gets the bytes as the program wrote them.
-                        if recording {
-                            recording = client
-                                .notify("wrap.output", json!({"id": id, "data": b64(&buf[..n])}))
-                                .is_ok();
-                        }
+                        line.output(&buf[..n]);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     // EIO once the program and everything it started has closed the PTY.
@@ -319,18 +411,78 @@ pub async fn run(opts: Options) -> Result<i32> {
         })
     };
 
-    // Input sent through corral (corral send, keys, the TUI).
+    let master = Arc::new(Mutex::new(pty.master));
+    let ended = Arc::new(AtomicBool::new(false));
+
+    // Input sent through corral (corral send, keys, the TUI). When the server goes, the
+    // wrapper comes back to the next one, unless it was stopped with --kill. After a
+    // crash, the next server has nothing of this screen: the program draws it again.
     {
-        let mut notes = client.take_notes();
-        let tx = to_program.clone();
+        let (tx, line, master) = (to_program.clone(), line.clone(), master.clone());
+        let opts = Options {
+            session: opts.session.clone(),
+            name: opts.name.clone(),
+            labels: opts.labels.clone(),
+            ledger: opts.ledger,
+            infer_turns: opts.infer_turns,
+            argv: opts.argv.clone(),
+        };
+        let cwd = cwd.clone();
         tokio::spawn(async move {
-            while let Some(note) = notes.recv().await {
-                if note.method != "wrap.input" {
-                    continue;
-                }
-                let data = note.params["data"].as_str().unwrap_or_default();
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                    let _ = tx.send(bytes);
+            let mut notes = notes;
+            let mut kept: Option<bool> = None;
+            loop {
+                match notes.recv().await {
+                    Some(note) if note.method == "wrap.input" => {
+                        let data = note.params["data"].as_str().unwrap_or_default();
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                            let _ = tx.send(bytes);
+                        }
+                    }
+                    Some(note) if note.method == "server.stopping" => {
+                        kept = Some(note.params["terminals"] != "ended");
+                        if kept == Some(true) {
+                            line.pause();
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        line.gone();
+                        if kept == Some(false) {
+                            return;
+                        }
+                        // Even once the program has ended: the next server should hear
+                        // that (the wrapper waits a moment for it, then exits anyway).
+                        let mut wait = Duration::from_millis(200);
+                        loop {
+                            tokio::time::sleep(wait).await;
+                            wait = (wait * 2).min(Duration::from_secs(2));
+                            let Ok(client) = Client::connect_or_start(&opts.session).await else {
+                                continue;
+                            };
+                            if let Ok(n) = line.open(client, &opts, &cwd, pid).await {
+                                notes = n;
+                                break;
+                            }
+                        }
+                        if kept.is_none() {
+                            let (rows, cols) = outer_size();
+                            let m = master.lock().unwrap();
+                            let _ = m.resize(PtySize {
+                                rows,
+                                cols: cols.saturating_sub(1).max(2),
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            });
+                            let _ = m.resize(PtySize {
+                                rows,
+                                cols,
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            });
+                        }
+                        kept = None;
+                    }
                 }
             }
         });
@@ -338,20 +490,23 @@ pub async fn run(opts: Options) -> Result<i32> {
 
     // This terminal resized: so is the program's, and corral's copy of its screen.
     {
-        let (client, id, master) = (client.clone(), id.clone(), pty.master);
+        let (line, master) = (line.clone(), master.clone());
         tokio::spawn(async move {
             let Ok(mut winch) = signal(SignalKind::window_change()) else {
                 return;
             };
             while winch.recv().await.is_some() {
                 let (rows, cols) = outer_size();
-                let _ = master.resize(PtySize {
+                let _ = master.lock().unwrap().resize(PtySize {
                     rows,
                     cols,
                     pixel_width: 0,
                     pixel_height: 0,
                 });
-                let _ = client.notify("wrap.resize", json!({"id": id, "rows": rows, "cols": cols}));
+                line.notify(
+                    "wrap.resize",
+                    json!({"id": line.id(), "rows": rows, "cols": cols}),
+                );
             }
         });
     }
@@ -374,6 +529,7 @@ pub async fn run(opts: Options) -> Result<i32> {
     }
 
     let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    ended.store(true, Ordering::SeqCst);
     let (code, signame) = match status.signal() {
         Some(s) => (None, Some(s.to_string())),
         None => (Some(status.exit_code() as i32), None),
@@ -385,14 +541,24 @@ pub async fn run(opts: Options) -> Result<i32> {
         tokio::task::spawn_blocking(move || drained.join()),
     )
     .await;
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.call(
-            "wrap.exit",
-            json!({"id": id, "code": code, "signal": signame}),
-        ),
-    )
-    .await;
+    // The server hears how it ended; one that is away right then hears it from the
+    // next, if that comes soon.
+    let report = async {
+        for _ in 0..20 {
+            if let Some(client) = line.client() {
+                return client
+                    .call(
+                        "wrap.exit",
+                        json!({"id": line.id(), "code": code, "signal": signame}),
+                    )
+                    .await
+                    .is_ok();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), report).await;
     drop(raw);
     Ok(code.unwrap_or_else(|| 128 + signal_number(signame.as_deref())))
 }
