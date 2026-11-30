@@ -825,6 +825,108 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+#[test]
+fn panes_split_like_tmux_and_each_shows_its_own_terminal_at_its_size() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let size = |id: &str| {
+        let t = get(id);
+        (t["rows"].as_u64().unwrap(), t["cols"].as_u64().unwrap())
+    };
+    let [alpha, beta, gamma] = ["alpha", "beta", "gamma"]
+        .map(|name| first_field(&inner(&["run", "--bg", "--name", name, "--", "sh"])));
+    // The TUI is 24x100: right of the sidebar, 69 columns and 23 rows for the panes.
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    let cells = |text: &str, y: usize, from: usize, to: usize| -> String {
+        let line = text.lines().nth(y).unwrap_or("");
+        line.chars().skip(from).take(to - from).collect()
+    };
+    let sizes = |want: &[(&str, (u64, u64))], what: &str| {
+        s.eventually(what, Duration::from_secs(5), || {
+            let got: Vec<(u64, u64)> = want.iter().map(|(id, _)| size(id)).collect();
+            let wanted: Vec<(u64, u64)> = want.iter().map(|(_, sz)| *sz).collect();
+            (got != wanted).then(|| format!("{got:?}, not {wanted:?}"))
+        });
+    };
+    let typed_into = |text: &str, id: &str| {
+        s.ok(&["send", &tui, &format!("echo {text}")]);
+        s.eventually(text, Duration::from_secs(5), || {
+            let shown = inner(&["read", id]);
+            (!shown.lines().any(|l| l.trim() == text)).then_some(shown)
+        });
+    };
+    sizes(&[(&alpha, (22, 69))], "alpha in the one pane");
+    // Ctrl-b % splits it left and right: the new pane shows the next terminal and gets
+    // the keys, each pane's terminal at its own size, with a border between.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "%"]);
+    sizes(&[(&alpha, (22, 34)), (&beta, (22, 34))], "side by side");
+    s.eventually("two titles", Duration::from_secs(5), || {
+        let text = screen();
+        let ok = cells(&text, 0, 31, 65).contains("alpha t1")
+            && cells(&text, 0, 65, 67) == "│▌"
+            && cells(&text, 0, 67, 100).starts_with("beta t2")
+            && (1..23).all(|y| cells(&text, y, 65, 66) == "│");
+        (!ok).then_some(text)
+    });
+    typed_into("in-beta", &beta);
+    assert!(!inner(&["read", &alpha]).contains("in-beta"));
+    // Ctrl-b o goes to the other pane; Ctrl-b " splits that one top and bottom.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "o"]);
+    typed_into("in-alpha", &alpha);
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "\""]);
+    sizes(
+        &[(&alpha, (10, 34)), (&gamma, (11, 34)), (&beta, (22, 34))],
+        "alpha over gamma, beside beta",
+    );
+    typed_into("in-gamma", &gamma);
+    // Ctrl-b and an arrow go to the pane on that side; a click goes to the pane clicked.
+    s.ok(&["keys", &tui, "ctrl-b", "right"]);
+    typed_into("right-is-beta", &beta);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;41;6M\x1b[<0;41;6m"]);
+    typed_into("clicked-alpha", &alpha);
+    // Ctrl-b z: the focused pane fills the screen, then the panes come back.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "z"]);
+    sizes(&[(&alpha, (22, 69)), (&gamma, (11, 34))], "alpha zoomed");
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "z"]);
+    sizes(&[(&alpha, (10, 34))], "back in its pane");
+    // Ctrl-b ! closes a pane: its terminal runs on, and the other half takes its place.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "!"]);
+    sizes(
+        &[(&gamma, (22, 34)), (&beta, (22, 34))],
+        "gamma beside beta",
+    );
+    assert_eq!(get(&alpha)["life"], "running");
+    typed_into("gamma-has-the-keys", &gamma);
+    // A terminal removed while a pane shows it takes the pane with it.
+    inner(&["kill", &beta]);
+    s.eventually("beta ended", Duration::from_secs(5), || {
+        let t = get(&beta);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    inner(&["rm", &beta]);
+    sizes(&[(&gamma, (22, 69))], "gamma alone");
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// Asks for mouse reports (press and release, SGR), then shows each read it gets.
 const MOUSE_ECHO: &str = r#"
 import os, tty
