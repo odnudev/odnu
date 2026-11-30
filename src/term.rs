@@ -3,9 +3,21 @@
 //! and answers to device queries (DA1, DA2, DSR). Pure: no I/O, so it is testable.
 
 use crate::status::{self, Parsed, Report};
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
 pub const SCROLLBACK: usize = 5000;
+
+/// A terminal's screen as one server leaves it for the next: its scrollback, a line
+/// each as `history` gives it, then the screen with its modes, as `snapshot` draws it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Carried {
+    pub rows: u16,
+    pub cols: u16,
+    pub scrollback: Vec<String>,
+    pub screen: String,
+    pub alternate: bool,
+}
 
 /// Something the byte stream asked for, in stream order.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,6 +246,48 @@ impl Emulator {
         out
     }
 
+    /// The screen, its scrollback and its modes, to carry to the next server.
+    pub fn carry(&mut self) -> Carried {
+        let (rows, cols) = self.size();
+        let mut scrollback = self.history(SCROLLBACK);
+        scrollback.truncate(scrollback.len().saturating_sub(rows as usize));
+        Carried {
+            rows,
+            cols,
+            scrollback,
+            screen: String::from_utf8_lossy(&self.snapshot()).into_owned(),
+            alternate: self.parser.screen().alternate_screen(),
+        }
+    }
+
+    /// An emulator showing what `carry` took. Scrollback lines go in through a screen
+    /// one row tall, so each scrolls off on its own and none comes in blank. Growing a
+    /// screen pulls rows back out of the scrollback, so blank rows go in last, for the
+    /// growth to take; then the screen is drawn, with its modes.
+    pub fn restored(c: &Carried) -> Emulator {
+        let mut e = Emulator::new(1, c.cols);
+        let mut bytes = Vec::new();
+        for line in &c.scrollback {
+            bytes.extend_from_slice(b"\r\x1b[0m");
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.extend_from_slice(b"\x1b[0m\n");
+        }
+        bytes.extend(std::iter::repeat_n(
+            b'\n',
+            c.rows.saturating_sub(1) as usize,
+        ));
+        e.parser.process(&bytes);
+        e.resize(c.rows, c.cols);
+        let mut screen = Vec::new();
+        if c.alternate {
+            screen.extend_from_slice(b"\x1b[?1049h");
+        }
+        screen.extend_from_slice(b"\x1b[H\x1b[2J");
+        screen.extend_from_slice(c.screen.as_bytes());
+        e.parser.process(&screen);
+        e
+    }
+
     /// Up to `max` lines of scrollback, the oldest first, then every row of the screen,
     /// each with the escape codes that draw it as it showed (colours and all). Each
     /// starts from no attributes, and the cursor has to be placed before each.
@@ -412,6 +466,50 @@ mod tests {
         assert_eq!(s.cell(9, 0).unwrap().fgcolor(), vt100::Color::Default);
         assert_eq!(e.history(2).len(), 2 + 3, "at most the lines asked for");
         assert_eq!(e.screen().scrollback(), 0, "the view stays live");
+    }
+
+    #[test]
+    fn a_carried_screen_comes_back_with_its_scrollback_colours_and_modes() {
+        let mut e = Emulator::new(4, 30);
+        e.feed(b"\x1b[31mred one\x1b[0m\r\n");
+        for i in 2..=9 {
+            e.feed(format!("line {i}\r\n").as_bytes());
+        }
+        e.feed(b"\x1b[?2004h\x1b[?1000h\x1b[?1006hprompt> ");
+        let before = e.history(1000);
+        let c = e.carry();
+        assert_eq!(
+            c.scrollback.len(),
+            before.len() - 4,
+            "the screen's rows aren't scrollback"
+        );
+        let mut back = Emulator::restored(&c);
+        assert_eq!(
+            back.history(1000),
+            before,
+            "the same lines, in the same colours"
+        );
+        let (a, b) = (e.screen(), back.screen());
+        assert_eq!(a.contents(), b.contents());
+        assert_eq!(a.cursor_position(), b.cursor_position());
+        assert_eq!(
+            b.cell(0, 0).map(|c| c.fgcolor()),
+            a.cell(0, 0).map(|c| c.fgcolor())
+        );
+        assert!(b.bracketed_paste());
+        assert_eq!(
+            b.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            b.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        // A full-screen program comes back in the alternate screen.
+        e.feed(b"\x1b[?1049h\x1b[Hediting");
+        let back = Emulator::restored(&e.carry());
+        assert!(back.screen().alternate_screen());
+        assert!(back.screen().contents().starts_with("editing"));
     }
 
     #[test]

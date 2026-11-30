@@ -344,7 +344,49 @@ pub struct Table {
     pub turn: u64,
 }
 
+/// A table's records, as one server leaves them for the next.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Saved {
+    /// Each record's id, the record, and when it was written.
+    pub records: Vec<(String, Record, u64)>,
+    pub reported: bool,
+    pub turn: u64,
+}
+
 impl Table {
+    pub fn save(&self) -> Saved {
+        let mut entries: Vec<(&String, &Entry)> = self.records.iter().collect();
+        entries.sort_by_key(|(_, e)| e.lru);
+        Saved {
+            records: entries
+                .into_iter()
+                .map(|(id, e)| (id.clone(), e.record.clone(), e.at_ms))
+                .collect(),
+            reported: self.reported,
+            turn: self.turn,
+        }
+    }
+
+    pub fn restored(saved: Saved) -> Table {
+        let mut t = Table {
+            reported: saved.reported,
+            turn: saved.turn,
+            ..Table::default()
+        };
+        for (id, record, at_ms) in saved.records {
+            t.lru += 1;
+            t.records.insert(
+                id,
+                Entry {
+                    record,
+                    at_ms,
+                    lru: t.lru,
+                },
+            );
+        }
+        t
+    }
+
     fn root_working(&self) -> bool {
         self.records
             .get("")

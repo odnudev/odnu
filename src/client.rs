@@ -201,7 +201,9 @@ pub fn start_server(session: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(paths::log_path(session))?;
-    let exe = std::env::current_exe()?;
+    // After `cargo install`, the new corral: a TUI or wrapper from before an upgrade
+    // starts the upgraded server.
+    let exe = crate::hold::exe();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["server", "run", "--session", session])
         .env("CORRAL_SERVER_SOCKET", paths::socket_path(session))

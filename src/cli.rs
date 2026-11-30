@@ -117,6 +117,8 @@ async fn run(cli: Cli) -> Result<i32> {
                     sidebar: true,
                     exit_with_program: false,
                     local,
+                    session: session.clone(),
+                    via: via.clone(),
                 },
             )
             .await
@@ -171,6 +173,8 @@ async fn run(cli: Cli) -> Result<i32> {
                         sidebar: false,
                         exit_with_program: true,
                         local,
+                        session: session.clone(),
+                        via: via.clone(),
                     },
                 )
                 .await;
@@ -288,6 +292,8 @@ async fn run(cli: Cli) -> Result<i32> {
                     sidebar: false,
                     exit_with_program: false,
                     local,
+                    session: session.clone(),
+                    via: via.clone(),
                 },
             )
             .await
@@ -512,6 +518,8 @@ async fn run(cli: Cli) -> Result<i32> {
                     sidebar: true,
                     exit_with_program: false,
                     local,
+                    session: session.clone(),
+                    via: via.clone(),
                 },
             )
             .await
@@ -565,29 +573,45 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
                 Ok(0)
             }
-            ServerCmd::Stop => match Client::connect(&paths::socket_path(&session)).await {
-                Ok(client) => {
-                    match client.call("server.stop", json!({})).await {
-                        Ok(_) => {}
-                        // The server can be gone before its reply arrives: it's stopping either way.
-                        Err(e) if e.to_string() == "connection to the server closed" => {}
-                        Err(e) => return Err(e),
-                    }
-                    // Wait for the socket to go away, so "stopped" means stopped.
-                    for _ in 0..100 {
-                        if !paths::socket_path(&session).exists() {
-                            break;
+            ServerCmd::Stop { kill } => {
+                match Client::connect(&paths::socket_path(&session)).await {
+                    Ok(client) => {
+                        let reply = match client.call("server.stop", json!({"kill": kill})).await {
+                            Ok(v) => Some(v),
+                            // The server can be gone before its reply arrives: it's stopping either way.
+                            Err(e) if e.to_string() == "connection to the server closed" => None,
+                            Err(e) => return Err(e),
+                        };
+                        // Wait for the socket to go away, so "stopped" means stopped.
+                        for _ in 0..100 {
+                            if !paths::socket_path(&session).exists() {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let n = reply
+                            .as_ref()
+                            .and_then(|v| v["running"].as_u64())
+                            .unwrap_or(0);
+                        match reply.as_ref().map(|v| v["terminals"].as_str()) {
+                            // From before 0.9: it ends its terminals, and doesn't say.
+                            Some(None) => println!(
+                                "stopped; its terminals ended too (a server from before 0.9 can't keep them)"
+                            ),
+                            _ if n == 0 => println!("stopped"),
+                            Some(Some("kept")) => println!(
+                                "stopped; {n} terminal(s) keep running, and the next server takes them over"
+                            ),
+                            _ => println!("stopped, and ended {n} terminal(s)"),
+                        }
+                        Ok(0)
                     }
-                    println!("stopped");
-                    Ok(0)
+                    Err(_) => {
+                        println!("not running");
+                        Ok(0)
+                    }
                 }
-                Err(_) => {
-                    println!("not running");
-                    Ok(0)
-                }
-            },
+            }
             ServerCmd::Status => match Client::connect(&paths::socket_path(&session)).await {
                 Ok(client) => {
                     println!(
@@ -629,7 +653,7 @@ async fn run(cli: Cli) -> Result<i32> {
             up.abort();
             Ok(0)
         }
-        Cmd::PrintEnv | Cmd::Emit { .. } => unreachable!(),
+        Cmd::PrintEnv | Cmd::Hold | Cmd::Emit { .. } => unreachable!(),
     }
 }
 

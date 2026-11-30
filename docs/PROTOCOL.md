@@ -45,7 +45,7 @@ Terminals are addressed by id (`t3`) or by name.
 | `hello` | `client?` | `server, version, protocol, features[], methods[]` |
 | `rpc.methods` | — | `[{name, summary}]` |
 | `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running` |
-| `server.stop` | — | `{stopping: true}`, then every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and the server exits |
+| `server.stop` | `kill?` | `{stopping: true, running, terminals: "kept" \| "ended"}`. By default every terminal keeps running, and the next server takes it over (feature `survive`). With `kill`, every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and none comes back. Then the server exits. A server from before 0.9 replies `{stopping: true}` only, and ends every terminal. One server runs per socket: a server started while the last one is still stopping waits for it. |
 
 ### Terminals
 
@@ -103,12 +103,13 @@ feeds the server a terminal for it (feature `wrap`):
 
 | method | params | result |
 |---|---|---|
-| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?`, `infer_turns?` (as for `terminal.run`) | TerminalInfo with `wrapped: true` |
+| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?`, `infer_turns?` (as for `terminal.run`), `resume?`, `session?` | TerminalInfo with `wrapped: true`, and `session`: the run the terminal is |
 | `wrap.started` | `id`, `pid` | `ok` |
 | `wrap.output` (notification) | `id`, `data` (base64): what the program wrote | |
 | `wrap.typed` (notification) | `id`, `data` (base64): what was typed in the outer terminal, kept for the next turn's prompt | |
 | `wrap.resize` | `id`, `rows`, `cols`: the outer terminal's size | `ok` |
 | `wrap.exit` | `id`, `code?`, `signal?` | `ok` |
+| `wrap.pause` (notification) | `id`: the server said it is stopping and keeps its terminals; nothing more comes on this connection, and the rest goes to the next server. The stopping server writes down what the terminal shows once it has this. | |
 
 - The terminal gets the same emulator, status, attention and turns as one corral
   runs.
@@ -120,6 +121,11 @@ feeds the server a terminal for it (feature `wrap`):
 - `terminal.restart` is refused. `terminal.kill` signals the program's session.
 - If the connection closes without `wrap.exit`, the program has lost its terminal.
   The terminal exits with signal `Hangup`, and an open turn closes.
+- When the server stops and keeps its terminals, a wrapped one is `waiting` for its
+  wrapper in the next server, its open turn still open. The wrapper comes back with
+  `resume` (the terminal's id) and `session` (from `wrap.open`'s answer) and gets the
+  same terminal, then sends what the program printed meanwhile. One that hasn't come
+  back after 15 s gets a `Hangup`, as above.
 - The server never answers the program's queries (`CSI c`, DSR, the OSC 7501
   probe): the terminal it runs in does. That terminal may not know OSC 7501, so the
   wrapper answers the probe itself, in order with the terminal's other answers.
@@ -259,6 +265,7 @@ are kept as they are.
 | `event` | `seq, type, changes[], terminal` |
 | `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |
 | `wrap.input` | `id, data` (base64), to a `corral wrap` connection: input for its program |
+| `server.stopping` | `terminals`: `kept` (they keep running, for the next server) or `ended`. Sent to every connection as the server stops, so a client can wait for the next server or not. |
 
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
 `changes` names what changed: `status`, `activity`, `attention`, `notice` (a
@@ -270,7 +277,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | field | meaning |
 |---|---|
 | `id`, `name`, `argv`, `cwd`, `labels`, `parent` | identity |
-| `life` | `running` · `exited` · `restarting` |
+| `life` | `running` · `exited` · `restarting` · `stopped` (back after the machine restarted, its program gone: `terminal.restart` starts it again) · `waiting` (a wrapped program the server expects its wrapper to bring back) |
 | `pid`, `exit_code`, `exit_signal` | the process |
 | `restart`, `restarts`, `restart_at_ms` | the restart policy, how many restarts, and when the next one happens |
 | `rows`, `cols`, `title` | the terminal |
@@ -279,7 +286,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `activity` | `active` · `quiet`, inferred from output timing (quiet after 1.5 s) |
 | `attention` | `{reason, kind?, msg?, from}`, or absent. Reasons in priority order: `blocked`, `error` (unseen), `exited` (failed, unseen), `notice` (unseen), `done` (unseen), `bell`. "Unseen" means newer than the last `terminal.ack`. |
 | `notice` | `{title, body, at_ms}`: the latest desktop notification (OSC 777), kept after it is seen; absent if there never was one |
-| `summary` | one word: the most urgent reported state, else `exited` · `restarting` · `active` · `quiet` |
+| `summary` | one word: the most urgent reported state, else `exited` · `restarting` · `stopped` · `waiting` · `active` · `quiet` |
 | `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
 | `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
 | `created_ms`, `last_output_ms` | server clock |

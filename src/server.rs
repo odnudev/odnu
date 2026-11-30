@@ -1,8 +1,11 @@
 //! The headless core. It owns every terminal (PTY, screen, status), serves the one
-//! API, supervises restarts, and on stop ends each terminal's whole session —
-//! nothing it started is left running.
+//! API and supervises restarts. Each program runs under a holder (`hold.rs`), so
+//! terminals outlive the server: a stop writes down what each shows and hands it back
+//! to its holder, and the next server takes it over. Only `stop --kill` ends each
+//! terminal's whole session, leaving nothing it started running.
 
 use crate::agentlog;
+use crate::hold;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
@@ -14,13 +17,14 @@ use crate::supervise::{Backoff, Config, Restart};
 use crate::term::{Effect, Emulator};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -36,6 +40,8 @@ const ANSWERED_QUIET_MS: u64 = 5000;
 const ENTER_GAP: Duration = Duration::from_millis(150);
 /// An inferred turn ends once the program has printed nothing of its own for this long.
 const TURN_QUIET_MS: u64 = 2000;
+/// How long a wrapped agent the last server had may take to come back to this one.
+const WAIT_MS: u64 = 15_000;
 /// Output this soon after input or a resize is its echo or redraw, not the program's own.
 const ECHO_MS: u64 = 150;
 /// The program's own output for this long, with no pause over `STREAK_GAP_MS`, takes up
@@ -74,6 +80,13 @@ enum Life {
     },
     Restarting {
         at_ms: u64,
+    },
+    /// Its program was gone when this server started (the machine restarted, say). It
+    /// starts again on Ctrl-b r or `corral restart`.
+    Stopped,
+    /// A wrapped terminal whose wrapper hasn't come back to this server yet.
+    Waiting {
+        since_ms: u64,
     },
 }
 
@@ -587,7 +600,16 @@ struct Term {
     seen_ms: u64,
     title: String,
     input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-    master: Option<Box<dyn MasterPty + Send>>,
+    /// The terminal (its PTY's master end) while a program runs in it.
+    pty: Option<Arc<OwnedFd>>,
+    /// The holder keeping the program alive across server restarts: where it listens,
+    /// and the connection to it while this server has the terminal.
+    holder: Option<PathBuf>,
+    link: Option<std::os::unix::net::UnixStream>,
+    /// Writing here stops the reader, to hand the terminal back to its holder; `idle`
+    /// then says the reader reads no more.
+    reader_stop: Option<OwnedFd>,
+    reader_idle: Option<Arc<AtomicBool>>,
     output: broadcast::Sender<Out>,
     /// The turn ledger.
     ledger_on: bool,
@@ -603,6 +625,9 @@ struct Term {
     /// The program runs in another terminal through `corral wrap`; its connection
     /// feeds this one, and input goes back to it. No restarts, no resizing from here.
     wrapped: bool,
+    /// Its wrapper heard this server is stopping and sends nothing more to it: all it
+    /// sent before is in this terminal's screen and turns.
+    paused: bool,
     /// Brought back from a saved ledger: an earlier run's turns, with nothing running.
     restored: bool,
     /// The run this terminal's turns are saved under. A restored terminal keeps the
@@ -670,7 +695,11 @@ impl Term {
             seen_ms: now,
             title: String::new(),
             input: None,
-            master: None,
+            pty: None,
+            holder: None,
+            link: None,
+            reader_stop: None,
+            reader_idle: None,
             output: broadcast::channel(1024).0,
             ledger_on,
             turns: Vec::new(),
@@ -679,6 +708,7 @@ impl Term {
             last_head: None,
             pending_input: String::new(),
             wrapped: false,
+            paused: false,
             restored: false,
             session: None,
             agent_log: None,
@@ -694,6 +724,17 @@ impl Term {
 
     fn label(&self) -> String {
         format!("t{}", self.id)
+    }
+
+    /// What a holder hands to the next server about this terminal: enough to take it
+    /// over if nothing else remembers it.
+    fn meta(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "labels": self.labels, "parent": self.parent,
+            "restart": self.restart.as_str(), "ledger": self.ledger_on,
+            "infer_turns": self.infer_turns, "session": self.session,
+            "created_ms": self.created_ms,
+        })
     }
 
     /// Its turns are inferred now: asked for, recorded, and nothing reported.
@@ -839,6 +880,8 @@ impl Term {
         match self.life {
             Life::Exited { .. } => "exited".into(),
             Life::Restarting { .. } => "restarting".into(),
+            Life::Stopped => "stopped".into(),
+            Life::Waiting { .. } => "waiting".into(),
             Life::Running { .. } if self.active => "active".into(),
             Life::Running { .. } => "quiet".into(),
         }
@@ -850,6 +893,8 @@ impl Term {
             Life::Running { .. } => ("running", None, None, None),
             Life::Exited { code, signal, .. } => ("exited", *code, signal.clone(), None),
             Life::Restarting { at_ms } => ("restarting", None, None, Some(*at_ms)),
+            Life::Stopped => ("stopped", None, None, None),
+            Life::Waiting { .. } => ("waiting", None, None, None),
         };
         TerminalInfo {
             id: self.label(),
@@ -899,13 +944,8 @@ impl Term {
             self.last_resize_ms = now_ms();
         }
         self.emu.resize(rows, cols);
-        if let Some(m) = &self.master {
-            let _ = m.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+        if let Some(pty) = &self.pty {
+            hold::set_size(pty.as_raw_fd(), rows, cols);
         }
         let data: Arc<[u8]> = self.emu.snapshot().into();
         let _ = self.output.send(Out::Snapshot { rows, cols, data });
@@ -918,9 +958,23 @@ pub struct Core {
     seq: u64,
     events: broadcast::Sender<Event>,
     socket: PathBuf,
+    /// Where this server's holders listen.
+    held_dir: PathBuf,
     login_env: Vec<(String, String)>,
     config: Config,
     stopping: bool,
+    /// Stopping, and leaving every program running in its holder for the next server.
+    letting_go: bool,
+    /// `server.stop` asked for every terminal to end too.
+    kill_on_stop: bool,
+    /// Where the terminals are written down: the next server takes them over from their
+    /// holders, or starts them again after the machine restarted.
+    layout_path: PathBuf,
+    /// Tells every connection the server is stopping, and whether terminals stay.
+    bye: tokio::sync::watch::Sender<Option<Value>>,
+    /// Holder links being read. A stop that ends every terminal waits for each holder
+    /// to hear its program's end is recorded, so none waits for a server after.
+    links: Arc<std::sync::atomic::AtomicUsize>,
     started_ms: u64,
     rt: tokio::runtime::Handle,
     jobs: std::sync::mpsc::Sender<Job>,
@@ -1100,7 +1154,8 @@ impl Core {
         let Some(t) = self.terms.get_mut(&id) else {
             return;
         };
-        if t.generation != epoch {
+        // Only a program that runs ends, and only once.
+        if t.generation != epoch || !matches!(t.life, Life::Running { .. }) {
             return;
         }
         let ran_for = t.started.elapsed();
@@ -1110,7 +1165,10 @@ impl Core {
             at_ms: now,
         };
         t.input = None;
-        t.master = None;
+        // The reader goes on to the end of what the program printed.
+        t.pty = None;
+        t.link = None;
+        t.holder = None;
         t.active = false;
         // The program that might have carried on with its last turn is gone.
         t.resumable = None;
@@ -1145,6 +1203,28 @@ impl Core {
                 tokio::time::sleep(d).await;
                 respawn(&shared, id, epoch);
             });
+        }
+    }
+}
+
+impl Core {
+    /// A wrapped terminal's wrapper isn't coming back: the program in it got a hangup,
+    /// and its open turn ends with it.
+    fn hang_up(&mut self, id: u64) {
+        let Some(t) = self.terms.get_mut(&id) else {
+            return;
+        };
+        t.life = Life::Exited {
+            code: None,
+            signal: Some("Hangup".into()),
+            at_ms: now_ms(),
+        };
+        t.input = None;
+        t.status.on_exit_or_prompt();
+        let turns_changed = turn_hook(t, &self.jobs, id, None, true, false);
+        self.emit(id, "exited", vec![]);
+        if turns_changed {
+            self.emit(id, "updated", vec!["turns"]);
         }
     }
 }
@@ -1187,47 +1267,70 @@ fn respawn(shared: &Shared, id: u64, epoch: u64) {
     }
 }
 
+/// The environment a terminal's program gets: its own, and corral's.
+fn program_env(t: &Term, socket: &Path) -> Vec<(String, String)> {
+    const OURS: [&str; 5] = [
+        "TERM",
+        "COLORTERM",
+        "CORRAL",
+        "CORRAL_SOCKET",
+        "CORRAL_TERMINAL_ID",
+    ];
+    let mut env: Vec<(String, String)> = t
+        .spec
+        .env
+        .iter()
+        .filter(|(k, _)| !OURS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    env.push(("TERM".into(), "xterm-256color".into()));
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("CORRAL".into(), "1".into()));
+    env.push(("CORRAL_SOCKET".into(), socket.display().to_string()));
+    env.push(("CORRAL_TERMINAL_ID".into(), t.label()));
+    env
+}
+
+/// Start the terminal's program, in a holder that keeps it alive while servers come
+/// and go, and take its terminal.
 fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
     let socket = core.socket.clone();
+    let dir = core.held_dir.clone();
+    let started_ms = core.started_ms;
     let t = core
         .terms
         .get_mut(&id)
         .ok_or_else(|| anyhow!("no terminal t{id}"))?;
     let (rows, cols) = t.emu.size();
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| anyhow!("openpty: {e}"))?;
-    let mut cmd = CommandBuilder::new(&t.spec.argv[0]);
-    cmd.args(&t.spec.argv[1..]);
-    cmd.cwd(&t.spec.cwd);
-    cmd.env_clear();
-    for (k, v) in &t.spec.env {
-        cmd.env(k, v);
-    }
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    cmd.env("CORRAL", "1");
-    cmd.env("CORRAL_SOCKET", &socket);
-    cmd.env("CORRAL_TERMINAL_ID", t.label());
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| anyhow!("{}: {e}", t.spec.argv[0]))?;
-    drop(pair.slave);
-    let pid = child.process_id().unwrap_or(0);
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| anyhow!("pty reader: {e}"))?;
-    let mut writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| anyhow!("pty writer: {e}"))?;
+    t.session = Some(session_key(t, started_ms));
+    let spec = hold::Spec {
+        argv: t.spec.argv.clone(),
+        cwd: t.spec.cwd.clone(),
+        env: program_env(t, &socket),
+        rows,
+        cols,
+        socket: dir.join(format!("t{id}.{}.sock", now_ms())),
+        meta: t.meta(),
+    };
+    hold::start(&spec)?;
+    let held = hold::attach(&spec.socket)?;
+    t.holder = Some(spec.socket.clone());
+    take_held(shared, core, id, held)?;
+    core.save_layout();
+    Ok(())
+}
+
+/// Make a program in its holder's terminal this terminal's: read its output, pass it
+/// input, and hear from the holder when it ends. Output that came while no server was
+/// there goes first, then its end if it ended meanwhile.
+fn take_held(shared: &Shared, core: &mut Core, id: u64, held: hold::Held) -> Result<()> {
+    let t = core
+        .terms
+        .get_mut(&id)
+        .ok_or_else(|| anyhow!("no terminal t{id}"))?;
+    let pty = Arc::new(held.pty);
+    let reader = std::fs::File::from(pty.try_clone()?);
+    let mut writer = std::fs::File::from(pty.try_clone()?);
     t.generation += 1;
     let epoch = t.generation;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -1240,46 +1343,131 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
                 }
             }
         })?;
-    let s = shared.clone();
+    let (stop_rd, stop_wr) = hold::pipe()?;
+    let idle = Arc::new(AtomicBool::new(false));
+    let (s, i) = (shared.clone(), idle.clone());
     std::thread::Builder::new()
         .name(format!("t{id}-out"))
-        .spawn(move || reader_loop(s, id, epoch, reader))?;
-    let s = shared.clone();
+        .spawn(move || reader_loop(s, id, epoch, reader, stop_rd, i))?;
+    let link = held.link.handle();
+    let (s, i) = (shared.clone(), idle.clone());
+    let ended_before = held.exited.is_some();
+    let from_holder = held.link;
+    let links = core.links.clone();
+    links.fetch_add(1, Ordering::SeqCst);
     std::thread::Builder::new()
-        .name(format!("t{id}-wait"))
-        .spawn(move || waiter(s, id, epoch, child))?;
-    t.master = Some(pair.master);
+        .name(format!("t{id}-hold"))
+        .spawn(move || {
+            link_loop(s, id, epoch, from_holder, i, ended_before);
+            links.fetch_sub(1, Ordering::SeqCst);
+        })?;
+    let t = core.terms.get_mut(&id).unwrap();
+    t.pty = Some(pty);
+    t.link = link;
     t.input = Some(tx);
-    t.life = Life::Running { pid };
-    t.started = Instant::now();
-    t.started_ms = now_ms();
+    t.reader_stop = Some(stop_wr);
+    t.reader_idle = Some(idle);
+    t.life = Life::Running { pid: held.pid };
+    // When the program started, even if that was under another server: its first
+    // turn's calls count from then.
+    let now = now_ms();
+    let started_ms = if held.started_ms > 0 && held.started_ms <= now {
+        held.started_ms
+    } else {
+        now
+    };
+    t.started = Instant::now()
+        .checked_sub(Duration::from_millis(now - started_ms))
+        .unwrap_or_else(Instant::now);
+    t.started_ms = started_ms;
     t.stop_requested = false;
     t.active = false;
+    if !held.output.is_empty() {
+        core.on_output(id, epoch, &held.output);
+    }
+    if let Some(exit) = held.exited {
+        core.on_exit(shared, id, epoch, exit.code, exit.signal);
+    }
     Ok(())
 }
 
-fn reader_loop(shared: Shared, id: u64, epoch: u64, mut reader: Box<dyn Read + Send>) {
+/// Read the program's output until its terminal closes, or until `stop` is written
+/// (the terminal goes back to its holder, which reads on from where this left off).
+fn reader_loop(
+    shared: Shared,
+    id: u64,
+    epoch: u64,
+    mut pty: std::fs::File,
+    stop: OwnedFd,
+    idle: Arc<AtomicBool>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => lock(&shared).on_output(id, epoch, &buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        let mut fds = [
+            libc::pollfd {
+                fd: pty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        // Stopping wins: what is left stays in the terminal for the holder.
+        if fds[1].revents != 0 {
+            break;
+        }
+        if fds[0].revents != 0 {
+            match pty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => lock(&shared).on_output(id, epoch, &buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
     }
+    idle.store(true, Ordering::SeqCst);
 }
 
-fn waiter(shared: Shared, id: u64, epoch: u64, mut child: Box<dyn Child + Send + Sync>) {
-    let (code, signal) = match child.wait() {
-        Ok(s) => match s.signal() {
-            Some(sig) => (None, Some(sig.to_string())),
-            None => (Some(s.exit_code() as i32), None),
-        },
-        Err(_) => (None, None),
-    };
-    let mut core = lock(&shared);
-    core.on_exit(&shared, id, epoch, code, signal);
+/// Hear from the holder how the program ended, and let it go once that's recorded. A
+/// link that closes without a word means the holder is gone (or this server let the
+/// terminal go): the program then ends when its terminal closes.
+fn link_loop(
+    shared: Shared,
+    id: u64,
+    epoch: u64,
+    mut link: hold::Link,
+    idle: Arc<AtomicBool>,
+    ended_before: bool,
+) {
+    if ended_before {
+        link.done();
+        return;
+    }
+    while let Some(msg) = link.next() {
+        if msg.get("exited").is_some_and(|e| e.is_object()) {
+            let exit: hold::Exit =
+                serde_json::from_value(msg["exited"].clone()).unwrap_or_default();
+            lock(&shared).on_exit(&shared, id, epoch, exit.code, exit.signal);
+            link.done();
+            return;
+        }
+    }
+    if lock(&shared).letting_go {
+        return;
+    }
+    while !idle.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    lock(&shared).on_exit(&shared, id, epoch, None, None);
 }
 
 /// Every process in the terminal's session (Linux), so background jobs and
@@ -1383,7 +1571,9 @@ fn kill_term(core: &mut Core, id: u64) {
             };
             core.emit(id, "updated", vec!["life"]);
         }
-        Life::Exited { .. } => {}
+        // A wrapped terminal waiting for its wrapper: it isn't coming back after all.
+        Life::Waiting { .. } => core.hang_up(id),
+        Life::Exited { .. } | Life::Stopped => {}
     }
 }
 
@@ -1547,7 +1737,7 @@ fn check_text(
 
 /// The condition a waiter is waiting for, if it holds now.
 fn wait_verdict(t: &Term, p: &WaitParams, now: u64) -> Option<&'static str> {
-    let exited = matches!(t.life, Life::Exited { .. });
+    let exited = matches!(t.life, Life::Exited { .. } | Life::Stopped);
     match p.until.as_deref().unwrap_or("settled") {
         "exit" => exited.then_some("exit"),
         "attention" => t.attention().is_some().then_some("attention"),
@@ -1616,13 +1806,21 @@ async fn dispatch(
             }))
         }
         "server.stop" => {
-            let _ = conn.out.send(proto::ok(&id_value, json!({"stopping": true}))).await;
+            let kill = p["kill"].as_bool().unwrap_or(false);
+            let running = {
+                let mut core = lock(shared);
+                core.kill_on_stop = kill;
+                core.terms.values().filter(|t| t.pid().is_some()).count()
+            };
+            let reply = json!({"stopping": true, "running": running, "terminals": if kill { "ended" } else { "kept" }});
+            let _ = conn.out.send(proto::ok(&id_value, reply)).await;
             shutdown.notify_one();
             return None;
         }
         "terminal.run" => run(shared, p),
         "wrap.open" => wrap_open(shared, conn, p),
-        "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit" => {
+        "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit"
+        | "wrap.pause" => {
             wrap_feed(shared, conn, &req.method, p)
         }
         "terminal.list" => params::<FilterParams>(p).map(|f| {
@@ -1783,7 +1981,8 @@ async fn dispatch(
                     kill_term(&mut core, id);
                     core.terms.get_mut(&id).unwrap().pending_restart = true;
                 }
-                Life::Exited { .. } | Life::Restarting { .. } => {
+                Life::Waiting { .. } => {}
+                Life::Exited { .. } | Life::Restarting { .. } | Life::Stopped => {
                     t.stop_requested = false;
                     t.life = Life::Restarting { at_ms: now_ms() };
                     let epoch = t.generation;
@@ -1805,6 +2004,7 @@ async fn dispatch(
             }
             core.emit(id, "removed", vec![]);
             let t = core.terms.remove(&id).unwrap();
+            core.save_layout();
             Ok(json!(t.info()))
         }),
         "terminal.rename" => params::<RenameParams>(p).and_then(|q| {
@@ -1816,6 +2016,7 @@ async fn dispatch(
             let name = core.unique_name(q.name.trim());
             core.terms.get_mut(&id).unwrap().name = name;
             core.emit(id, "updated", vec!["name"]);
+            core.save_layout();
             Ok(json!(core.terms[&id].info()))
         }),
         "terminal.label" => params::<LabelParams>(p).and_then(|q| {
@@ -1827,6 +2028,7 @@ async fn dispatch(
             }
             t.labels.extend(q.set.clone());
             core.emit(id, "updated", vec!["labels"]);
+            core.save_layout();
             Ok(json!(core.terms[&id].info()))
         }),
         "turns.list" => params::<TurnsParams>(p).and_then(|q| {
@@ -2049,6 +2251,40 @@ struct WrapOpenParams {
     cols: Option<u16>,
     ledger: Option<bool>,
     infer_turns: Option<bool>,
+    /// A wrapper coming back after a server restart: the terminal it had, and the run
+    /// it was (its turns are saved under it).
+    resume: Option<String>,
+    session: Option<String>,
+}
+
+/// Input for a wrapped program (corral send, keys, the TUI) goes back down the
+/// wrapper's connection.
+fn wrap_input(
+    conn: &Conn,
+    label: String,
+) -> std::result::Result<std::sync::mpsc::Sender<Vec<u8>>, (i64, String)> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let out = conn.out.clone();
+    std::thread::Builder::new()
+        .name(format!("{label}-wrap-in"))
+        .spawn(move || {
+            while let Ok(buf) = rx.recv() {
+                let line = json!({"jsonrpc": "2.0", "method": "wrap.input", "params": {"id": label, "data": b64().encode(&buf)}}).to_string();
+                if out.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| (code::SPAWN, e.to_string()))?;
+    Ok(tx)
+}
+
+/// A wrapped terminal's info, with the run it is (for the wrapper to come back with).
+fn wrap_info(core: &Core, id: u64) -> Value {
+    let t = &core.terms[&id];
+    let mut v = json!(t.info());
+    v["session"] = json!(session_key(t, core.started_ms));
+    v
 }
 
 /// `corral wrap` registers a terminal whose program runs in another terminal (tmux,
@@ -2070,6 +2306,35 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     if core.stopping {
         return Err((code::STOPPING, "the server is stopping".into()));
     }
+    let size = (
+        q.rows.unwrap_or(24).clamp(2, 1000),
+        q.cols.unwrap_or(80).clamp(2, 1000),
+    );
+    // Back after a server restart: the same terminal, its turns, and its open turn.
+    let back = q.resume.as_deref().and_then(|k| core.find(k)).filter(|id| {
+        core.terms.get(id).is_some_and(|t| {
+            t.wrapped
+                && !t.restored
+                && q.session.is_some()
+                && t.session == q.session
+                && !matches!(t.life, Life::Running { .. })
+        })
+    });
+    if let Some(id) = back {
+        let tx = wrap_input(conn, format!("t{id}"))?;
+        let t = core.terms.get_mut(&id).unwrap();
+        t.input = Some(tx);
+        t.paused = false;
+        t.generation += 1;
+        t.life = Life::Running { pid: 0 };
+        t.started = Instant::now();
+        t.started_ms = now_ms();
+        t.resize(size.0, size.1);
+        conn.wrapped.push(id);
+        core.emit(id, "updated", vec!["life"]);
+        core.save_layout();
+        return Ok(wrap_info(&core, id));
+    }
     let id = core.next_id;
     core.next_id += 1;
     let base = q.name.clone().unwrap_or_else(|| {
@@ -2079,10 +2344,6 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
             .unwrap_or_else(|| "wrapped".into())
     });
     let name = core.unique_name(&base);
-    let size = (
-        q.rows.unwrap_or(24).clamp(2, 1000),
-        q.cols.unwrap_or(80).clamp(2, 1000),
-    );
     let infer_turns = q.infer_turns.unwrap_or_else(|| infers_by_default(&q.argv));
     let spec = Spec {
         argv: q.argv,
@@ -2099,21 +2360,8 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
         size,
         q.ledger.unwrap_or(true),
     );
-    // Input for the program (corral send, keys, the TUI) goes back down this connection.
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let out = conn.out.clone();
-    let label = t.label();
-    std::thread::Builder::new()
-        .name(format!("{label}-wrap-in"))
-        .spawn(move || {
-            while let Ok(buf) = rx.recv() {
-                let line = json!({"jsonrpc": "2.0", "method": "wrap.input", "params": {"id": label, "data": b64().encode(&buf)}}).to_string();
-                if out.blocking_send(line).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| (code::SPAWN, e.to_string()))?;
+    let tx = wrap_input(conn, t.label())?;
+    t.session = Some(session_key(&t, core.started_ms));
     t.wrapped = true;
     t.infer_turns = infer_turns;
     t.input = Some(tx);
@@ -2123,7 +2371,8 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     core.terms.insert(id, t);
     conn.wrapped.push(id);
     core.emit(id, "created", vec![]);
-    Ok(json!(core.terms[&id].info()))
+    core.save_layout();
+    Ok(wrap_info(&core, id))
 }
 
 #[derive(Deserialize, Default)]
@@ -2186,6 +2435,10 @@ fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply 
         "wrap.exit" => {
             core.on_exit(shared, id, epoch, q.code, q.signal.clone());
             conn.wrapped.retain(|w| *w != id);
+        }
+        // This server is stopping: the wrapper keeps the rest for the next one.
+        "wrap.pause" => {
+            core.terms.get_mut(&id).unwrap().paused = true;
         }
         _ => return Err((code::NO_METHOD, format!("unknown method {method}"))),
     }
@@ -2458,7 +2711,24 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
         wrapped: Vec::new(),
     };
     let mut lines = BufReader::new(rd).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut bye = lock(&shared).bye.subscribe();
+    let mut said_bye = false;
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                _ => break,
+            },
+            changed = bye.changed(), if !said_bye => {
+                said_bye = true;
+                let note = if changed.is_ok() { bye.borrow().clone() } else { None };
+                if let Some(params) = note {
+                    let line = json!({"jsonrpc": "2.0", "method": "server.stopping", "params": params});
+                    let _ = conn.out.send(line.to_string()).await;
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -2497,6 +2767,10 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
     // with it: the program got a hangup.
     if !conn.wrapped.is_empty() {
         let mut core = lock(&shared);
+        // Handed on to the next server: the wrapper comes back to it.
+        if core.letting_go {
+            conn.wrapped.clear();
+        }
         for id in conn.wrapped.drain(..) {
             if let Some(epoch) = core
                 .terms
@@ -2813,6 +3087,13 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
         let mut closed = false;
         for (session, mut records) in runs {
             records.sort_by_key(|r| r.n);
+            // A run whose program still runs (taken over from its holder, or a wrapped
+            // agent expected back): its open turn goes on.
+            let live = lock(shared).terms.values().any(|t| {
+                !t.restored
+                    && t.session.as_deref() == Some(session.as_str())
+                    && matches!(t.life, Life::Running { .. } | Life::Waiting { .. })
+            });
             // Numbered from 1 again: turns dropped from the ledger leave no gaps.
             let mut turns: Vec<Turn> = records.iter().zip(1..).map(|(r, n)| r.turn(n)).collect();
             // Where each turn's window of calls starts: where the one before it ended.
@@ -2820,9 +3101,37 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
                 .chain(turns.iter().map(|tr| tr.ended_ms.unwrap_or(tr.started_ms)))
                 .collect();
             for (tr, from) in turns.iter_mut().zip(froms) {
-                if tr.ended_ms.is_none() {
+                if tr.ended_ms.is_none() && !live {
                     close_stopped_turn(tr, from, &repo, scratch);
                     closed = true;
+                } else if tr.ended_ms.is_some() && tr.review == Review::Open {
+                    finish_unsnapped_turn(tr, from, &repo, scratch);
+                    closed = true;
+                }
+            }
+            // The last server's terminal, back in the layout: its turns go there.
+            {
+                let mut core = lock(shared);
+                if let Some(t) = core
+                    .terms
+                    .values_mut()
+                    .find(|t| !t.restored && t.session.as_deref() == Some(session.as_str()))
+                {
+                    t.open_turn = if live {
+                        turns.iter().rposition(|tr| tr.ended_ms.is_none())
+                    } else {
+                        None
+                    };
+                    if let Some(i) = t.open_turn {
+                        t.agent_log = turns[i].log.clone();
+                    }
+                    t.last_head = turns
+                        .iter()
+                        .rev()
+                        .find_map(|x| x.head.clone())
+                        .map(|h| (root.clone(), h));
+                    t.turns = turns;
+                    continue;
                 }
             }
             let last = records.last().expect("a run has turns");
@@ -2891,6 +3200,40 @@ fn close_stopped_turn(tr: &mut Turn, from_ms: u64, repo: &ledger::Repo, scratch:
         Err(e) => {
             tr.error = Some(format!(
                 "the server stopped during this turn, and a snapshot failed: {e:#}"
+            ))
+        }
+    }
+}
+
+/// A turn that ended just before its server died, before its end snapshot: it keeps
+/// its end, and is diffed to the files as they are now.
+fn finish_unsnapped_turn(tr: &mut Turn, from_ms: u64, repo: &ledger::Repo, scratch: &Path) {
+    let end = tr.ended_ms.unwrap_or_else(now_ms);
+    tr.review = Review::Empty;
+    if let Some(log) = &tr.log {
+        (tr.ran, tr.ran_more) =
+            agentlog::Logs::default().ran(log, from_ms, tr.started_ms, end, Some(&repo.root));
+    }
+    let Some(base) = tr.base.clone() else {
+        return;
+    };
+    match ledger::snapshot(repo, scratch).and_then(|s| {
+        let files = ledger::diff_files(repo, &base, &s.tree)?;
+        Ok((s, files))
+    }) {
+        Ok((s, files)) => {
+            tr.error = Some(
+                "the server stopped before this turn's end snapshot; it is diffed to the files as they were when it started again".into(),
+            );
+            if !files.is_empty() {
+                tr.review = Review::Unreviewed;
+            }
+            tr.head = Some(s.tree);
+            tr.files = files;
+        }
+        Err(e) => {
+            tr.error = Some(format!(
+                "the server stopped before this turn's end snapshot, and a snapshot failed: {e:#}"
             ))
         }
     }
@@ -3110,6 +3453,11 @@ fn ledger_worker(
                 pid,
             } => {
                 let repo = resolve(&cwd);
+                // The turn's end is saved before its end snapshot is taken, so a server
+                // that dies in between never brings it back as still open.
+                if let Some(r) = &repo {
+                    save_ledger(&shared, r, &mut known);
+                }
                 let (base, fallback, log, window, name, others) = {
                     let core = lock(&shared);
                     let Some(t) = core.terms.get(&term) else {
@@ -3477,11 +3825,371 @@ fn review_turn(
     }
 }
 
+/// A terminal as the layout file keeps it: enough for the next server to take it over
+/// from its holder, or to start it again after the machine restarted.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Placed {
+    id: u64,
+    name: String,
+    argv: Vec<String>,
+    cwd: PathBuf,
+    labels: BTreeMap<String, String>,
+    parent: Option<String>,
+    restart: String,
+    ledger: bool,
+    infer_turns: bool,
+    session: Option<String>,
+    rows: u16,
+    cols: u16,
+    created_ms: u64,
+    wrapped: bool,
+    holder: Option<PathBuf>,
+    /// Only with `restore_env = "saved"` in the config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<Vec<(String, String)>>,
+}
+
+/// What a terminal takes to the next server besides its program: its screen, status
+/// and what needs you. Written by a server that stops and leaves its terminals running.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Kept {
+    screen: crate::term::Carried,
+    status: status::Saved,
+    title: String,
+    notice: Option<NoticeInfo>,
+    seen_ms: u64,
+    bell: bool,
+    pending_input: String,
+    restarts: u32,
+}
+
+impl Kept {
+    /// What the last server left for terminal `id`, if anything (read once).
+    fn take(dir: &Path, id: u64) -> Option<Kept> {
+        let path = dir.join(format!("t{id}.kept.json"));
+        let kept = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let _ = std::fs::remove_file(&path);
+        kept
+    }
+
+    fn apply(self, t: &mut Term) {
+        t.emu = Emulator::restored(&self.screen);
+        t.status = Table::restored(self.status);
+        t.title = self.title;
+        t.notice = self.notice;
+        t.seen_ms = self.seen_ms;
+        t.bell = self.bell;
+        t.pending_input = self.pending_input;
+        t.restarts = self.restarts;
+    }
+}
+
+/// Write a file only its owner can read, all at once.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        paths::ensure_private_dir(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?
+        .write_all(bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn read_layout(path: &Path) -> Vec<Placed> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v["terminals"].clone()).ok())
+        .unwrap_or_default()
+}
+
+impl Core {
+    /// Write every terminal down (not the ledger's earlier runs), for the next server.
+    fn save_layout(&self) {
+        let saved_env = self.config.restore_env.as_deref() == Some("saved");
+        // A wrapped agent only while it runs (or is expected back): one that ended
+        // can't be started from here, and its turns come back with the ledger.
+        let terms: Vec<Placed> = self
+            .terms
+            .values()
+            .filter(|t| {
+                !t.restored
+                    && (!t.wrapped || matches!(t.life, Life::Running { .. } | Life::Waiting { .. }))
+            })
+            .map(|t| {
+                let (rows, cols) = t.emu.size();
+                Placed {
+                    id: t.id,
+                    name: t.name.clone(),
+                    argv: t.spec.argv.clone(),
+                    cwd: t.spec.cwd.clone(),
+                    labels: t.labels.clone(),
+                    parent: t.parent.clone(),
+                    restart: t.restart.as_str().into(),
+                    ledger: t.ledger_on,
+                    infer_turns: t.infer_turns,
+                    session: Some(session_key(t, self.started_ms)),
+                    rows,
+                    cols,
+                    created_ms: t.created_ms,
+                    wrapped: t.wrapped,
+                    holder: t.holder.clone(),
+                    env: (saved_env && !t.wrapped).then(|| t.spec.env.clone()),
+                }
+            })
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&json!({ "terminals": terms })).unwrap_or_default();
+        if let Err(e) = write_private(&self.layout_path, &bytes) {
+            eprintln!("layout {}: {e}", self.layout_path.display());
+        }
+    }
+}
+
+/// Stop reading every terminal, write down what each shows, and hand each back to its
+/// holder, which keeps the program running and reads on from where this server
+/// stopped. Returns how many were handed back.
+async fn let_go(shared: &Shared) -> usize {
+    let idle: Vec<Arc<AtomicBool>> = {
+        let mut core = lock(shared);
+        core.stopping = true;
+        core.letting_go = true;
+        core.terms
+            .values()
+            .filter_map(|t| {
+                let stop = t.reader_stop.as_ref()?;
+                unsafe { libc::write(stop.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
+                t.reader_idle.clone()
+            })
+            .collect()
+    };
+    // Each reader stopped, and each wrapper paused, so what each terminal shows is all
+    // this server will ever get of it.
+    for _ in 0..80 {
+        let paused = lock(shared)
+            .terms
+            .values()
+            .filter(|t| t.wrapped && matches!(t.life, Life::Running { .. }))
+            .all(|t| t.paused);
+        if paused && idle.iter().all(|i| i.load(Ordering::SeqCst)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut core = lock(shared);
+    let dir = core.held_dir.clone();
+    let mut n = 0;
+    for t in core.terms.values_mut() {
+        if (t.holder.is_none() && !t.wrapped) || !matches!(t.life, Life::Running { .. }) {
+            continue;
+        }
+        let kept = Kept {
+            screen: t.emu.carry(),
+            status: t.status.save(),
+            title: t.title.clone(),
+            notice: t.notice.clone(),
+            seen_ms: t.seen_ms,
+            bell: t.bell,
+            pending_input: t.pending_input.clone(),
+            restarts: t.restarts,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&kept) {
+            let _ = write_private(&dir.join(format!("t{}.kept.json", t.id)), &bytes);
+        }
+        if let Some(link) = t.link.take() {
+            let _ = link.shutdown(std::net::Shutdown::Both);
+        }
+        n += 1;
+    }
+    core.save_layout();
+    n
+}
+
+/// The last server's terminals. A program still running in its holder is taken over
+/// (finished in `finish_adoption`, once the ledger's turns are back); one whose holder
+/// is gone (the machine restarted) comes back stopped. Holders nobody wrote down (a
+/// server that crashed before it could) say what they hold themselves.
+fn adopt(shared: &Shared) -> Vec<(u64, hold::Held)> {
+    let mut core = lock(shared);
+    let now = now_ms();
+    let mut pending = Vec::new();
+    let mut listed = HashSet::new();
+    for p in read_layout(&core.layout_path) {
+        if p.id == 0 || p.argv.is_empty() || core.terms.contains_key(&p.id) {
+            continue;
+        }
+        let env = p.env.clone().unwrap_or_else(|| core.login_env.clone());
+        let mut t = Term::new(
+            p.id,
+            p.name.clone(),
+            Spec {
+                argv: p.argv.clone(),
+                cwd: p.cwd.clone(),
+                env,
+            },
+            p.labels.clone(),
+            p.parent.clone(),
+            Restart::parse(&p.restart).unwrap_or_default(),
+            (p.rows.max(2), p.cols.max(2)),
+            p.ledger,
+        );
+        t.infer_turns = p.infer_turns;
+        t.session = p.session.clone();
+        t.created_ms = p.created_ms;
+        t.wrapped = p.wrapped;
+        if let Some(h) = &p.holder {
+            listed.insert(h.clone());
+        }
+        if p.wrapped {
+            t.life = Life::Waiting { since_ms: now };
+            if let Some(k) = Kept::take(&core.held_dir, p.id) {
+                k.apply(&mut t);
+            }
+        } else if let Some(held) = p
+            .holder
+            .as_deref()
+            .and_then(|h| hold::attach(h).inspect_err(|e| forget_holder(h, e)).ok())
+        {
+            // Its own environment, from its holder's memory: never on disk.
+            t.spec.env = held.spec.env.clone();
+            t.holder = p.holder.clone();
+            t.life = Life::Running { pid: held.pid };
+            pending.push((p.id, held));
+        } else {
+            t.life = Life::Stopped;
+        }
+        core.next_id = core.next_id.max(p.id + 1);
+        core.terms.insert(p.id, t);
+    }
+    let dir = core.held_dir.clone();
+    let orphans: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "sock") && !listed.contains(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    for path in orphans {
+        let held = match hold::attach(&path) {
+            Ok(held) => held,
+            Err(e) => {
+                forget_holder(&path, &e);
+                continue;
+            }
+        };
+        let m = &held.spec.meta;
+        let wanted = m["id"].as_u64().unwrap_or(0);
+        let id = if wanted > 0 && !core.terms.contains_key(&wanted) {
+            wanted
+        } else {
+            core.next_id
+        };
+        let base = m["name"].as_str().unwrap_or("term").to_string();
+        let name = core.unique_name(&base);
+        let mut t = Term::new(
+            id,
+            name,
+            Spec {
+                argv: held.spec.argv.clone(),
+                cwd: held.spec.cwd.clone(),
+                env: held.spec.env.clone(),
+            },
+            serde_json::from_value(m["labels"].clone()).unwrap_or_default(),
+            m["parent"].as_str().map(String::from),
+            Restart::parse(m["restart"].as_str().unwrap_or("never")).unwrap_or_default(),
+            (held.spec.rows.max(2), held.spec.cols.max(2)),
+            m["ledger"].as_bool().unwrap_or(true),
+        );
+        t.infer_turns = m["infer_turns"].as_bool().unwrap_or(false);
+        t.session = m["session"].as_str().map(String::from);
+        t.holder = Some(path.clone());
+        t.life = Life::Running { pid: held.pid };
+        core.next_id = core.next_id.max(id + 1);
+        core.terms.insert(id, t);
+        pending.push((id, held));
+    }
+    pending
+}
+
+/// A holder that couldn't be taken over: its socket file goes only if the holder is
+/// gone. One that answered (busy, or speaking another version) still runs a program.
+fn forget_holder(socket: &Path, e: &anyhow::Error) {
+    if e.downcast_ref::<hold::Gone>().is_some() {
+        let _ = std::fs::remove_file(socket);
+    } else {
+        eprintln!("{}: {e:#}", socket.display());
+    }
+}
+
+/// Take over the programs `adopt` found running, now that their turns are back: each
+/// shows what it showed when the last server stopped, then what it printed since. One
+/// that comes with nothing carried over (the last server crashed) is asked to draw
+/// itself again. Terminals set to restart always start again.
+fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>) {
+    let mut core = lock(shared);
+    let dir = core.held_dir.clone();
+    for (id, held) in pending {
+        let kept = Kept::take(&dir, id);
+        let Some(t) = core.terms.get_mut(&id) else {
+            continue;
+        };
+        let carried = match kept {
+            // Unless the holder had to drop output since: what it kept starts somewhere
+            // in the middle, and the program's next redraw is the better start.
+            Some(k) if held.dropped == 0 => {
+                k.apply(t);
+                true
+            }
+            _ => false,
+        };
+        let (rows, cols) = t.emu.size();
+        if !carried {
+            hold::set_size(held.pty.as_raw_fd(), rows, cols.saturating_sub(1).max(2));
+        }
+        hold::set_size(held.pty.as_raw_fd(), rows, cols);
+        if let Err(e) = take_held(shared, &mut core, id, held) {
+            eprintln!("t{id}: taking it over: {e:#}");
+        }
+    }
+    let again: Vec<u64> = core
+        .terms
+        .values()
+        .filter(|t| matches!(t.life, Life::Stopped) && t.restart == Restart::Always)
+        .map(|t| t.id)
+        .collect();
+    for id in again {
+        match spawn_term(shared, &mut core, id) {
+            Ok(()) => eprintln!("t{id} started again"),
+            Err(e) => eprintln!("t{id}: starting again: {e:#}"),
+        }
+    }
+    core.save_layout();
+}
+
 fn start_services(shared: &Shared) {
     let services = lock(shared).config.services.clone();
     for svc in services {
         if svc.argv.is_empty() {
             eprintln!("service {:?}: argv is empty, skipped", svc.name);
+            continue;
+        }
+        // Taken over from the last server, or brought back after a restart of the machine.
+        let have = lock(shared).terms.values().any(|t| {
+            !t.restored
+                && t.name == svc.name
+                && t.labels.get("role").map(String::as_str) == Some("service")
+        });
+        if have {
             continue;
         }
         let mut env: BTreeMap<String, String> = lock(shared).login_env.iter().cloned().collect();
@@ -3499,10 +4207,46 @@ fn start_services(shared: &Shared) {
     }
 }
 
+/// One server per socket. The lock is held for as long as the server runs and is let go
+/// however it ends, a crash included, so only the one server allowed to replace a dead
+/// one ever clears its socket away. A server started while the last one is still
+/// stopping (letting its terminals go) waits for it; one started while another listens
+/// leaves at once.
+async fn take_lock(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = socket.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
+            return Err(e).with_context(|| format!("lock {}", path.display()));
+        }
+        if UnixStream::connect(socket).await.is_ok() {
+            anyhow::bail!("a server is already listening on {}", socket.display());
+        }
+        if Instant::now() > until {
+            anyhow::bail!("another server still holds {}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Run the server in the foreground until `server.stop` or SIGTERM/SIGINT.
 pub async fn run_server(socket: PathBuf) -> Result<()> {
     let dir = socket.parent().context("socket path has no parent")?;
     paths::ensure_private_dir(dir)?;
+    let _lock = take_lock(&socket).await?;
     if socket.exists() {
         if UnixStream::connect(&socket).await.is_ok() {
             anyhow::bail!("a server is already listening on {}", socket.display());
@@ -3524,6 +4268,13 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     } else {
         tokio::task::spawn_blocking(crate::supervise::login_env).await?
     };
+    // Holders listen here, one per running program.
+    let stem = socket
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "default".into());
+    let held_dir = dir.join(format!("{stem}.held"));
+    paths::ensure_private_dir(&held_dir)?;
     let (events, _) = broadcast::channel(4096);
     let (jobs, jobs_rx) = std::sync::mpsc::channel::<Job>();
     let shared: Shared = Arc::new(Mutex::new(Core {
@@ -3532,20 +4283,35 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         seq: 0,
         events,
         socket: socket.clone(),
+        held_dir: held_dir.clone(),
         login_env,
         config,
         stopping: false,
+        letting_go: false,
+        kill_on_stop: false,
+        layout_path: paths::state_dir().join(format!("{stem}.layout.json")),
+        bye: tokio::sync::watch::channel(None).0,
+        links: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_ms: now_ms(),
         rt: tokio::runtime::Handle::current(),
         jobs,
     }));
     let worker = shared.clone();
     let scratch = dir.to_path_buf();
-    // Earlier runs' turns come back before the first request is answered.
+    // The last server's terminals come back first, then earlier runs' turns (into those
+    // terminals where they belong), all before the first request is answered.
+    let pending = {
+        let shared = shared.clone();
+        tokio::task::spawn_blocking(move || adopt(&shared)).await?
+    };
     let known = {
         let (shared, scratch) = (shared.clone(), scratch.clone());
         tokio::task::spawn_blocking(move || restore_ledgers(&shared, &scratch)).await?
     };
+    {
+        let shared = shared.clone();
+        tokio::task::spawn_blocking(move || finish_adoption(&shared, pending)).await?;
+    }
     std::thread::Builder::new()
         .name("ledger".into())
         .spawn(move || ledger_worker(worker, jobs_rx, scratch, known))?;
@@ -3611,6 +4377,16 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             for id in ended {
                 core.emit(id, "updated", vec!["turns"]);
             }
+            // A wrapped agent the last server had, whose wrapper hasn't come back.
+            let gone: Vec<u64> = core
+                .terms
+                .values()
+                .filter(|t| matches!(t.life, Life::Waiting { since_ms } if now.saturating_sub(since_ms) >= WAIT_MS))
+                .map(|t| t.id)
+                .collect();
+            for id in gone {
+                core.hang_up(id);
+            }
         }
     });
 
@@ -3630,25 +4406,55 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             _ = hup.recv() => {} // detached: a closing terminal must not stop us
         }
     }
-    let leaders: Vec<u32> = {
+    // Every client hears whether the terminals stay: wrappers and the TUI come back to
+    // the next server, or don't. Marked first, under the same lock: a wrapper that
+    // pauses and goes away at once is expected back, not hung up.
+    let kill = {
         let mut core = lock(&shared);
+        let kill = core.kill_on_stop;
         core.stopping = true;
-        core.terms
-            .values_mut()
-            .filter_map(|t| {
-                t.stop_requested = true;
-                t.pid()
-            })
-            .collect()
+        core.letting_go = !kill;
+        let _ = core.bye.send(Some(
+            json!({ "terminals": if kill { "ended" } else { "kept" } }),
+        ));
+        kill
     };
-    eprintln!("stopping {} running terminal(s)", leaders.len());
-    end_sessions(leaders).await;
+    if kill {
+        let leaders: Vec<u32> = {
+            let mut core = lock(&shared);
+            core.stopping = true;
+            core.terms
+                .values_mut()
+                .filter_map(|t| {
+                    t.stop_requested = true;
+                    t.pid()
+                })
+                .collect()
+        };
+        eprintln!("stopping {} running terminal(s)", leaders.len());
+        end_sessions(leaders).await;
+        // Each holder hears its program end, and waits until that's recorded.
+        let links = lock(&shared).links.clone();
+        for _ in 0..60 {
+            if links.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_file(&lock(&shared).layout_path);
+    } else {
+        let n = let_go(&shared).await;
+        eprintln!("left {n} terminal(s) running for the next server");
+    }
     // Let the ledger finish what is queued, so what changed just now is saved. A turn
-    // still open is closed when the server starts again.
+    // still open stays open for the next server, or is closed when it starts and
+    // finds its terminal gone.
     let (tx, rx) = tokio::sync::oneshot::channel();
     if lock(&shared).jobs.send(Job::Flush { reply: tx }).is_ok() {
         let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
     }
+    // The stopping notes are on their way to the clients.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_file(&socket);
     eprintln!("stopped");
     Ok(())

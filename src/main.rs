@@ -1,6 +1,7 @@
 mod agentlog;
 mod cli;
 mod client;
+mod hold;
 mod ledger;
 mod paths;
 mod proto;
@@ -270,6 +271,10 @@ pub enum Cmd {
     Connect,
     #[command(name = "__print-env", hide = true)]
     PrintEnv,
+    /// Keep one terminal's program alive while servers come and go (started by the
+    /// server, with the program's spec on stdin).
+    #[command(name = "__hold", hide = true)]
+    Hold,
 }
 
 #[derive(Subcommand)]
@@ -278,8 +283,13 @@ pub enum ServerCmd {
     Run,
     /// Start in the background if not running.
     Start,
-    /// Stop the server and everything it runs.
-    Stop,
+    /// Stop the server. Its terminals keep running, and the next server (started by
+    /// any corral command) takes them over.
+    Stop {
+        /// End every terminal too.
+        #[arg(long)]
+        kill: bool,
+    },
     Status,
 }
 
@@ -296,6 +306,9 @@ fn main() {
     }) = &cli.cmd
     {
         std::process::exit(cli::emit(state, msg, title, app, kind, *progress, id));
+    }
+    if let Some(Cmd::Hold) = cli.cmd {
+        std::process::exit(hold::main());
     }
     if let Some(Cmd::PrintEnv) = cli.cmd {
         let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
