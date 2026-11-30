@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_corral");
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
+const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
 
 struct Server {
     dir: PathBuf,
@@ -2206,4 +2207,128 @@ fn in_a_shared_checkout_each_file_is_credited_and_undo_leaves_the_other_agents_a
         std::fs::read_to_string(repo.join("b.txt")).unwrap(),
         "from beta\n"
     );
+}
+
+/// Files a turn changed, as `path status` pairs.
+fn changed(turn: &Value) -> Vec<String> {
+    paths(turn)
+        .into_iter()
+        .map(|(p, st)| format!("{p} {st}"))
+        .collect()
+}
+
+/// Start the stand-in for an agent that reports nothing, in `repo`, and wait for it.
+fn quiet_agent(s: &Server, repo: &std::path::Path, extra: &[&str]) -> String {
+    let mut args = vec!["run", "--bg", "--cwd", repo.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["--", "python3", FAKE_QUIET]);
+    let id = first_field(&s.ok(&args));
+    s.eventually("the stand-in's prompt", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("ready")).then_some(text)
+    });
+    id
+}
+
+#[test]
+fn a_program_that_reports_nothing_gets_turns_inferred_from_typing_and_quiet() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = quiet_agent(&s, &repo, &["--infer-turns"]);
+    assert_eq!(s.get(&id)["infer_turns"], true);
+    s.ok(&["send", &id, "write a note [write note.txt: hello]"]);
+    s.eventually("an open turn", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["turn_open"] != true).then(|| t.to_string())
+    });
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["inferred"], true);
+    assert_eq!(turn["input"], "write a note [write note.txt: hello]");
+    assert_eq!(turn["end_state"], "quiet");
+    assert_eq!(turn["review"], "unreviewed");
+    assert_eq!(changed(&turn), ["note.txt A"]);
+    // The status stays inferred, and nothing is made up as a record.
+    let t = s.get(&id);
+    assert_eq!(t["reported"], false);
+    assert!(t["records"].as_array().unwrap().is_empty(), "{t}");
+    assert!(t["attention"].is_null(), "{t}");
+    let list = s.ok(&["turns", &id]);
+    assert!(list.contains("turn 1~"), "{list}");
+    // Typing without Enter opens nothing; the next Enter on text opens turn 2.
+    s.ok(&["send", &id, "[write second.txt: two]", "--no-enter"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(s.turns(&[&id]).len(), 1);
+    s.ok(&["keys", &id, "enter"]);
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["input"], "[write second.txt: two]");
+    assert_eq!(changed(&turn), ["second.txt A"]);
+}
+
+#[test]
+fn an_inferred_turn_waiting_on_a_menu_carries_on_once_it_is_answered() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = quiet_agent(&s, &repo, &["--infer-turns"]);
+    s.ok(&["send", &id, "ask first, then [write b.txt: yes]"]);
+    // The menu waits in silence, so the turn ends on quiet...
+    s.eventually(
+        "the turn to end at the menu",
+        Duration::from_secs(8),
+        || {
+            let turns = s.turns(&[&id]);
+            (turns.len() != 1 || turns[0]["state"] != "finished").then(|| format!("{turns:?}"))
+        },
+    );
+    assert!(s.ok(&["read", &id]).contains("Allow it?"));
+    // ...and the answer, a key with no Enter, sets the agent working on the same turn.
+    s.ok(&["send", &id, "1", "--no-enter"]);
+    s.eventually("the turn to carry on", Duration::from_secs(5), || {
+        let t = s.turns(&[&id]);
+        (t[0]["state"] != "open").then(|| format!("{t:?}"))
+    });
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(changed(&turn), ["b.txt A"]);
+    assert_eq!(turn["input"], "ask first, then [write b.txt: yes]");
+    assert_eq!(s.turns(&[&id]).len(), 1);
+    // Undo works on an inferred turn like on any other.
+    s.ok(&["undo", &id, "1"]);
+    assert!(!repo.join("b.txt").exists());
+}
+
+#[test]
+fn gemini_cli_gets_inferred_turns_by_itself_and_other_programs_do_not() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    // A program named gemini, as Gemini CLI's own command is.
+    let gemini = s.dir.join("gemini");
+    std::fs::write(&gemini, format!("#!/bin/sh\nexec python3 {FAKE_QUIET}\n")).unwrap();
+    std::fs::set_permissions(&gemini, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        gemini.to_str().unwrap(),
+    ]));
+    assert_eq!(s.get(&id)["infer_turns"], true);
+    s.eventually("its prompt", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("ready")).then_some(text)
+    });
+    s.ok(&["send", &id, "[write g.txt: gemini]"]);
+    assert_eq!(changed(&s.settled_turn(&id, 1)), ["g.txt A"]);
+    // The same program under another name infers nothing unless asked.
+    let other = quiet_agent(&s, &repo, &[]);
+    assert!(s.get(&other)["infer_turns"].is_null());
+    s.ok(&["send", &other, "[write h.txt: other]"]);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(s.turns(&[&other]).is_empty());
+    // And an agent that reports status keeps turns that follow its reports.
+    let reporting = first_field(&s.ok(&["run", "--bg", "--infer-turns", "--", "sh", FAKE]));
+    s.eventually("its idle report", Duration::from_secs(5), || {
+        let t = s.get(&reporting);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    assert!(s.get(&reporting)["infer_turns"].is_null());
 }

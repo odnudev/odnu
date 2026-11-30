@@ -25,6 +25,7 @@ pub const FEATURES: &[&str] = &[
     "turns",
     "wrap",
     "turns.ran",
+    "turns.inferred",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
@@ -325,6 +326,10 @@ pub struct TerminalInfo {
     /// asked for `all`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
+    /// Its turns are inferred from typing and quiet, because its program reports no
+    /// status and is known to (Gemini CLI) or was started with `infer_turns`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub infer_turns: bool,
 }
 
 /// One agent turn: from the moment it starts working until done, idle or error
@@ -396,6 +401,10 @@ pub struct TurnInfo {
     /// The session log the calls were read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    /// Its start and end were inferred from typing and quiet: the program reports no
+    /// status. It opened on an Enter on typed text and ended when output stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -553,14 +562,20 @@ impl TurnInfo {
 
     /// One line for lists: the agent's closing message, else the prompt. A turn no prompt
     /// started was started by the agent itself (Claude Code does this when a background
-    /// task it launched ends), and says so.
+    /// task it launched ends), and says so. An inferred one opened on an Enter with
+    /// nothing typed, after Up or Down.
     pub fn summary(&self) -> String {
         let prompt = self.input.lines().find(|l| !l.trim().is_empty());
+        let unprompted = if self.inferred {
+            "(nothing typed: a prompt from history, or a menu pick)"
+        } else {
+            "(started by the agent)"
+        };
         match (self.end_msg.as_deref(), prompt) {
             (Some(m), Some(_)) => m.to_string(),
             (None, Some(p)) => p.to_string(),
-            (Some(m), None) => format!("(started by the agent) {m}"),
-            (None, None) => "(started by the agent)".to_string(),
+            (Some(m), None) => format!("{unprompted} {m}"),
+            (None, None) => unprompted.to_string(),
         }
     }
 }

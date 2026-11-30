@@ -89,6 +89,7 @@ async fn run(cli: Cli) -> Result<i32> {
             name,
             labels,
             no_ledger,
+            infer_turns,
             argv,
         } => {
             if via.is_some() {
@@ -101,6 +102,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 name,
                 labels: pairs(&labels)?,
                 ledger: !no_ledger,
+                infer_turns: infer_turns.then_some(true),
                 argv,
             })
             .await
@@ -127,6 +129,7 @@ async fn run(cli: Cli) -> Result<i32> {
             bg,
             size,
             no_ledger,
+            infer_turns,
             argv,
         } => {
             let client = open().await?;
@@ -152,6 +155,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
                 "name": name, "labels": pairs(&labels)?, "restart": restart, "parent": parent(),
                 "rows": rows, "cols": cols, "ledger": !no_ledger,
+                "infer_turns": infer_turns.then_some(true),
             });
             let t = info(client.call("terminal.run", params).await?)?;
             if bg {
@@ -386,7 +390,8 @@ async fn run(cli: Cli) -> Result<i32> {
                     "{:<4} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
                     t.terminal,
                     t.name.chars().take(14).collect::<String>(),
-                    t.turn,
+                    // `~`: inferred from typing and quiet, as in `corral ls`.
+                    format!("{}{}", t.turn, if t.inferred { "~" } else { "" }),
                     t.review,
                     t.files.len(),
                     t.added,
