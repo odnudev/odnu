@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "wrap",
     "turns.ran",
     "turns.inferred",
+    "history",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
@@ -53,6 +54,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("terminal.get", "One terminal's facts."),
     ("terminal.read", "Screen text plus `lines` of scrollback."),
+    (
+        "terminal.history",
+        "Scrollback (up to `lines`, default all) and then the screen, a line each, with the escape codes that draw it.",
+    ),
     (
         "terminal.send",
         "Type text (bracketed paste when the program asked for it), optionally press Enter.",

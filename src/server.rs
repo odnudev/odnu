@@ -485,6 +485,11 @@ fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool
                                     enter = true;
                                 }
                                 (_, 'A' | 'B') => keys.arrows = true,
+                                // A mouse report in the old form: the button and the cell
+                                // follow, three bytes (or UTF-8 characters).
+                                ("", 'M') => {
+                                    chars.by_ref().take(3).for_each(drop);
+                                }
                                 _ => {}
                             }
                             break;
@@ -1637,6 +1642,16 @@ async fn dispatch(
             let (rows, cols) = t.emu.size();
             let (r, c) = t.emu.screen().cursor_position();
             Ok(json!({"id": t.label(), "text": text, "rows": rows, "cols": cols, "cursor": [r, c],
+                      "alternate_screen": t.emu.screen().alternate_screen()}))
+        }),
+        "terminal.history" => params::<IdParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = core.terms.get_mut(&id).unwrap();
+            let max = if q.lines == 0 { crate::term::SCROLLBACK } else { q.lines };
+            let lines = t.emu.history(max);
+            let (rows, cols) = t.emu.size();
+            Ok(json!({"id": t.label(), "rows": rows, "cols": cols, "lines": lines,
                       "alternate_screen": t.emu.screen().alternate_screen()}))
         }),
         "terminal.send" => send(shared, p).await,
@@ -3791,6 +3806,17 @@ mod tests {
             &String::from_utf8_lossy(bytes),
             false,
         );
+    }
+
+    #[test]
+    fn mouse_reports_are_never_typed_text() {
+        let mut buf = String::new();
+        // SGR, X10 (three bytes after ESC [ M) and UTF-8 forms.
+        keep(&mut buf, b"ab\x1b[<0;3;4Mc\x1b[<0;3;4m\x1b[M !!d\r");
+        assert_eq!(buf, "abcd\n");
+        let mut buf = String::new();
+        keep(&mut buf, "\x1b[M Ō!e\r".as_bytes());
+        assert_eq!(buf, "e\n");
     }
 
     #[test]

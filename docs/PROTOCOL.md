@@ -55,6 +55,7 @@ Terminals are addressed by id (`t3`) or by name.
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
+| `terminal.history` | `id`, `lines?` (scrollback lines to include; default all, up to 5,000) | `id, rows, cols, lines[], alternate_screen`: the scrollback, oldest first, then every row of the screen, each drawn as it showed, colours included. Each line starts from no attributes, and the cursor has to be placed before each one. A program in the alternate screen has no scrollback here. Feature `history`. |
 | `terminal.send` | `id`, `text?`, `data?` (base64 bytes), `enter?`, `paste?` (`auto` · `always` · `never`) | `turn, at_ms` |
 | `terminal.keys` | `id`, `keys[]` (`enter esc tab backtab backspace space up down left right home end pageup pagedown delete ctrl-a…ctrl-z`) | `sent` |
 | `terminal.resize` | `id`, `rows`, `cols` | `rows, cols` |

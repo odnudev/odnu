@@ -234,6 +234,26 @@ impl Emulator {
         out
     }
 
+    /// Up to `max` lines of scrollback, the oldest first, then every row of the screen,
+    /// each with the escape codes that draw it as it showed (colours and all). Each
+    /// starts from no attributes, and the cursor has to be placed before each.
+    pub fn history(&mut self, max: usize) -> Vec<String> {
+        let screen = self.parser.screen_mut();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get() as usize, cols.get());
+        let mut lines: Vec<String> = Vec::new();
+        let mut offset = max.min(screen.scrollback_len());
+        while offset > 0 {
+            screen.set_scrollback(offset);
+            let take = offset.min(rows);
+            lines.extend(screen.rows_formatted(0, cols).take(take));
+            offset -= take;
+        }
+        screen.set_scrollback(0);
+        lines.extend(screen.rows_formatted(0, cols));
+        lines
+    }
+
     /// The screen as text, preceded by up to `history` lines of scrollback.
     pub fn text(&mut self, history: usize) -> String {
         let screen = self.parser.screen_mut();
@@ -368,6 +388,30 @@ mod tests {
             screen_only,
             "reading history leaves the view live"
         );
+    }
+
+    #[test]
+    fn history_draws_every_line_as_it_showed_colours_included() {
+        let mut e = Emulator::new(3, 20);
+        e.feed(b"\x1b[31mred line\x1b[0m\r\n");
+        for i in 1..10 {
+            e.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let lines = e.history(1000);
+        // 8 lines went into scrollback; the screen's 3 rows follow (the last one empty).
+        assert_eq!(lines.len(), 8 + 3);
+        // Drawn back row by row, the first line is red and the rest are plain.
+        let mut p = vt100::Parser::new(nz(11), nz(20), 0);
+        for (i, line) in lines.iter().enumerate() {
+            p.process(format!("\x1b[{};1H\x1b[0m{line}", i + 1).as_bytes());
+        }
+        let s = p.screen();
+        assert_eq!(s.contents_between(0, 0, 0, 20).trim_end(), "red line");
+        assert_eq!(s.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(s.contents_between(9, 0, 9, 20).trim_end(), "line 9");
+        assert_eq!(s.cell(9, 0).unwrap().fgcolor(), vt100::Color::Default);
+        assert_eq!(e.history(2).len(), 2 + 3, "at most the lines asked for");
+        assert_eq!(e.screen().scrollback(), 0, "the view stays live");
     }
 
     #[test]
