@@ -20,7 +20,8 @@ Every scenario also checks that one prompt made exactly one turn.
 
 Everything goes into one folder: raw terminal output, every Odnu event, each
 turn's record and diff, and REPORT.md. Nothing outside that folder is touched.
-The Odnu server runs privately for the trial and is stopped at the end.
+The Odnu server runs privately for the trial, with state of its own, and is stopped at
+the end with its terminals.
 
 Usage:
   python3 scripts/real-agent-trial.py [--odnu PATH] [--agent claude|fake] [--out DIR]
@@ -108,7 +109,7 @@ def log(msg):
 class Odnu:
     def __init__(self, exe, runtime):
         self.exe = exe
-        self.env = dict(os.environ, ODNU_RUNTIME_DIR=str(runtime), ODNU_CONFIG="/nonexistent")
+        self.env = dict(os.environ, ODNU_RUNTIME_DIR=str(runtime), ODNU_STATE_DIR=str(Path(runtime) / "state"), ODNU_CONFIG="/nonexistent")
         for k in ("ODNU_SOCKET", "ODNU_TERMINAL_ID"):
             self.env.pop(k, None)
         self.socket = Path(runtime) / "default.sock"
@@ -1001,7 +1002,7 @@ class Trial:
             self.wrap_end()
 
         self.save_state()
-        self.c.cli("server", "stop", check=False)
+        self.c.cli("server", "stop", "--kill", check=False)
         time.sleep(0.5)
 
     def scenario(self, name, tid, prompt, expect=None, asks=False, deny=False):
@@ -1088,7 +1089,7 @@ class Trial:
         diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
         (self.out / "all-changes.diff").write_text(diff)
         self.save_state()
-        self.c.cli("server", "stop", check=False)
+        self.c.cli("server", "stop", "--kill", check=False)
         time.sleep(0.5)
 
     def task(self, tid, task):
@@ -1432,7 +1433,7 @@ def main():
         trial.notes.append(f"stopped early: {e}")
         log(f"stopped early: {e}")
         trial.save_state()
-        c.cli("server", "stop", check=False)
+        c.cli("server", "stop", "--kill", check=False)
     trial.cleanup()
     passed, total = trial.report(version)
     log(f"{passed}/{total} checks passed{' (stopped early)' if trial.stopped else ''}. Report: {out / 'REPORT.md'}")
