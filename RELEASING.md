@@ -1,0 +1,66 @@
+# Releasing Odnu
+
+A release is cut from `main` by pushing a tag. The Release workflow
+(`.github/workflows/release.yml`) checks that the tag names the version in
+`Cargo.toml`, runs fmt, clippy and every test on the static musl build, and publishes
+that very binary as `odnu-linux-x86_64`, with its checksum in `SHA256SUMS`. Publishing
+to crates.io and to the Homebrew tap stays manual: a crates.io version is permanent,
+and a person checks the release before it reaches anyone's machine.
+
+## Once, before the first public release
+
+- The repository is public: the release, the crate and the tap all point to it.
+- Settings, General, Releases: **Enable release immutability**. A release's assets and
+  tag can't change once it's published, and GitHub attests them. It applies to
+  releases published after it's turned on.
+- In the security settings, **Private vulnerability reporting** on, since
+  [SECURITY.md](SECURITY.md) points there.
+
+## Each release
+
+1. With CI green on `main`, one release-prep commit:
+   - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
+     both committed;
+   - the README's line counts recounted (below);
+   - the release's headline as the commit message.
+2. Wait for CI on that commit. Never tag a red or unfinished one.
+3. Tag exactly that commit, and push that tag alone (never `--tags`):
+
+   ```bash
+   git tag v0.13.0 && git push origin v0.13.0
+   ```
+
+4. When the Release workflow is done, check the release from outside:
+
+   ```bash
+   gh release download v0.13.0 -R odnudev/odnu -D /tmp/odnu-v0.13.0
+   cd /tmp/odnu-v0.13.0 && sha256sum -c SHA256SUMS
+   gh release verify-asset v0.13.0 odnu-linux-x86_64 -R odnudev/odnu
+   chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version
+   ```
+
+5. `cargo publish` from that commit, so `cargo install odnu` gets it too.
+6. The Homebrew tap, odnudev/homebrew-tap: `Formula/odnu.rb` gets the new version,
+   its URL and the sha256 computed from the downloaded asset (it must match
+   `SHA256SUMS`), as a PR on the tap.
+
+A tag with a suffix, such as `v0.13.0-rc.1`, makes a pre-release, which goes no
+further than GitHub: no crates.io, no tap. A published tag is never moved or reused; a
+bad release is followed by the next patch version.
+
+## The README's line counts
+
+The "Small core" row counts production code (every line of `src/` before a file's
+`#[cfg(test)]` line) and tests (from that line on, plus `tests/`). crates.io shows the
+README of each published version for good, so the numbers are recounted in each
+release-prep commit:
+
+```bash
+prod=0; tests=0
+for f in $(find src -name '*.rs'); do
+  n=$(wc -l < "$f"); i=$(grep -n -x '#\[cfg(test)\]' "$f" | head -n 1 | cut -d: -f1)
+  if [ -n "$i" ]; then prod=$((prod + i - 1)); tests=$((tests + n - i + 1)); else prod=$((prod + n)); fi
+done
+tests=$((tests + $(cat tests/*.rs | wc -l)))
+echo "production $prod  tests $tests"
+```
