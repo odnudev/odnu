@@ -1,9 +1,9 @@
 # The trial image plus herdr, for the trial with each agent in a herdr pane.
-# Build docker/Dockerfile as corral-trial first:
+# Build docker/Dockerfile as odnu-trial first:
 #
-#   docker build -t corral-trial -f docker/Dockerfile .
-#   docker build -t corral-trial-herdr -f docker/Dockerfile.herdr .
-#   docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial-herdr herdr
+#   docker build -t odnu-trial -f docker/Dockerfile .
+#   docker build -t odnu-trial-herdr -f docker/Dockerfile.herdr .
+#   docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial-herdr herdr
 #
 # herdr is built from source. Its rust-toolchain.toml picks the Rust version, and its
 # terminal library needs Zig 0.16.0, taken from PyPI's ziglang package.
@@ -16,5 +16,5 @@ RUN git clone --quiet --depth 1 --branch "$HERDR_VERSION" https://github.com/ogu
 WORKDIR /src/herdr
 RUN ZIG=/opt/zig/ziglang/zig cargo build --release --locked
 
-FROM corral-trial
+FROM odnu-trial
 COPY --from=herdr /src/herdr/target/release/herdr /usr/local/bin/herdr

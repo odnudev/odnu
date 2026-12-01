@@ -1,8 +1,9 @@
 [package]
-name = "corral"
+name = "odnu"
 description = "A runtime for coding agents: terminals that outlive you, one API for every client, status from OSC 7501."
 license = "MIT OR Apache-2.0"
-version = "0.11.0"
+repository = "https://github.com/odnudev/odnu"
+version = "0.12.0"
 edition = "2024"
 
 [dependencies]

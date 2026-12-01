@@ -1,6 +1,6 @@
 //! A client for the one protocol, shared by the CLI and the TUI. It connects to
 //! the session's socket, starting a detached server if none answers, or speaks
-//! over any command's stdio (`--via "ssh box corral connect"`).
+//! over any command's stdio (`--via "ssh box odnu connect"`).
 
 use crate::paths;
 use anyhow::{Context, Result, anyhow, bail};
@@ -192,7 +192,7 @@ impl Client {
     }
 }
 
-/// Start `corral server run` detached from this terminal, logging to the session log.
+/// Start `odnu server run` detached from this terminal, logging to the session log.
 pub fn start_server(session: &str) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let dir = paths::runtime_dir();
@@ -201,12 +201,12 @@ pub fn start_server(session: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(paths::log_path(session))?;
-    // After `cargo install`, the new corral: a TUI or wrapper from before an upgrade
+    // After `cargo install`, the new Odnu: a TUI or wrapper from before an upgrade
     // starts the upgraded server.
     let exe = crate::hold::exe();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["server", "run", "--session", session])
-        .env("CORRAL_SERVER_SOCKET", paths::socket_path(session))
+        .env("ODNU_SERVER_SOCKET", paths::socket_path(session))
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

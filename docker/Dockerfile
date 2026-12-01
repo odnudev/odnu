@@ -1,14 +1,14 @@
-# corral + Claude Code in one Linux container, for the real-agent trial.
+# Odnu + Claude Code in one Linux container, for the real-agent trial.
 #
-#   docker build -t corral-trial -f docker/Dockerfile .
-#   docker run -it --rm -v corral-home:/home/node corral-trial login     # once: log in, then /exit
-#   docker run --rm -v corral-home:/home/node -v "${PWD}/trial-out:/out" corral-trial
+#   docker build -t odnu-trial -f docker/Dockerfile .
+#   docker run -it --rm -v odnu-home:/home/node odnu-trial login     # once: log in, then /exit
+#   docker run --rm -v odnu-home:/home/node -v "${PWD}/trial-out:/out" odnu-trial
 #
-# The login lives in the corral-home volume, so later runs skip it.
+# The login lives in the odnu-home volume, so later runs skip it.
 
 FROM rust:1-bookworm AS build
 WORKDIR /src
-# Only what the binary is built from, so editing the trial script doesn't recompile corral.
+# Only what the binary is built from, so editing the trial script doesn't recompile Odnu.
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 RUN cargo build --release --locked
@@ -20,15 +20,15 @@ RUN apt-get update \
 RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
 # After the agent's layer, so adding tools here doesn't change the Claude Code version.
 RUN apt-get update && apt-get install -y --no-install-recommends curl tmux && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/corral /usr/local/bin/corral
-COPY scripts /opt/corral/scripts
-COPY examples /opt/corral/examples
-COPY docker/entrypoint.sh /usr/local/bin/corral-trial
+COPY --from=build /src/target/release/odnu /usr/local/bin/odnu
+COPY scripts /opt/odnu/scripts
+COPY examples /opt/odnu/examples
+COPY docker/entrypoint.sh /usr/local/bin/odnu-trial
 # The node image already has an unprivileged user; use it.
-RUN chmod 755 /usr/local/bin/corral-trial \
+RUN chmod 755 /usr/local/bin/odnu-trial \
  && mkdir -p /out && chown node /out
 USER node
 WORKDIR /home/node
-ENV CORRAL_TRIAL_OUT=/out
-ENTRYPOINT ["corral-trial"]
+ENV ODNU_TRIAL_OUT=/out
+ENTRYPOINT ["odnu-trial"]
 CMD ["trial"]

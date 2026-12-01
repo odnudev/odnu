@@ -6,9 +6,9 @@
 #   name = "attention"
 #   argv = ["sh", "/path/to/examples/attention-service.sh"]
 #
-# corral restarts it if it dies and ends it when the server stops. Swap the
+# Odnu restarts it if it dies and ends it when the server stops. Swap the
 # print for notify-send, osascript, a Slack webhook, or a phone push.
-corral events | python3 -u -c '
+odnu events | python3 -u -c '
 import json, sys
 last = {}
 for line in sys.stdin:

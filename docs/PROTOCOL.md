@@ -1,4 +1,4 @@
-# The corral protocol
+# The Odnu protocol
 
 One protocol for every client. The TUI, the CLI, agents and services use exactly
 what is described here; there is no private client channel.
@@ -6,11 +6,11 @@ what is described here; there is no private client channel.
 ## Transport and framing
 
 - JSON-RPC 2.0. Each message is one JSON object on one line, terminated by `\n`.
-- The default transport is a Unix socket at `$CORRAL_SOCKET`, else
-  `$XDG_RUNTIME_DIR/corral/<session>.sock`, else `/tmp/corral-<uid>/<session>.sock`.
+- The default transport is a Unix socket at `$ODNU_SOCKET`, else
+  `$XDG_RUNTIME_DIR/odnu/<session>.sock`, else `/tmp/odnu-<uid>/<session>.sock`.
   The directory is 0700 and the socket is 0600.
-- `corral connect` bridges stdin/stdout to the local socket (starting the server if
-  needed), so `ssh host corral connect` carries the protocol to another machine.
+- `odnu connect` bridges stdin/stdout to the local socket (starting the server if
+  needed), so `ssh host odnu connect` carries the protocol to another machine.
 - Responses can arrive out of order (`terminal.wait` replies when its condition holds);
   match them by `id`. Requests without an `id` are notifications and get no reply.
 
@@ -98,7 +98,7 @@ lifetime rules: `working`, `blocked` and `idle` drop when the program exits.
 
 ### Wrapping a program that runs elsewhere
 
-`corral wrap` runs a program in another terminal (tmux, herdr, a plain window) and
+`odnu wrap` runs a program in another terminal (tmux, herdr, a plain window) and
 feeds the server a terminal for it (feature `wrap`):
 
 | method | params | result |
@@ -111,7 +111,7 @@ feeds the server a terminal for it (feature `wrap`):
 | `wrap.exit` | `id`, `code?`, `signal?` | `ok` |
 | `wrap.pause` (notification) | `id`: the server said it is stopping and keeps its terminals; nothing more comes on this connection, and the rest goes to the next server. The stopping server writes down what the terminal shows once it has this. | |
 
-- The terminal gets the same emulator, status, attention and turns as one corral
+- The terminal gets the same emulator, status, attention and turns as one Odnu
   runs.
 - Only the connection that opened it can feed it.
 - Input for the program, from `terminal.send`, `terminal.keys` or a TUI, arrives on
@@ -129,7 +129,7 @@ feeds the server a terminal for it (feature `wrap`):
 - The server never answers the program's queries (`CSI c`, DSR, the OSC 7501
   probe): the terminal it runs in does. That terminal may not know OSC 7501, so the
   wrapper answers the probe itself, in order with the terminal's other answers.
-  `corral wrap` sends a `CSI c` in the probe's place and passes the terminal's
+  `odnu wrap` sends a `CSI c` in the probe's place and passes the terminal's
   answer to that one back as the probe's.
 - `wrap.typed` may carry the terminal's answers as well as keys. Strings such as an
   OSC or DCS answer are left out of the prompt it records.
@@ -147,7 +147,7 @@ record only: records with an id of their own (Claude Code reports each subagent
 and background task this way) never open or close a turn. A turn that opens with
 no input sent since the last one was started by the agent itself (Claude Code does
 this when a background task it launched ends); its `input` is empty, and the TUI
-and `corral turns` label it "(started by the agent)".
+and `odnu turns` label it "(started by the agent)".
 The repository is snapshotted at both ends as git tree objects, written from a
 copy of the index, so the repository's own index, HEAD and refs are untouched.
 
@@ -240,7 +240,7 @@ affected.
 
 `terminal.run` takes `ledger: false` to switch turns off for a terminal.
 
-Each repository's turns are saved under `refs/corral/ledger`: a tree with
+Each repository's turns are saved under `refs/odnu/ledger`: a tree with
 `turns.jsonl`, one record per turn, and the snapshots they name. A turn is saved when
 it opens, when it closes, and before a review's answer. When the server starts, each
 earlier run comes back as a terminal with `restored: true` that holds its turns and
@@ -248,7 +248,9 @@ runs nothing; `terminal.restart` refuses it, and a new terminal can take its nam
 turn still open when the server stopped is closed then (`stopped`), diffed to the
 files as they are. Turns waiting for review are kept until reviewed; reviewed ones
 are dropped 30 days after they ended. Another server's runs, or another worktree's,
-are kept as they are.
+are kept as they are. A repository with no `refs/odnu/ledger` yet is read from
+`refs/corral/ledger`, where corral (Odnu's name before 0.12) saved it; the first save
+writes `refs/odnu/ledger` and leaves the old ref as it was.
 
 ### Events
 
@@ -264,7 +266,7 @@ are kept as they are.
 | `terminal.snapshot` | `id, rows, cols, snapshot` (base64), after a resize or when a viewer fell behind |
 | `event` | `seq, type, changes[], terminal` |
 | `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |
-| `wrap.input` | `id, data` (base64), to a `corral wrap` connection: input for its program |
+| `wrap.input` | `id, data` (base64), to an `odnu wrap` connection: input for its program |
 | `server.stopping` | `terminals`: `kept` (they keep running, for the next server) or `ended`. Sent to every connection as the server stops, so a client can wait for the next server or not. |
 
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
@@ -290,14 +292,14 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
 | `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
 | `created_ms`, `last_output_ms` | server clock |
-| `wrapped` | its program runs in another terminal through `corral wrap` (absent otherwise) |
+| `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 | `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). |
 
 ## OSC 7501 inside terminals
 
-corral implements the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status),
+Odnu implements the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status),
 revision 0.4:
 
 - Full replacement per record. `clear` removes a subtree. Records are capped at 256,
@@ -309,7 +311,7 @@ revision 0.4:
   records are dropped, and `done` and `error` records stay. RIS clears all records.
 - The probe `ESC ] 7501 ; ? ST` is answered with
   `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ESC \`
-  (without the spaces). corral also answers DA1, DA2 and DSR (5, 6, ?6), so the
+  (without the spaces). Odnu also answers DA1, DA2 and DSR (5, 6, ?6), so the
   probe-then-`CSI c` detection scheme works.
 - That reply is the only thing the terminal ever sends back. Ids, titles and messages
   are never echoed.
@@ -317,7 +319,7 @@ revision 0.4:
 ## OSC 777 inside terminals
 
 `ESC ] 777 ; notify ; <title> ; <body> BEL` (or `ST`) is a desktop notification.
-corral draws nothing for it. It becomes attention instead (feature `osc777-notify`):
+Odnu draws nothing for it. It becomes attention instead (feature `osc777-notify`):
 
 - `attention` is `{reason: "notice", from: "notify", msg: "<title>: <body>"}` until
   the terminal is acked. It ranks below `blocked`, `error` and a failed exit and

@@ -12,7 +12,7 @@ pub async fn dispatch(cli: Cli) -> i32 {
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("corral: {e:#}");
+            eprintln!("odnu: {e:#}");
             1
         }
     }
@@ -34,7 +34,7 @@ fn info(v: Value) -> Result<TerminalInfo> {
 
 /// The caller's terminal, when the caller runs inside one (for parent links).
 fn parent() -> Option<String> {
-    std::env::var("CORRAL_TERMINAL_ID")
+    std::env::var("ODNU_TERMINAL_ID")
         .ok()
         .filter(|s| !s.is_empty())
 }
@@ -94,7 +94,7 @@ async fn run(cli: Cli) -> Result<i32> {
         } => {
             if via.is_some() {
                 bail!(
-                    "corral wrap records turns in this machine's repositories, so it needs this machine's server, not --via"
+                    "odnu wrap records turns in this machine's repositories, so it needs this machine's server, not --via"
                 );
             }
             crate::wrap::run(crate::wrap::Options {
@@ -399,7 +399,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     "{:<4} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
                     t.terminal,
                     t.name.chars().take(14).collect::<String>(),
-                    // `~`: inferred from typing and quiet, as in `corral ls`.
+                    // `~`: inferred from typing and quiet, as in `odnu ls`.
                     format!("{}{}", t.turn, if t.inferred { "~" } else { "" }),
                     t.review,
                     t.files.len(),
@@ -413,7 +413,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 if t.notices.len() > 3 {
                     println!(
-                        "     ⚠ and {} more (corral turns {} --json)",
+                        "     ⚠ and {} more (odnu turns {} --json)",
                         t.notices.len() - 3,
                         t.terminal
                     );
@@ -431,7 +431,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                     if failed.len() > 3 {
                         println!(
-                            "     and {} more failed (corral ran {} {})",
+                            "     and {} more failed (odnu ran {} {})",
                             failed.len() - 3,
                             t.terminal,
                             t.turn
@@ -483,7 +483,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 let why = match (&t.log, t.ended_ms) {
                     (_, None) => "still open; its calls are read when it ends",
                     (Some(_), _) => "no tool calls",
-                    (None, _) => "no session log found (corral reads Claude Code's)",
+                    (None, _) => "no session log found (Odnu reads Claude Code's)",
                 };
                 println!("{} turn {}: {why}", t.terminal, t.turn);
                 return Ok(0);
@@ -561,7 +561,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Server { action } => match action {
             ServerCmd::Run => {
-                let socket = std::env::var_os("CORRAL_SERVER_SOCKET")
+                let socket = std::env::var_os("ODNU_SERVER_SOCKET")
                     .map(Into::into)
                     .unwrap_or_else(|| paths::socket_path(&session));
                 server::run_server(socket).await?;
@@ -676,7 +676,7 @@ pub fn emit(
     use std::io::Write;
     let id = id.clone().unwrap_or_default();
     if !id.is_empty() && !status::valid_id(&id) {
-        eprintln!("corral: invalid id {id:?}");
+        eprintln!("odnu: invalid id {id:?}");
         return 2;
     }
     let bytes = if state == "clear" {
@@ -688,9 +688,7 @@ pub fn emit(
         s.into_bytes()
     } else {
         let Some(st) = State::parse(state) else {
-            eprintln!(
-                "corral: unknown state {state:?} (idle, working, done, blocked, error, clear)"
-            );
+            eprintln!("odnu: unknown state {state:?} (idle, working, done, blocked, error, clear)");
             return 2;
         };
         for (what, text, max) in [
@@ -700,14 +698,14 @@ pub fn emit(
             if let Some(t) = text
                 && (t.len() > max || status::has_control(t))
             {
-                eprintln!("corral: {what} must be one line of at most {max} bytes");
+                eprintln!("odnu: {what} must be one line of at most {max} bytes");
                 return 2;
             }
         }
         if let Some(a) = app
             && !status::valid_app(a)
         {
-            eprintln!("corral: app must match [A-Za-z0-9_.+-]{{1,32}}");
+            eprintln!("odnu: app must match [A-Za-z0-9_.+-]{{1,32}}");
             return 2;
         }
         let mut r = Record::new(st);

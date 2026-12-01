@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in for a coding agent that reports no status, the way Gemini CLI 0.71 sends
-no OSC 7501, so corral's tests can check turns inferred from typing and quiet.
+no OSC 7501, so Odnu's tests can check turns inferred from typing and quiet.
 
 Like a TUI agent it reads keys in raw mode, echoes them, and takes pastes whole. An
 Enter on typed text starts a task: a spinner runs while it works (FAKE_AGENT_STEP
@@ -9,7 +9,7 @@ mentions "ask" first shows a menu and waits, printing nothing, for a key: 1 goes
 (working FAKE_AGENT_AFTER seconds before its writes), anything else cancels. Then it
 prints "Done" and goes quiet.
 
-Try:  corral run --infer-turns -- python3 examples/fake-quiet-agent.py
+Try:  odnu run --infer-turns -- python3 examples/fake-quiet-agent.py
 """
 
 import os

@@ -11,7 +11,7 @@ It never runs the command itself.
 
 scripts/tasks/termaxa-refusal-selftest.json uses it to test the trial harness
 against the real Termaxa hook without Claude Code.
-Try:  corral run -- python3 examples/fake-hook-agent.py
+Try:  odnu run -- python3 examples/fake-hook-agent.py
 """
 
 import base64
