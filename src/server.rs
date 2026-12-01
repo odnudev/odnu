@@ -82,7 +82,7 @@ enum Life {
         at_ms: u64,
     },
     /// Its program was gone when this server started (the machine restarted, say). It
-    /// starts again on Ctrl-b r or `corral restart`.
+    /// starts again on Ctrl-b r or `odnu restart`.
     Stopped,
     /// A wrapped terminal whose wrapper hasn't come back to this server yet.
     Waiting {
@@ -622,7 +622,7 @@ struct Term {
     last_head: Option<(PathBuf, String)>,
     /// Typed or sent while no turn was open: the next turn's input.
     pending_input: String,
-    /// The program runs in another terminal through `corral wrap`; its connection
+    /// The program runs in another terminal through `odnu wrap`; its connection
     /// feeds this one, and input goes back to it. No restarts, no resizing from here.
     wrapped: bool,
     /// Its wrapper heard this server is stopping and sends nothing more to it: all it
@@ -1094,7 +1094,7 @@ impl Core {
         }
         for fx in effects {
             match fx {
-                // A wrapped program's own terminal answers its queries, and corral
+                // A wrapped program's own terminal answers its queries, and Odnu
                 // wrap answers the status probe, so an answer from here would be a
                 // second one.
                 Effect::Reply(bytes) => {
@@ -1296,14 +1296,14 @@ fn respawn(shared: &Shared, id: u64, epoch: u64) {
     }
 }
 
-/// The environment a terminal's program gets: its own, and corral's.
+/// The environment a terminal's program gets: its own, and Odnu's.
 fn program_env(t: &Term, socket: &Path) -> Vec<(String, String)> {
     const OURS: [&str; 5] = [
         "TERM",
         "COLORTERM",
-        "CORRAL",
-        "CORRAL_SOCKET",
-        "CORRAL_TERMINAL_ID",
+        "ODNU",
+        "ODNU_SOCKET",
+        "ODNU_TERMINAL_ID",
     ];
     let mut env: Vec<(String, String)> = t
         .spec
@@ -1314,9 +1314,9 @@ fn program_env(t: &Term, socket: &Path) -> Vec<(String, String)> {
         .collect();
     env.push(("TERM".into(), "xterm-256color".into()));
     env.push(("COLORTERM".into(), "truecolor".into()));
-    env.push(("CORRAL".into(), "1".into()));
-    env.push(("CORRAL_SOCKET".into(), socket.display().to_string()));
-    env.push(("CORRAL_TERMINAL_ID".into(), t.label()));
+    env.push(("ODNU".into(), "1".into()));
+    env.push(("ODNU_SOCKET".into(), socket.display().to_string()));
+    env.push(("ODNU_TERMINAL_ID".into(), t.label()));
     env
 }
 
@@ -1614,7 +1614,7 @@ struct Conn {
     out: mpsc::Sender<String>,
     attached: HashMap<u64, tokio::task::JoinHandle<()>>,
     subscription: Option<tokio::task::JoinHandle<()>>,
-    /// Terminals this connection feeds through `corral wrap`.
+    /// Terminals this connection feeds through `odnu wrap`.
     wrapped: Vec<u64>,
 }
 
@@ -1812,7 +1812,7 @@ async fn dispatch(
     let p = req.params.clone();
     let reply: Reply = match req.method.as_str() {
         "hello" => Ok(json!({
-            "server": "corral",
+            "server": "odnu",
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": proto::PROTOCOL,
             "features": proto::FEATURES,
@@ -2003,7 +2003,7 @@ async fn dispatch(
                 return Err((code::PARAMS, format!("{} holds an earlier run's turns, restored from the ledger; it has nothing to restart", t.label())));
             }
             if t.wrapped {
-                return Err((code::PARAMS, format!("{} runs in another terminal through corral wrap; restart it there", t.label())));
+                return Err((code::PARAMS, format!("{} runs in another terminal through odnu wrap; restart it there", t.label())));
             }
             match t.life {
                 Life::Running { .. } => {
@@ -2286,7 +2286,7 @@ struct WrapOpenParams {
     session: Option<String>,
 }
 
-/// Input for a wrapped program (corral send, keys, the TUI) goes back down the
+/// Input for a wrapped program (odnu send, keys, the TUI) goes back down the
 /// wrapper's connection.
 fn wrap_input(
     conn: &Conn,
@@ -2316,8 +2316,8 @@ fn wrap_info(core: &Core, id: u64) -> Value {
     v
 }
 
-/// `corral wrap` registers a terminal whose program runs in another terminal (tmux,
-/// herdr, a plain window). It gets corral's emulator, status, attention and turns;
+/// `odnu wrap` registers a terminal whose program runs in another terminal (tmux,
+/// herdr, a plain window). It gets Odnu's emulator, status, attention and turns;
 /// the wrapper feeds it, and input for the program goes back to the wrapper.
 fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     let q: WrapOpenParams = params(p)?;
@@ -2416,7 +2416,7 @@ struct WrapFeedParams {
     signal: Option<String>,
 }
 
-/// What `corral wrap` reports about the program it runs, for a terminal it opened.
+/// What `odnu wrap` reports about the program it runs, for a terminal it opened.
 fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply {
     let q: WrapFeedParams = params(p)?;
     let mut core = lock(shared);
@@ -2973,7 +2973,11 @@ fn ledger_index() -> PathBuf {
 }
 
 fn remembered_ledgers() -> Vec<PathBuf> {
-    let text = std::fs::read_to_string(ledger_index()).unwrap_or_default();
+    read_index(&ledger_index())
+}
+
+fn read_index(file: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
     let mut seen = BTreeSet::new();
     text.lines()
         .filter(|l| !l.is_empty())
@@ -3090,6 +3094,13 @@ fn merged(
 /// nothing. A turn that was still open when the server stopped is closed now, with
 /// the files as they are, so its changes can still be reviewed.
 fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
+    // The repositories corral noted, before the rename, join the list: their turns
+    // carry over.
+    if let Some(old) = paths::old_state_dir() {
+        for root in read_index(&old.join("ledgers")) {
+            remember_ledger(&root);
+        }
+    }
     let mut known = HashSet::new();
     for root in remembered_ledgers() {
         let Some(repo) = ledger::find_repo(&root).filter(|r| r.root == root) else {
@@ -4345,7 +4356,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         .name("ledger".into())
         .spawn(move || ledger_worker(worker, jobs_rx, scratch, known))?;
     eprintln!(
-        "corral {} listening on {}",
+        "odnu {} listening on {}",
         env!("CARGO_PKG_VERSION"),
         socket.display()
     );

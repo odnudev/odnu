@@ -1,20 +1,20 @@
-# corral
+# Odnu
 
 **A runtime for coding agents.** Terminals that keep running after you leave,
-and through a restart, upgrade or crash of corral itself, one API that the TUI,
+and through a restart, upgrade or crash of Odnu itself, one API that the TUI,
 the CLI, your agents and your tools all share, agent
 status that comes from the agents themselves (OSC 7501), never from scraping
 their screens, and **a review queue where every agent turn is a diff you can
 keep or undo.**
 
 ```console
-$ corral run --bg --name agent -- sh examples/fake-agent.sh
+$ odnu run --bg --name agent -- sh examples/fake-agent.sh
 t1	agent
-$ corral send agent "delete the cache" --wait
+$ odnu send agent "delete the cache" --wait
 t1 turn: blocked Allow deleting build/?
-$ corral send agent y --wait
+$ odnu send agent y --wait
 t1 turn: done Finished: delete the cache
-$ corral ls
+$ odnu ls
 ID    NAME             STATUS       WHAT
 t1    agent            done!        Finished: delete the cache
 t2    build            quiet~       cargo watch -x test
@@ -30,16 +30,16 @@ still gets its turns recorded, inferred from typing and quiet and marked the sam
 
 ## Why it is built this way
 
-corral is a deliberately different take on the agent-multiplexer idea:
+Odnu is a deliberately different take on the agent-multiplexer idea:
 
-| Decision | What corral does | Why |
+| Decision | What Odnu does | Why |
 |---|---|---|
 | **Runtime first** | A headless server owns the PTYs, the screens and the status. The TUI is one client of the public API, with no private socket and no server-side UI. | Every surface (TUI, CLI, agents, services, a future phone app) sees the same facts, and an API the TUI depends on can't be incomplete. |
 | **Status is a protocol** | [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (rev 0.4), implemented to the letter. Claude Code (2.1.295+), Codex (0.172), Pi and Crush emit it. | No regexes against other vendors' UIs, so no breakage every time an agent changes its spinner. Status arrives in order with the output, so there are no stale or out-of-order hook reports, and it passes through SSH, containers and wrappers. |
 | **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. Agents among them (Gemini CLI) get turns inferred from typing and quiet, marked as inferred. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
 | **Tools can report too** | `status.report` lets a hook, a gate or CI attach a record to a terminal under a source name. | Agent hooks can't emit OSC 7501 through the agent itself, so a tool outside the terminal needs another way to say "this pane needs you, and why". |
 | **Desktop notifications need you** | An OSC 777 `notify` from any program raises attention (`notice`) until you look, flashes in the TUI, and is kept on the turn it happened in. | Termaxa refuses a command under Claude Code by sending one through the agent's hook, and the agent keeps working, so no status ever shows the refusal. A notification that only pops up once is easy to miss. |
-| **Terminals outlive the server** | Each program runs under a small holder process that keeps its terminal open. When the server stops, crashes or is upgraded, the programs keep running, and the next server takes them over: the same ids, screens, status and open turns. After a reboot they come back stopped, a key away from running again. | Upgrading corral, or a bug in it, must never cost you a running agent or the turn it is in. |
+| **Terminals outlive the server** | Each program runs under a small holder process that keeps its terminal open. When the server stops, crashes or is upgraded, the programs keep running, and the next server takes them over: the same ids, screens, status and open turns. After a reboot they come back stopped, a key away from running again. | Upgrading Odnu, or a bug in it, must never cost you a running agent or the turn it is in. |
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
@@ -48,8 +48,8 @@ corral is a deliberately different take on the agent-multiplexer idea:
 ## Quick start
 
 ```sh
-cargo install --path .        # one binary: corral
-corral                        # the TUI; starts the server if needed
+cargo install --path .        # one binary: odnu
+odnu                          # the TUI; starts the server if needed
 ```
 
 In the TUI, press **Ctrl-b** then:
@@ -78,7 +78,7 @@ The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and t
 from output timing. `!` means it needs you: blocked, an unseen error or done, a
 failed exit, or the bell. Looking at a terminal clears done, error and the bell.
 
-**The board.** Ctrl-b `b` (or `corral board`) shows every terminal on one screen,
+**The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
 in four columns by what it needs from you: **Needs you** (a question, an error, a
 failed exit, a refusal from Termaxa), **Working**, **To review** (a finished turn
 with files to keep or undo, or one you haven't looked at) and **Idle**. Each card
@@ -109,15 +109,15 @@ to the top and bottom, and `q` goes back. So does the wheel scrolling down to th
 bottom. A program that draws a full screen of its own (an editor, a pager) has no
 scrollback here; its own keys scroll it.
 
-**Restarts and upgrades.** `corral server stop` stops only the server: every
+**Restarts and upgrades.** `odnu server stop` stops only the server: every
 terminal keeps running, and the next server takes them all over as they were, with
-the same ids and names, screens, status and open turns. Any corral command starts
-it, the TUI waits for it, and agents run through `corral wrap` come back to it. So
-upgrading is `cargo install --path . --locked && corral server stop`.
-`corral server stop --kill` ends every terminal too. After the machine restarts, the
+the same ids and names, screens, status and open turns. Any `odnu` command starts
+it, the TUI waits for it, and agents run through `odnu wrap` come back to it. So
+upgrading is `cargo install --path . --locked && odnu server stop`.
+`odnu server stop --kill` ends every terminal too. After the machine restarts, the
 terminals come back stopped, with their names, folders and commands: Ctrl-b `r` (or
-`corral restart ID`) starts one again, and ones set to `--restart always` start by
-themselves. Each running terminal has a small `corral-hold` process that keeps it
+`odnu restart ID`) starts one again, and ones set to `--restart always` start by
+themselves. Each running terminal has a small `odnu-hold` process that keeps it
 open. One server runs per session: one started while the last is still stopping
 waits for it.
 
@@ -127,27 +127,46 @@ program that asks for the mouse gets its clicks and its wheel, at its own cells;
 Shift and the wheel still scroll back. To select text, drag with Shift held, or turn
 the mouse off with Ctrl-b `m` and drag as usual.
 
+### Coming from corral
+
+Odnu was called corral until 0.12. It keeps its sockets, state and config in
+folders of its own, so it can't take over the terminals a corral server runs.
+Before switching, end them once with `corral server stop --kill` (then
+`cargo uninstall corral` removes the old binary). Your turns and your config carry
+over:
+
+- Odnu reads a repository's `refs/corral/ledger` until it first saves to
+  `refs/odnu/ledger`, and it finds the repositories listed in
+  `~/.local/state/corral/ledgers`. The old ref stays as corral left it until you
+  delete it; a repository forgets its ledger once both refs are gone.
+- `~/.config/corral/config.toml` is read while `~/.config/odnu/config.toml`
+  doesn't exist. Move it there to make it Odnu's.
+
+The names don't carry over. The command is `odnu`, and each `CORRAL_` variable is
+now `ODNU_`, including `ODNU_SOCKET`, `ODNU_TERMINAL_ID` and the `ODNU` marker every
+terminal gets. Scripts and hooks that use the old names need the new ones.
+
 ## Review: every agent turn is a diff you can keep or undo
 
 A **turn** runs from the moment an agent reports `working` until it settles on
 `done`, `idle` or `error`. Permission prompts stay inside the turn, including
 when the agent clears its status once the prompt is answered (Claude Code does)
-and carries on without a fresh `working`. corral
+and carries on without a fresh `working`. Odnu
 snapshots the repository when the turn starts and when it ends, so the turn
 becomes exactly what that agent changed in that turn, shell edits included:
 
 ```console
-$ corral turns
+$ odnu turns
 t1   alpha          turn 1   unreviewed  2 files  +2    -0    Finished: add the parser
 t2   beta           turn 1   unreviewed  2 files  +2    -1    Finished: write docs
-$ corral diff alpha 1
-$ corral undo beta 1
+$ odnu diff alpha 1
+$ odnu undo beta 1
 t2 turn 1 undone: restored [NOTES.fake.md, fake-out/1.txt] deleted []
 backup of the files as they were: git restore --source=5b56e53f24… -- <path>
-$ corral keep alpha 1
+$ odnu keep alpha 1
 ```
 
-In the TUI, **Ctrl-b v** (or `corral review`) opens the queue: every unreviewed
+In the TUI, **Ctrl-b v** (or `odnu review`) opens the queue: every unreviewed
 turn across all agents, each with its prompt, its result and a colored diff.
 
 | Key | Action |
@@ -164,8 +183,8 @@ How it stays safe and honest:
 
 - **Your repo is untouched.** Snapshots are tree objects written from a *copy*
   of the index. Your index, HEAD, branches, tags and `git status` are untouched,
-  and that is tested byte for byte. corral adds one ref of its own,
-  `refs/corral/ledger`, which keeps the ledger (see below).
+  and that is tested byte for byte. Odnu adds one ref of its own,
+  `refs/odnu/ledger`, which keeps the ledger (see below).
 - **Undo checks first.** It only restores files that still match what the turn
   left. If any was edited since, nothing is touched unless you force it.
   Forcing first snapshots the current state as a backup.
@@ -194,24 +213,24 @@ Limits:
   over 64 KB keeps its end, marked with `…`.
 
 The ledger survives a restart. Each repository's turns, with their prompts and
-reviews, are saved under one ref, `refs/corral/ledger`: a tree holding
+reviews, are saved under one ref, `refs/odnu/ledger`: a tree holding
 `turns.jsonl` and every snapshot those turns name, so `git gc` keeps them. It sits
 outside branches and tags, so it isn't pushed or cloned unless you ask, and
 `git log --all` doesn't show it. A terminal that outlives the server keeps its turns,
 an open one included. Each earlier run whose terminal is gone (ended with `--kill`,
-say) comes back as a restored terminal: its turns are in `corral turns` and the
-review queue, with keep, undo and redo, and `corral ls --all` lists it. A turn still
+say) comes back as a restored terminal: its turns are in `odnu turns` and the
+review queue, with keep, undo and redo, and `odnu ls --all` lists it. A turn still
 open when its terminal went is closed then, diffed to the files as they are. Turns waiting for
 review stay until reviewed; reviewed ones are dropped after 30 days, and their
 snapshots go at the next `git gc`. The repositories with a ledger are listed in
-`~/.local/state/corral/ledgers`, so they are found again; deleting the ref
-(`git update-ref -d refs/corral/ledger`) forgets a repository's ledger.
+`~/.local/state/odnu/ledgers`, so they are found again; deleting the ref
+(`git update-ref -d refs/odnu/ledger`) forgets a repository's ledger.
 
 ### Agents that report nothing
 
 Claude Code, Codex, Pi and Crush say when they start and finish work. Gemini CLI
-(0.71) doesn't, so corral infers its turns from what is typed and what it prints, and
-marks them with `~` (`turn 3~` in `corral turns`, and a note in the review queue):
+(0.71) doesn't, so Odnu infers its turns from what is typed and what it prints, and
+marks them with `~` (`turn 3~` in `odnu turns`, and a note in the review queue):
 
 - A turn opens when Enter is pressed on typed text: a prompt. So does Enter after Up
   or Down with nothing typed, which sends a prompt from the agent's history; that
@@ -226,7 +245,7 @@ marks them with `~` (`turn 3~` in `corral turns`, and a note in the review queue
 
 This is on by itself for Gemini CLI, found by its command name (`gemini`, also
 behind `env`, `npx` or `node`). Any other program that reports nothing gets it with
-`corral run --infer-turns` or `corral wrap --infer-turns`. A program that reports
+`odnu run --infer-turns` or `odnu wrap --infer-turns`. A program that reports
 its status, even once, has turns that follow its reports instead.
 
 Because the edges are guessed, a few things come out differently than with an agent
@@ -250,11 +269,11 @@ Claude Code's own session log: every command, edit, read, fetch and subagent, an
 what failed with what came back.
 
 ```console
-$ corral turns
+$ odnu turns
 t1   claude         turn 1   unreviewed  1 files  +3    -0    Added the parser tests
      ran 3 commands · 1 edit · 2 reads · 1 other · 1 failed
      ✗ $ cargo test parser → Exit code 101 · error[E0425]: cannot find function `parse_line`
-$ corral ran claude 1
+$ odnu ran claude 1
 t1 turn 1: ran 3 commands · 1 edit · 2 reads · 1 other · 1 failed
    +0:04  read src/parser.rs
    +0:06  agent Find the existing tests
@@ -272,7 +291,7 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](docs/PROTOCOL.
 
 - **How the log is found.** While Claude Code runs, it keeps
   `<config>/sessions/<pid>.json`, which names its session. `<config>` is
-  `$CLAUDE_CONFIG_DIR` from the program's own environment, or `~/.claude`. corral
+  `$CLAUDE_CONFIG_DIR` from the program's own environment, or `~/.claude`. Odnu
   takes the session of the terminal's program, or of one it started (from a shell,
   say), and reads `<config>/projects/<folder>/<session>.jsonl` and the logs of its
   subagents.
@@ -295,72 +314,72 @@ lock.
 
 ## Alongside herdr, tmux, or any terminal
 
-Keep the multiplexer you use. `corral wrap` records an agent that runs in a tmux
+Keep the multiplexer you use. `odnu wrap` records an agent that runs in a tmux
 pane, a herdr pane or a plain window, with the same status, attention and review
-queue as corral's own terminals:
+queue as Odnu's own terminals:
 
 ```sh
 # in a tmux pane, a herdr pane, or any terminal
-corral wrap -- claude
+odnu wrap -- claude
 ```
 
 - **Nothing changes on screen.** The agent gets a PTY of its own, and every byte
   reaches your terminal unchanged.
-- **corral keeps a copy.** It holds the agent's screen and records its turns.
-  `corral ls` lists the agent, `corral turns` and the review queue show its turns,
-  and input from `corral send` or the TUI reaches it.
-- **Your terminal owns it.** The terminal it runs in decides its size, and corral
+- **Odnu keeps a copy.** It holds the agent's screen and records its turns.
+  `odnu ls` lists the agent, `odnu turns` and the review queue show its turns,
+  and input from `odnu send` or the TUI reaches it.
+- **Your terminal owns it.** The terminal it runs in decides its size, and Odnu
   can't restart it.
-- **Your terminal answers the agent's questions,** as it would without corral, all
+- **Your terminal answers the agent's questions,** as it would without Odnu, all
   but one. Agents ask whether status is supported with the OSC 7501 probe followed
   by `CSI c`, and take whichever answer arrives first. tmux doesn't know OSC 7501, so
-  `corral wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
+  `odnu wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
   to it into the probe's answer, in the right place. Without that, Claude Code in
   tmux reported no status at all.
 - **It goes by the agent's name.** herdr picks the agent in a pane by the name of
   the pane's program, so on Linux the wrapper takes the agent's name (`claude`).
-  herdr then tracks it as it would without corral. The full command line still
-  says `corral wrap`.
+  herdr then tracks it as it would without Odnu. The full command line still
+  says `odnu wrap`.
 - **It never gets in the agent's way:**
   - With no server to reach, the agent runs anyway, with a one-line note.
-  - Inside one of corral's own terminals, it runs directly, since that terminal
+  - Inside one of Odnu's own terminals, it runs directly, since that terminal
     already records it.
   - If the server goes away mid-run, the agent carries on.
   - When the pane closes, the agent gets the hangup a terminal would give it. If the
-    wrapper itself is killed, corral records a hangup and closes the open turn.
+    wrapper itself is killed, Odnu records a hangup and closes the open turn.
 
 Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
-prompt became one turn with the right files, and `corral send`, resizing and closing
+prompt became one turn with the right files, and `odnu send`, resizing and closing
 the pane all came through (42 of 42 checks, [report](docs/trials/wrap-tmux-claude-code-2.1.332.md)).
 And in herdr 0.9.5: herdr saw each wrapped pane as Claude Code and showed it idle after
-every turn, while corral recorded the same turns (50 of 50 checks,
+every turn, while Odnu recorded the same turns (50 of 50 checks,
 [report](docs/trials/wrap-herdr-claude-code-2.1.332.md)). With herdr's interface
 attached and the prompts typed through it, its sidebar showed each agent at rest after
-every turn, and resizing its window reached both agents and corral (57 of 57,
+every turn, and resizing its window reached both agents and Odnu (57 of 57,
 [report](docs/trials/wrap-herdr-interface-claude-code-2.1.332.md)).
 
 ## Driving it from agents and scripts
 
-Every terminal gets `CORRAL_SOCKET` and `CORRAL_TERMINAL_ID`, so an agent
-running inside corral can drive corral, and the terminals it starts record it
+Every terminal gets `ODNU_SOCKET` and `ODNU_TERMINAL_ID`, so an agent
+running inside Odnu can drive Odnu, and the terminals it starts record it
 as their parent:
 
 ```sh
-id=$(corral run --bg --name worker -- claude | cut -f1)
-corral send "$id" "Write tests for src/status.rs" --wait   # returns when the turn ends
-corral read "$id" --lines 200
-corral wait "$id" --until attention --timeout 600          # exit code 124 on timeout
-corral keys "$id" down enter                               # answer a menu
+id=$(odnu run --bg --name worker -- claude | cut -f1)
+odnu send "$id" "Write tests for src/status.rs" --wait   # returns when the turn ends
+odnu read "$id" --lines 200
+odnu wait "$id" --until attention --timeout 600          # exit code 124 on timeout
+odnu keys "$id" down enter                               # answer a menu
 ```
 
-`corral run` without `--bg` attaches when you're at a terminal. In a script, it
+`odnu run` without `--bg` attaches when you're at a terminal. In a script, it
 waits for the program to exit, prints the screen, and passes the exit code through.
 
 A script can report its own status in-band:
 
 ```sh
-corral emit working --msg "Syncing photos" --app rsync
-rsync -a ~/Photos backup:/photos && corral emit done --msg "Photos synced" || corral emit error --msg "rsync failed"
+odnu emit working --msg "Syncing photos" --app rsync
+rsync -a ~/Photos backup:/photos && odnu emit done --msg "Photos synced" || odnu emit error --msg "rsync failed"
 ```
 
 A desktop notification (`ESC ] 777 ; notify ; <title> ; <body> BEL`) needs you
@@ -368,24 +387,24 @@ until you look at its terminal. Termaxa sends one when it refuses a command unde
 Claude Code, so a refusal shows up with no setup:
 
 ```text
-$ corral ls
+$ odnu ls
 ID    NAME             STATUS       WHAT
 t2    claude           working!     Termaxa: refused: Force pushes are blocked by policy. Open…
 ```
 
 The TUI flashes it in the footer (`⚠ claude t2 · Termaxa: refused: …`) and marks the
 terminal until you look. Having the terminal on screen doesn't count, since you may
-be away. Switching to it (Ctrl-b a), typing into it, or `corral ack` does, and
-switching shows the refusal again first. `corral turns` and the review queue mark
+be away. Switching to it (Ctrl-b a), typing into it, or `odnu ack` does, and
+switching shows the refusal again first. `odnu turns` and the review queue mark
 the turn it happened in.
 
 A tool outside the terminal can report through the API:
 
 ```sh
 # e.g. from a CI job or a deploy script:
-corral status "$CORRAL_TERMINAL_ID" --source deploy blocked --kind question \
+odnu status "$ODNU_TERMINAL_ID" --source deploy blocked --kind question \
   --msg "Staging is red: deploy anyway?"
-corral status "$CORRAL_TERMINAL_ID" --source deploy --clear
+odnu status "$ODNU_TERMINAL_ID" --source deploy --clear
 ```
 
 External records follow the spec's lifetime rules. `working`, `blocked` and
@@ -393,7 +412,7 @@ External records follow the spec's lifetime rules. `working`, `blocked` and
 
 ## Services
 
-`~/.config/corral/config.toml`:
+`~/.config/odnu/config.toml`:
 
 ```toml
 # shell = ["zsh"]            # default program for new terminals
@@ -404,7 +423,7 @@ External records follow the spec's lifetime rules. `working`, `blocked` and
 
 [[service]]
 name = "attention"
-argv = ["sh", "/path/to/corral/examples/attention-service.sh"]
+argv = ["sh", "/path/to/odnu/examples/attention-service.sh"]
 # cwd = "~/code/app"
 # restart = "always"         # always (default) | on-failure | never
 # env = { SLACK_WEBHOOK = "..." }
@@ -412,8 +431,8 @@ argv = ["sh", "/path/to/corral/examples/attention-service.sh"]
 
 Services start with the server, get the environment your login shell would
 give, restart with backoff, keep running when the server restarts, and are ended
-(with their whole session) by `corral server stop --kill`.
-`examples/attention-service.sh` is a complete one: it follows `corral events` and
+(with their whole session) by `odnu server stop --kill`.
+`examples/attention-service.sh` is a complete one: it follows `odnu events` and
 announces every terminal that starts needing you. Swap its `print` for
 `notify-send`, `osascript`, or a webhook.
 
@@ -422,15 +441,15 @@ announces every terminal that starts needing you. Swap its `print` for
 The protocol runs over any byte stream:
 
 ```sh
-corral --via "ssh box corral connect" ls
-corral --via "ssh box corral connect"        # the TUI, for box's terminals
+odnu --via "ssh box odnu connect" ls
+odnu --via "ssh box odnu connect"        # the TUI, for box's terminals
 ```
 
 ## The protocol
 
 See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 `{"jsonrpc":"2.0","id":1,"method":"hello"}`, then use `terminal.*`,
-`status.*` and `events.subscribe`. `corral methods` lists everything.
+`status.*` and `events.subscribe`. `odnu methods` lists everything.
 
 ## What is tested
 
@@ -456,15 +475,15 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   `gemini` gets inferred turns by itself, also behind a launcher; the same program
   under another name doesn't, and a program that reports status never does.
 - **External reports:** they raise attention, refuse control characters, and drop on exit.
-- **`corral wrap`:**
+- **`odnu wrap`:**
   - The API feeds a terminal whose program runs elsewhere. Status comes from its
     output, and what's typed becomes the turn's prompt.
-  - Input sent through corral comes back to the wrapper. The outer terminal decides
+  - Input sent through Odnu comes back to the wrapper. The outer terminal decides
     the size, and restart is refused.
   - Only the opening connection may feed it, and a wrapper that vanishes means a
     hangup that closes the open turn.
   - The real wrapper, inside a terminal, records typed input and input sent through
-    corral as two turns with their files.
+    Odnu as two turns with their files.
   - It passes on the program's exit code, and it runs the program directly when it
     can't record.
   - Inside tmux, a program that asks what Claude Code asks first (background colour,
@@ -474,7 +493,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   - Answers from the terminal (colour, version, the probe's) never end up in a
     turn's prompt.
   - The wrapper goes by the agent's name, so herdr can see the agent. Its command
-    line stays corral's.
+    line stays Odnu's.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, and text that tries to reorder or
   control the screen. A notice is attention until acked, a permission prompt
@@ -484,7 +503,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   switch to it (also when the TUI starts after it arrived), type into it, or pick
   it again.
 - **Restarts:** policies back off, and an explicit kill stops them.
-- **Terminals that outlive the server:** through `corral server stop` and a new
+- **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,
   colours included, and still take input. A program printing all along loses not one
   line, and one that prints far more than a terminal holds unread never blocks while
@@ -492,10 +511,10 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   its exit code by the next. A crashed server (`kill -9`) loses no terminal either.
   An agent's open turn stays open across the restart and ends with every file and
   every call it made, before the restart and after. An agent run through
-  `corral wrap` comes back to the next server with its turn, after a stop and after a
+  `odnu wrap` comes back to the next server with its turn, after a stop and after a
   crash, and lets go after `--kill`. The TUI waits for the next server and comes back
   to the terminal it showed. After a reboot (holders killed), terminals come back
-  stopped, without raising attention, and start again on `corral restart`; one set
+  stopped, without raising attention, and start again on `odnu restart`; one set
   to restart always starts by itself. They get the login environment, or their own
   with `restore_env = "saved"`. A server started while the last one still holds the
   session waits for it, and one started while a server listens leaves at once. Unit
@@ -511,9 +530,9 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 - **Attach and events:** a snapshot, then ordered output; events are sequenced.
 - **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
   get JSON-RPC errors.
-- **The TUI:** it runs inside a corral terminal, draws the sidebar, starts a shell on
+- **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
   Ctrl-b c, and exits cleanly on Ctrl-b d.
-- **The board:** `corral board` shows an agent asking a question under Needs you
+- **The board:** `odnu board` shows an agent asking a question under Needs you
   with its question, one with a finished turn under To review with "2 files" and its
   prompt, and a shell under Idle. Enter opens the selected terminal, Ctrl-b `b`
   brings the board back, `l` moves across, `v` opens that turn in the review queue,
@@ -567,7 +586,9 @@ reads (slow viewers get a fresh snapshot instead of a growing queue).
 
 ## Tested with Claude Code
 
-`scripts/real-agent-trial.py` runs a real agent inside corral in a scratch repo and
+(The reports in `docs/trials/` predate the rename, so they call Odnu corral.)
+
+`scripts/real-agent-trial.py` runs a real agent inside Odnu in a scratch repo and
 checks the turn ledger against the disk. With Claude Code 2.1.332 (Docker on a
 Windows laptop, `docker/Dockerfile`) it passed 26 of 26 checks:
 
@@ -593,7 +614,7 @@ Then on a real repository, a clone of a production Astro site (46 tracked files,
   cleared by id when they end. Turns follow the agent's own record, so these don't
   open or close turns.
 - When a background task it started ends, Claude Code starts a turn by itself to say
-  so. corral records that as a turn of its own and labels it "(started by the agent)".
+  so. Odnu records that as a turn of its own and labels it "(started by the agent)".
 - Now and then a permission prompt ignores an Enter pressed the moment it appears
   (seen with subagents' prompts and with the agent's own). Anything that answers
   prompts for an agent should check the prompt went away; the trial harness answers
@@ -621,23 +642,23 @@ appeared:
 - Claude Code showed the call as "Not run · permission denied" with Termaxa's reason,
   and wrote the hook's notification to the terminal byte for byte, within 0.1 s of
   reporting what it was doing.
-- corral raised it as attention while the agent was still `working`, kept it on the
+- Odnu raised it as attention while the agent was still `working`, kept it on the
   turn, and it was still waiting when the turn ended about 3 s later.
 
 The reports are in [docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md](docs/trials/termaxa-refusal-930f6eb-claude-code-2.1.332.md)
 and [docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md](docs/trials/termaxa-refusal-d897d24-claude-code-2.1.332.md).
 
-Then the same scratch-repo trial under `corral wrap` (`corral-trial wrap`): each Claude
+Then the same scratch-repo trial under `odnu wrap` (`odnu-trial wrap`): each Claude
 Code ran in a tmux pane (tmux 3.3a), and the prompts were typed into the pane. It passed
 42 of 42 checks:
 
 - Every prompt became exactly one turn holding the files that changed on disk, as in
-  corral's own terminals. Each turn's input was the prompt typed in the pane, and the
-  pane showed what corral showed.
-- Permission answers and Esc went through corral and reached the agent. A resize in
-  tmux reached corral, and closing the pane ended the agent (exit code 129) with no
+  Odnu's own terminals. Each turn's input was the prompt typed in the pane, and the
+  pane showed what Odnu showed.
+- Permission answers and Esc went through Odnu and reached the agent. A resize in
+  tmux reached Odnu, and closing the pane ended the agent (exit code 129) with no
   turn left open.
-- Claude Code reports status there only because corral answers the probe in tmux's
+- Claude Code reports status there only because Odnu answers the probe in tmux's
   place. Without that, it reported nothing in four runs out of four.
 
 The report is in [docs/trials/wrap-tmux-claude-code-2.1.332.md](docs/trials/wrap-tmux-claude-code-2.1.332.md).
@@ -649,10 +670,10 @@ to "No, exit"; a plain `claude` on some plans starts in auto mode, which never a
 command without asking. To run the trial yourself:
 
 ```sh
-docker build -t corral-trial -f docker/Dockerfile .
-docker run -it --rm -v corral-home:/home/node corral-trial login   # once
-docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial
-docker run --rm -v corral-home:/home/node -v "$PWD/trial-out:/out" corral-trial wrap   # in tmux panes
+docker build -t odnu-trial -f docker/Dockerfile .
+docker run -it --rm -v odnu-home:/home/node odnu-trial login   # once
+docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial
+docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial wrap   # in tmux panes
 ```
 
 To run your own prompts on a clone of a real repo, write a task file in `scripts/tasks/`
@@ -662,24 +683,24 @@ then mount the repo read-only. The trial works on a clone with no remote, so the
 is only read:
 
 ```sh
-docker run --rm -v corral-home:/home/node -v /path/to/repo:/src:ro -v "$PWD/trial-out:/out" corral-trial repo TASKS
+docker run --rm -v odnu-home:/home/node -v /path/to/repo:/src:ro -v "$PWD/trial-out:/out" odnu-trial repo TASKS
 ```
 
 For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
 `rust:1-bookworm`, with clippy and rustfmt added (the official image has neither).
 
 `docker/Dockerfile.herdr` adds herdr, built from source, to the trial image, and
-`corral-trial herdr` runs the scratch-repo trial with each agent in a herdr pane. On top
+`odnu-trial herdr` runs the scratch-repo trial with each agent in a herdr pane. On top
 of the tmux checks, herdr must see the pane's program as the agent, know the agent, and
 show Claude Code at rest after each turn. With Claude Code 2.1.332 and herdr 0.9.5 it
 passed 50 of 50. herdr's headless server didn't resize a pane's terminal when it split
-the pane, so that run had no resize for corral to follow.
+the pane, so that run had no resize for Odnu to follow.
 
-`corral-trial herdr-interface` attaches herdr's own interface as well, in a tmux
+`odnu-trial herdr-interface` attaches herdr's own interface as well, in a tmux
 window, and types each prompt through it after focusing the agent's pane with
 `herdr agent focus`. Enter is pressed only once the text shows in that pane. It also
 checks that the interface sizes the panes, that its sidebar shows each agent at rest
-after each turn, and that resizing its window reaches every wrapped agent and corral.
+after each turn, and that resizing its window reaches every wrapped agent and Odnu.
 herdr gets a config of the trial's own: no first-run screens or update checks, and
 sidebar rows that read "pane agent state". With Claude Code 2.1.332 it passed 57 of 57.
 
@@ -690,18 +711,18 @@ it ran.
 `termaxa-refusal` checks a Termaxa refusal under real Claude Code. It builds Termaxa
 from the mounted repo, registers it with `termaxa init --claude-code`, and asks the
 agent to run one command the policy refuses. Each link gets its own check: Termaxa's
-record of the refusal, the notification in the terminal's output, corral's attention
+record of the refusal, the notification in the terminal's output, Odnu's attention
 while the agent keeps working, the turn, and the attention still waiting afterwards.
 `termaxa-refusal-selftest` runs the same with a stand-in for Claude Code
 (`examples/fake-hook-agent.py`) that runs the registered hook, so it needs no login:
 
 ```sh
-docker build -t corral-trial-rust -f docker/Dockerfile.rust .
-docker run --rm -v corral-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" corral-trial-rust repo termaxa-refusal
+docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
+docker run --rm -v odnu-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-refusal
 ```
 
 What each turn ran was checked with Claude Code 2.1.332 itself, in a terminal of
-corral's, against a scripted stand-in for the model API on localhost (so no login).
+Odnu's, against a scripted stand-in for the model API on localhost (so no login).
 Each turn listed what the session log held: commands that worked, a command that
 failed with its exit code and stderr, a file written, a subagent's own command under
 its task, and a prompt answered no. The last call of a turn reached the log after the
@@ -725,7 +746,7 @@ answered with `1` and once with Enter, and came out as one turn with the file's 
 content. `/help` came out as an empty turn of its own, and a prompt sent again from
 history (Up, Enter) as a turn of its own. A menu answered with Down and Enter after
 the turn had ended there split it in two, as described above. The same stand-in ran
-under `corral wrap --infer-turns` in tmux, where what was typed in tmux opened the
+under `odnu wrap --infer-turns` in tmux, where what was typed in tmux opened the
 turn. What each turn ran is read only from Claude Code's session log, so Codex's and
 Gemini's turns list no calls.
 
@@ -773,8 +794,8 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
-| `scripts/real-agent-trial.py` | Runs a real agent inside corral and checks its turns against the disk |
-| `docker/` | Linux image with corral and Claude Code, for the trial (works from Windows and macOS) |
+| `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
+| `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing) and an example service |
 
 ## License

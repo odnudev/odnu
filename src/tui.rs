@@ -14,7 +14,7 @@
 //! and the wheel still scroll back). Shift-drag selects text; Ctrl-b m turns the
 //! mouse off, so a plain drag does.
 //!
-//! Review mode (Ctrl-b v, or `corral review`) lists every finished agent turn
+//! Review mode (Ctrl-b v, or `odnu review`) lists every finished agent turn
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
 //! it (U even over edits made since; a backup snapshot is kept), o opens its
 //! terminal, q goes back.
@@ -45,7 +45,7 @@ pub struct Options {
     pub board: bool,
     pub focus: Option<String>,
     pub sidebar: bool,
-    /// `corral run`: leave when the program exits, with its exit code.
+    /// `odnu run`: leave when the program exits, with its exit code.
     pub exit_with_program: bool,
     /// The server is on this machine (not --via): new shells get our env and cwd.
     pub local: bool,
@@ -764,7 +764,7 @@ impl Ui {
                         .map(|d| d.display().to_string())
                 });
             json!({"cwd": cwd, "env": std::env::vars().collect::<BTreeMap<_, _>>(), "rows": rows, "cols": cols,
-                   "parent": std::env::var("CORRAL_TERMINAL_ID").ok()})
+                   "parent": std::env::var("ODNU_TERMINAL_ID").ok()})
         } else {
             json!({"cwd": self.current().map(|t| t.cwd.clone()), "rows": rows, "cols": cols})
         };
@@ -834,7 +834,7 @@ impl Ui {
     }
 
     /// A terminal went away: its pane closes, or, the last pane, shows the first
-    /// terminal left (`corral run` leaves instead).
+    /// terminal left (`odnu run` leaves instead).
     async fn gone(&mut self, id: &str) -> Result<Flow> {
         let Some(p) = self.pane_of(id) else {
             return Ok(Flow::Continue);
@@ -1218,7 +1218,7 @@ impl Ui {
         );
         let (rows, cols) = screen.size();
         // A program that asked for the mouse gets it, at its own cells; Shift and the
-        // wheel still read corral's scrollback.
+        // wheel still read Odnu's scrollback.
         if mode != vt100::MouseProtocolMode::None && !(m.wheel().is_some() && m.shift()) {
             let (col, row) = (m.x - body.x + 1, m.y - body.y + 1);
             let running = self.current().is_some_and(|t| t.life == "running");
@@ -1511,7 +1511,7 @@ impl Ui {
             }
             match key {
                 [PREFIX] => *prefix = true,
-                // Back to the terminal shown before; with none (`corral board`), out.
+                // Back to the terminal shown before; with none (`odnu board`), out.
                 b"q" | b"\x1b" if self.view().is_none() => return Ok(Flow::Quit(0)),
                 b"q" | b"\x1b" => {
                     self.board = None;
@@ -2248,9 +2248,7 @@ impl Ui {
 
 /// Greet a server and take its terminals: whether it gives scrollback, and the list.
 async fn greet(client: &Client) -> Result<(bool, Vec<TerminalInfo>)> {
-    let hello = client
-        .call("hello", json!({"client": "corral-tui"}))
-        .await?;
+    let hello = client.call("hello", json!({"client": "odnu-tui"})).await?;
     if hello["protocol"].as_u64() != Some(crate::proto::PROTOCOL as u64) {
         return Err(anyhow!(
             "server speaks protocol {}, this client speaks {}",
@@ -2314,7 +2312,7 @@ impl Ui {
         Some(notes)
     }
 
-    /// `corral run`, and its program ended while the server was away: leave with its code.
+    /// `odnu run`, and its program ended while the server was away: leave with its code.
     fn program_gone(&self) -> Option<i32> {
         let t = self.current()?;
         (self.exit_with_program && t.life == "exited").then(|| {

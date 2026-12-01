@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in for Claude Code that keeps a session log the way Claude Code 2.1 does,
-so corral's tests can check what each turn ran without Claude Code.
+so Odnu's tests can check what each turn ran without Claude Code.
 
 It reports status over OSC 7501. While it runs it keeps
 $CLAUDE_CONFIG_DIR/sessions/<pid>.json, which names its session, and it writes the
@@ -14,7 +14,7 @@ In a task that mentions "deny" it asks before each command, and logs the refusal
 unless the answer is y. A task that mentions "subagent" also hands `ls` to a
 subagent, which keeps a log of its own.
 
-Try:  CLAUDE_CONFIG_DIR=/tmp/cc corral run -- python3 examples/fake-claude.py
+Try:  CLAUDE_CONFIG_DIR=/tmp/cc odnu run -- python3 examples/fake-claude.py
 """
 
 import base64

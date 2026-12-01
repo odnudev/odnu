@@ -1,19 +1,19 @@
-//! `corral wrap -- PROGRAM`: run a program in this terminal (a tmux or herdr pane,
-//! any window) while corral records it like one of its own terminals: status,
+//! `odnu wrap -- PROGRAM`: run a program in this terminal (a tmux or herdr pane,
+//! any window) while Odnu records it like one of its own terminals: status,
 //! attention, and its turns in the ledger.
 //!
 //! The program gets a PTY of its own. Every byte it writes reaches this terminal
 //! unchanged, and a copy goes to the server; what you type reaches the program and
-//! the server. Input sent through corral (`corral send`, the TUI) comes back from
-//! the server. corral never stands in the program's way: if no server can be
+//! the server. Input sent through Odnu (`odnu send`, the TUI) comes back from
+//! the server. Odnu never stands in the program's way: if no server can be
 //! reached, or this already is one of its terminals, the program just runs. If the
 //! server goes away mid-run (a restart, an upgrade, a crash), the program carries on,
 //! and the wrapper comes back to the next server, starting it if need be: the same
 //! terminal, its turns, and what the program printed in between. Only a server
 //! stopped with `--kill` lets it go for good.
 //!
-//! This terminal answers the program's queries, as it would without corral. The one
-//! it may not know, the OSC 7501 status probe, corral answers in its place (see
+//! This terminal answers the program's queries, as it would without Odnu. The one
+//! it may not know, the OSC 7501 status probe, Odnu answers in its place (see
 //! [`Relay`]).
 use crate::client::Client;
 use crate::{paths, status};
@@ -147,8 +147,8 @@ fn b64(data: &[u8]) -> String {
 ///
 /// Programs ask whether a terminal takes OSC 7501 the usual way: the probe, then
 /// `CSI c`, which every terminal answers. If the probe's answer arrives first, status
-/// is supported. The terminal around `corral wrap` answers `CSI c` and every other
-/// query, but it may not know OSC 7501, and an answer from corral would arrive after
+/// is supported. The terminal around `odnu wrap` answers `CSI c` and every other
+/// query, but it may not know OSC 7501, and an answer from Odnu would arrive after
 /// its own. So the probe goes on to it as a `CSI c` of our own, and its answer to that
 /// one reaches the program as the probe's answer: in order, and exactly once.
 #[derive(Default)]
@@ -274,8 +274,8 @@ fn readable(fd: i32, ms: i32) -> bool {
 pub async fn run(opts: Options) -> Result<i32> {
     let socket = paths::socket_path(&opts.session);
     // Already in one of this server's terminals: it records the program anyway.
-    let inside = std::env::var_os("CORRAL_TERMINAL_ID").is_some()
-        && std::env::var_os("CORRAL_SOCKET").is_some_and(|s| std::path::Path::new(&s) == socket);
+    let inside = std::env::var_os("ODNU_TERMINAL_ID").is_some()
+        && std::env::var_os("ODNU_SOCKET").is_some_and(|s| std::path::Path::new(&s) == socket);
     if inside {
         return exec(&opts.argv, None);
     }
@@ -284,7 +284,7 @@ pub async fn run(opts: Options) -> Result<i32> {
         Err(e) => {
             return exec(
                 &opts.argv,
-                Some(format!("can't reach the corral server ({e:#})")),
+                Some(format!("can't reach the odnu server ({e:#})")),
             );
         }
     };
@@ -294,10 +294,7 @@ pub async fn run(opts: Options) -> Result<i32> {
     let notes = match line.open(client, &opts, &cwd, 0).await {
         Ok(notes) => notes,
         Err(e) => {
-            return exec(
-                &opts.argv,
-                Some(format!("the corral server refused ({e:#})")),
-            );
+            return exec(&opts.argv, Some(format!("the odnu server refused ({e:#})")));
         }
     };
     let id = line.id();
@@ -313,9 +310,9 @@ pub async fn run(opts: Options) -> Result<i32> {
     let mut cmd = CommandBuilder::new(&opts.argv[0]);
     cmd.args(&opts.argv[1..]);
     cmd.cwd(&cwd);
-    cmd.env("CORRAL", "1");
-    cmd.env("CORRAL_SOCKET", &socket);
-    cmd.env("CORRAL_TERMINAL_ID", &id);
+    cmd.env("ODNU", "1");
+    cmd.env("ODNU_SOCKET", &socket);
+    cmd.env("ODNU_TERMINAL_ID", &id);
     let mut child = match pty.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(e) => {
@@ -414,7 +411,7 @@ pub async fn run(opts: Options) -> Result<i32> {
     let master = Arc::new(Mutex::new(pty.master));
     let ended = Arc::new(AtomicBool::new(false));
 
-    // Input sent through corral (corral send, keys, the TUI). When the server goes, the
+    // Input sent through Odnu (odnu send, keys, the TUI). When the server goes, the
     // wrapper comes back to the next one, unless it was stopped with --kill. After a
     // crash, the next server has nothing of this screen: the program draws it again.
     {
@@ -488,7 +485,7 @@ pub async fn run(opts: Options) -> Result<i32> {
         });
     }
 
-    // This terminal resized: so is the program's, and corral's copy of its screen.
+    // This terminal resized: so is the program's, and Odnu's copy of its screen.
     {
         let (line, master) = (line.clone(), master.clone());
         tokio::spawn(async move {
@@ -563,11 +560,11 @@ pub async fn run(opts: Options) -> Result<i32> {
     Ok(code.unwrap_or_else(|| 128 + signal_number(signame.as_deref())))
 }
 
-/// Run the program in place of this process, as if corral weren't there.
+/// Run the program in place of this process, as if Odnu weren't there.
 fn exec(argv: &[String], why: Option<String>) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     if let Some(why) = why {
-        eprintln!("corral: {why}; running {} without recording it", argv[0]);
+        eprintln!("odnu: {why}; running {} without recording it", argv[0]);
     }
     let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
     bail!("{}: {err}", argv[0])
@@ -575,8 +572,8 @@ fn exec(argv: &[String], why: Option<String>) -> Result<i32> {
 
 /// Go by the program's name, as far as tools that look at this terminal's
 /// foreground process can tell. herdr, for one, picks the agent in a pane by that
-/// process's name, and would otherwise see `corral`. On Linux this sets the process
-/// name (`comm`, at most 15 bytes); the full command line still says `corral wrap`.
+/// process's name, and would otherwise see `odnu`. On Linux this sets the process
+/// name (`comm`, at most 15 bytes); the full command line still says `odnu wrap`.
 fn show_as(program: &str) {
     let name = std::path::Path::new(program)
         .file_name()

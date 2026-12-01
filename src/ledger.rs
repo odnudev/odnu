@@ -322,7 +322,7 @@ fn write_blob(repo: &Repo, sha: &str, mode: &str, dest: &Path) -> Result<()> {
         return Ok(());
     }
     let tmp = dest.with_file_name(format!(
-        ".{}.corral-tmp",
+        ".{}.odnu-tmp",
         dest.file_name().unwrap_or_default().to_string_lossy()
     ));
     std::fs::write(&tmp, &bytes)?;
@@ -391,11 +391,15 @@ pub fn restore(
     Ok(out)
 }
 
-/// The one ref corral keeps in a repository. It points at a tree holding
+/// The one ref Odnu keeps in a repository. It points at a tree holding
 /// `turns.jsonl`, one record per turn, and every snapshot those records name, so
 /// `git gc` keeps them. It sits outside branches and tags, so it isn't pushed or
 /// cloned unless asked for, and `git log --all` doesn't show it.
-pub const LEDGER_REF: &str = "refs/corral/ledger";
+pub const LEDGER_REF: &str = "refs/odnu/ledger";
+/// Where corral, Odnu's name before 0.12, kept the ledger. It is read while
+/// `LEDGER_REF` doesn't exist; the first save writes `LEDGER_REF` and leaves this
+/// one as it was.
+pub const OLD_LEDGER_REF: &str = "refs/corral/ledger";
 const LEDGER_FILE: &str = "turns.jsonl";
 
 /// The ledger as saved: the tree the ref pointed at (none before the first save),
@@ -407,11 +411,25 @@ pub struct Saved {
 }
 
 pub fn read_ledger(repo: &Repo) -> Result<Saved> {
+    if let Some(saved) = read_ref(repo, LEDGER_REF)? {
+        return Ok(saved);
+    }
+    // corral's records, as if nothing were saved yet: the first save writes them
+    // under LEDGER_REF.
+    Ok(read_ref(repo, OLD_LEDGER_REF)?
+        .map(|old| Saved {
+            tree: None,
+            records: old.records,
+        })
+        .unwrap_or_default())
+}
+
+fn read_ref(repo: &Repo, name: &str) -> Result<Option<Saved>> {
     let mut c = git(&repo.root, None);
-    c.args(["rev-parse", "-q", "--verify", LEDGER_REF]);
+    c.args(["rev-parse", "-q", "--verify", name]);
     let out = c.output().context("running git rev-parse")?;
     if !out.status.success() {
-        return Ok(Saved::default());
+        return Ok(None);
     }
     let tree = text(out.stdout);
     let mut c = git(&repo.root, None);
@@ -422,10 +440,10 @@ pub fn read_ledger(repo: &Repo) -> Result<Saved> {
         .filter(|l| !l.is_empty())
         .filter_map(|l| serde_json::from_slice(l).ok())
         .collect();
-    Ok(Saved {
+    Ok(Some(Saved {
         tree: Some(tree),
         records,
-    })
+    }))
 }
 
 /// Save `records` and the snapshot `trees` they name under `LEDGER_REF`, if the ref
@@ -483,7 +501,7 @@ mod tests {
     impl TempRepo {
         fn new(commit: bool) -> TempRepo {
             let dir = std::env::temp_dir().join(format!(
-                "corral-ledger-{}-{}",
+                "odnu-ledger-{}-{}",
                 std::process::id(),
                 SCRATCH.fetch_add(1, Ordering::Relaxed)
             ));
@@ -799,6 +817,35 @@ mod tests {
         assert!(write_ledger(&r.repo(), saved.tree.as_deref(), &second, &none).unwrap());
         assert!(!write_ledger(&r.repo(), saved.tree.as_deref(), &first, &none).unwrap());
         assert_eq!(read_ledger(&r.repo()).unwrap().records, second);
+    }
+
+    #[test]
+    fn corrals_ledger_is_read_until_the_first_save_writes_odnus() {
+        let r = TempRepo::new(true);
+        let base = r.snap();
+        let trees: std::collections::BTreeSet<String> = [base.tree.clone()].into();
+        let first = [serde_json::json!({"n": 1, "base": base.tree})];
+        assert!(write_ledger(&r.repo(), None, &first, &trees).unwrap());
+        // As corral left it: its ref, and none of Odnu's.
+        sh(&r.dir, &["git", "update-ref", OLD_LEDGER_REF, LEDGER_REF]);
+        sh(&r.dir, &["git", "update-ref", "-d", LEDGER_REF]);
+        let corrals = sh(&r.dir, &["git", "rev-parse", OLD_LEDGER_REF]);
+
+        let saved = read_ledger(&r.repo()).unwrap();
+        assert_eq!(saved.records, first);
+        assert_eq!(saved.tree, None, "Odnu's ref isn't there yet");
+        // The first save writes Odnu's ref, once.
+        let second = [first[0].clone(), serde_json::json!({"n": 2})];
+        assert!(write_ledger(&r.repo(), saved.tree.as_deref(), &second, &trees).unwrap());
+        assert!(!write_ledger(&r.repo(), None, &first, &trees).unwrap());
+        let saved = read_ledger(&r.repo()).unwrap();
+        assert_eq!(saved.records, second);
+        assert!(saved.tree.is_some());
+        // corral's stays as it was, and its snapshot is in Odnu's ledger too.
+        assert_eq!(sh(&r.dir, &["git", "rev-parse", OLD_LEDGER_REF]), corrals);
+        sh(&r.dir, &["git", "update-ref", "-d", OLD_LEDGER_REF]);
+        sh(&r.dir, &["git", "gc", "-q", "--prune=now"]);
+        assert_eq!(object_type(&r, &base.tree).as_deref(), Some("tree"));
     }
 
     #[test]

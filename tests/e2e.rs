@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_corral");
+const BIN: &str = env!("CARGO_BIN_EXE_odnu");
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
@@ -20,11 +20,8 @@ struct Server {
 
 impl Server {
     fn start(config: &str) -> Server {
-        let dir = std::env::temp_dir().join(format!(
-            "corral-e2e-{}-{}",
-            std::process::id(),
-            rand_suffix()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("odnu-e2e-{}-{}", std::process::id(), rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), config).unwrap();
         let s = Server { dir };
@@ -39,11 +36,11 @@ impl Server {
 
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        c.env("CORRAL_RUNTIME_DIR", &self.dir)
-            .env("CORRAL_STATE_DIR", self.dir.join("state"))
-            .env("CORRAL_CONFIG", self.dir.join("config.toml"))
-            .env_remove("CORRAL_SOCKET")
-            .env_remove("CORRAL_TERMINAL_ID")
+        c.env("ODNU_RUNTIME_DIR", &self.dir)
+            .env("ODNU_STATE_DIR", self.dir.join("state"))
+            .env("ODNU_CONFIG", self.dir.join("config.toml"))
+            .env_remove("ODNU_SOCKET")
+            .env_remove("ODNU_TERMINAL_ID")
             .env("FAKE_AGENT_STEP", "0.2")
             .current_dir(&self.dir);
         c
@@ -70,7 +67,7 @@ impl Server {
         let out = self.cli(args);
         assert!(
             out.status.success(),
-            "corral {args:?} failed: {}",
+            "odnu {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -470,10 +467,10 @@ fn attach_streams_a_snapshot_then_output_and_events_are_ordered() {
     assert_eq!(att["result"]["rows"], 10);
     rpc.call(
         "terminal.send",
-        json!({"id": id, "text": "hello corral", "enter": true}),
+        json!({"id": id, "text": "hello Odnu", "enter": true}),
     );
     let mut seen = String::new();
-    while !seen.contains("hello corral") {
+    while !seen.contains("hello Odnu") {
         let n = rpc.note("terminal.output");
         let data = n["params"]["data"].as_str().unwrap();
         seen.push_str(&String::from_utf8_lossy(&base64_decode(data)));
@@ -699,7 +696,7 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
         let t = get(&asker);
         (t["summary"] != "blocked").then(|| t.to_string())
     });
-    // `corral board` opens the TUI on the board: each terminal under what it needs,
+    // `odnu board` opens the TUI on the board: each terminal under what it needs,
     // in plain words.
     let tui = first_field(&s.ok(&[
         "run",
@@ -975,7 +972,7 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
         let text = got();
         (!(text.contains("[<0;10;5M") && text.contains("[<0;10;5m"))).then_some(text)
     });
-    // Its wheel too; Shift and the wheel stay corral's (nothing to scroll back here).
+    // Its wheel too; Shift and the wheel stay Odnu's (nothing to scroll back here).
     s.ok(&["send", &tui, "--no-enter", "\x1b[<64;41;6M"]);
     s.ok(&["send", &tui, "--no-enter", "\x1b[<68;41;6M"]);
     s.ok(&["send", &tui, "--no-enter", "\x1b[<0;42;6M"]);
@@ -1068,7 +1065,7 @@ fn each_turn_records_exactly_what_it_changed_and_skips_edits_between_turns() {
     );
     assert_eq!(s.get(&id)["turns_unreviewed"], 2);
     // The repository itself was not touched: no new commits, branches, tags or index
-    // changes. corral's one ref of its own holds the saved ledger.
+    // changes. Odnu's one ref of its own holds the saved ledger.
     let git = |args: &[&str]| {
         String::from_utf8(
             Command::new("git")
@@ -1084,7 +1081,7 @@ fn each_turn_records_exactly_what_it_changed_and_skips_edits_between_turns() {
     let refs = git(&["for-each-ref", "--format=%(refname)"]);
     let refs: Vec<&str> = refs.lines().collect();
     assert_eq!(refs.len(), 2, "{refs:?}");
-    assert!(refs.contains(&"refs/corral/ledger"), "{refs:?}");
+    assert!(refs.contains(&"refs/odnu/ledger"), "{refs:?}");
     assert!(
         git(&["diff", "--cached", "--name-only"]).trim().is_empty(),
         "nothing staged"
@@ -1432,7 +1429,7 @@ fn a_refusal_notice_needs_attention_until_acked_and_stays_on_its_turn() {
     });
     assert_eq!(attention(&s, &id), "none");
 
-    // `corral wait --until attention` returns on the refusal.
+    // `odnu wait --until attention` returns on the refusal.
     let waiter = s
         .cmd()
         .args(["wait", &id, "--until", "attention", "--timeout", "10"])
@@ -1792,7 +1789,7 @@ fn the_wrap_api_feeds_a_terminal_whose_program_runs_elsewhere() {
     assert_eq!(turn["input"], "fix the bug");
     assert_eq!(paths(&turn), vec![("fix.txt".into(), "A".into())]);
 
-    // Input sent through corral goes back to the wrapper, for the program.
+    // Input sent through Odnu goes back to the wrapper, for the program.
     s.ok(&["send", &id, "--no-enter", "hello"]);
     assert_eq!(decoded(&w.note("wrap.input")), "hello");
 
@@ -1820,7 +1817,7 @@ fn the_wrap_api_feeds_a_terminal_whose_program_runs_elsewhere() {
     );
     let out = s.cli(&["restart", &id]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("corral wrap"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("odnu wrap"));
 
     // A wrapper that disappears took the program's terminal: a hangup ends the turn.
     w.send_line(&wrap_note(
@@ -1980,7 +1977,7 @@ fn turns_and_their_snapshots_survive_a_server_restart() {
     let before = s.settled_turn(&id, 2);
     assert_eq!(before["review"], "unreviewed");
     // The ref holds the ledger; branches and the log don't show it.
-    assert!(git(&["for-each-ref"]).contains("refs/corral/ledger"));
+    assert!(git(&["for-each-ref"]).contains("refs/odnu/ledger"));
     assert_eq!(git(&["log", "--all", "--oneline"]).lines().count(), 1);
 
     // The agent's terminal goes, the server restarts, and git prunes all it can.
@@ -2055,6 +2052,122 @@ fn turns_and_their_snapshots_survive_a_server_restart() {
 }
 
 #[test]
+fn what_corral_saved_carries_over_to_odnu_its_turns_and_its_config() {
+    // A run from before the rename: a turn waits for review in a repository.
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, "add the parser", "--wait", "--timeout", "10"]);
+    let before = s.settled_turn(&id, 1);
+    s.ok(&["server", "stop", "--kill"]);
+
+    // Where corral kept it: its ref, its list of repositories and its config.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["update-ref", "refs/corral/ledger", "refs/odnu/ledger"]);
+    git(&["update-ref", "-d", "refs/odnu/ledger"]);
+    let corrals = git(&["rev-parse", "refs/corral/ledger"]);
+    let (state, config) = (s.dir.join("xdg-state"), s.dir.join("xdg-config"));
+    std::fs::create_dir_all(state.join("corral")).unwrap();
+    std::fs::rename(
+        s.dir.join("state").join("ledgers"),
+        state.join("corral").join("ledgers"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(config.join("corral")).unwrap();
+    std::fs::write(
+        config.join("corral").join("config.toml"),
+        "[[service]]\nname = \"from-corral\"\nargv = [\"sleep\", \"60\"]\n",
+    )
+    .unwrap();
+
+    // Odnu with nothing of its own saved, and nothing saying where else to look.
+    let out = s
+        .cmd()
+        .env_remove("ODNU_STATE_DIR")
+        .env_remove("ODNU_CONFIG")
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CONFIG_HOME", &config)
+        .args(["server", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "server start: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // corral's config: its service runs.
+    let services: Vec<Value> =
+        serde_json::from_str(&s.ok(&["ls", "--json", "--label", "role=service"])).unwrap();
+    let names: Vec<&Value> = services.iter().map(|t| &t["name"]).collect();
+    assert_eq!(names, vec!["from-corral"]);
+    // corral's turns: the run comes back restored, its turn still waiting for review.
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    let restored = all
+        .iter()
+        .find(|t| t["restored"] == true)
+        .unwrap_or_else(|| panic!("no restored run: {all:?}"));
+    assert_eq!(restored["name"], "agent");
+    let restored = restored["id"].as_str().unwrap().to_string();
+    let turns = s.turns(&[&restored]);
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(
+        (
+            turns[0]["input"].clone(),
+            turns[0]["review"].clone(),
+            turns[0]["base"].clone(),
+            turns[0]["head"].clone()
+        ),
+        (
+            json!("add the parser"),
+            json!("unreviewed"),
+            before["base"].clone(),
+            before["head"].clone()
+        )
+    );
+    assert!(
+        s.ok(&["diff", &restored, "1"])
+            .contains("+- add the parser")
+    );
+    // The repository is on Odnu's own list now.
+    assert_eq!(
+        std::fs::read_to_string(state.join("odnu").join("ledgers")).unwrap(),
+        std::fs::read_to_string(state.join("corral").join("ledgers")).unwrap()
+    );
+
+    // The first save writes Odnu's ref, and corral's stays as it was.
+    s.ok(&["keep", &restored, "1"]);
+    s.eventually("odnu's ref", Duration::from_secs(5), || {
+        let refs = git(&["for-each-ref", "--format=%(refname)"]);
+        (!refs.lines().any(|r| r == "refs/odnu/ledger")).then_some(refs)
+    });
+    assert_eq!(git(&["rev-parse", "refs/corral/ledger"]), corrals);
+}
+
+#[test]
 fn a_turn_open_when_the_server_stops_is_closed_when_it_starts_again() {
     let s = Server::start("");
     let repo = s.repo("app");
@@ -2105,7 +2218,7 @@ fn a_turn_open_when_the_server_stops_is_closed_when_it_starts_again() {
 }
 
 #[test]
-fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
+fn odnu_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     let s = Server::start("");
     let repo = s.repo("app");
     let inner = |args: &[&str]| {
@@ -2151,7 +2264,7 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     assert_eq!(in_get(&id)["cwd"], repo.to_str().unwrap());
     assert!(in_get(&id)["pid"].as_u64().unwrap() > 0);
     // The pane's own process goes by the agent's name, so a multiplexer that picks
-    // agents by process name (herdr) sees the agent. Its command line is corral's.
+    // agents by process name (herdr) sees the agent. Its command line is Odnu's.
     let wrapper = s.get(&pane)["pid"].as_u64().unwrap();
     let comm = std::fs::read_to_string(format!("/proc/{wrapper}/comm")).unwrap();
     assert_eq!(comm.trim(), "sh");
@@ -2162,7 +2275,7 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
         String::from_utf8_lossy(&cmdline)
     );
 
-    // Typed in the pane: the agent works, the pane shows it, corral records the turn.
+    // Typed in the pane: the agent works, the pane shows it, Odnu records the turn.
     s.ok(&["send", &pane, "fix the bug"]);
     let inner_turn = |n: usize| {
         let mut last = Value::Null;
@@ -2193,7 +2306,7 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
         (!text.contains("Done: fix the bug")).then_some(text)
     });
 
-    // Sent through corral instead: it reaches the agent in the pane.
+    // Sent through Odnu instead: it reaches the agent in the pane.
     inner(&["send", &id, "second task"]);
     let t2 = inner_turn(2);
     assert_eq!(t2["input"], "second task");
@@ -2212,7 +2325,7 @@ fn corral_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
 }
 
 #[test]
-fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
+fn odnu_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
     let s = Server::start("");
     let exited = |id: &str, code: i64| {
         s.eventually("exit", Duration::from_secs(10), || {
@@ -2220,7 +2333,7 @@ fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
             (t["life"] != "exited" || t["exit_code"] != code).then(|| t.to_string())
         });
     };
-    // The program's exit code is the wrapper's, and corral records it too.
+    // The program's exit code is the wrapper's, and Odnu records it too.
     let pane = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2245,7 +2358,7 @@ fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
         (json!("exited"), json!(3))
     );
 
-    // Inside one of corral's own terminals the server records it anyway: no second terminal.
+    // Inside one of Odnu's own terminals the server records it anyway: no second terminal.
     let before = s.ok(&["ls"]).lines().count();
     let pane = first_field(&s.ok(&[
         "run",
@@ -2268,7 +2381,7 @@ fn corral_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
 
     // No server can be reached: say so once, and run the program anyway.
     let script = format!(
-        "CORRAL_RUNTIME_DIR=/proc/nope {BIN} --session nope wrap -- sh -c 'echo still runs; exit 5'"
+        "ODNU_RUNTIME_DIR=/proc/nope {BIN} --session nope wrap -- sh -c 'echo still runs; exit 5'"
     );
     let pane = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", &script]));
     exited(&pane, 5);
@@ -2301,10 +2414,10 @@ fn answers(data: &[u8]) -> Vec<&'static str> {
 }
 
 /// Inside tmux, which doesn't know OSC 7501, a wrapped program asking the usual way
-/// gets the probe's answer from corral, in its place among tmux's own answers, and
+/// gets the probe's answer from Odnu, in its place among tmux's own answers, and
 /// every answer exactly once. Skipped where tmux isn't installed.
 #[test]
-fn corral_wrap_answers_the_status_probe_in_order_inside_tmux() {
+fn odnu_wrap_answers_the_status_probe_in_order_inside_tmux() {
     if Command::new("tmux").arg("-V").output().is_err() {
         eprintln!("skipped: tmux isn't installed");
         return;
@@ -2330,15 +2443,16 @@ os.rename({out:?} + ".part", {out:?})
         ),
     )
     .unwrap();
-    let socket = format!("corral-e2e-{}", rand_suffix());
+    let socket = format!("odnu-e2e-{}", rand_suffix());
     let tmux = |args: &[&str]| {
         Command::new("tmux")
             .args(["-L", &socket, "-f", "/dev/null"])
             .args(args)
-            .env("CORRAL_RUNTIME_DIR", &s.dir)
-            .env("CORRAL_CONFIG", s.dir.join("config.toml"))
-            .env_remove("CORRAL_SOCKET")
-            .env_remove("CORRAL_TERMINAL_ID")
+            .env("ODNU_RUNTIME_DIR", &s.dir)
+            .env("ODNU_STATE_DIR", s.dir.join("state"))
+            .env("ODNU_CONFIG", s.dir.join("config.toml"))
+            .env_remove("ODNU_SOCKET")
+            .env_remove("ODNU_TERMINAL_ID")
             .env_remove("TMUX")
             .output()
             .unwrap()
@@ -2784,7 +2898,7 @@ fn gemini_cli_gets_inferred_turns_by_itself_and_other_programs_do_not() {
     assert!(s.get(&reporting)["infer_turns"].is_null());
 }
 
-/// The program's lines on its screen and in its scrollback, as `corral read` gives them.
+/// The program's lines on its screen and in its scrollback, as `odnu read` gives them.
 fn lines_of(s: &Server, id: &str) -> Vec<String> {
     s.ok(&["read", id, "--lines", "5000"])
         .lines()

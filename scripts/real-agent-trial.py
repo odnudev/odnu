@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Real-agent trial for corral's turn ledger.
+"""Real-agent trial for Odnu's turn ledger.
 
-Runs a real coding agent (Claude Code by default) inside corral, in a scratch
+Runs a real coding agent (Claude Code by default) inside Odnu, in a scratch
 git repository, drives it through a few scripted tasks, and checks whether the
 agent's OSC 7501 reports give clean turn boundaries:
 
@@ -18,12 +18,13 @@ agent's OSC 7501 reports give clean turn boundaries:
 
 Every scenario also checks that one prompt made exactly one turn.
 
-Everything goes into one folder: raw terminal output, every corral event, each
+Everything goes into one folder: raw terminal output, every Odnu event, each
 turn's record and diff, and REPORT.md. Nothing outside that folder is touched.
-The corral server runs privately for the trial and is stopped at the end.
+The Odnu server runs privately for the trial, with state of its own, and is stopped at
+the end with its terminals.
 
 Usage:
-  python3 scripts/real-agent-trial.py [--corral PATH] [--agent claude|fake] [--out DIR]
+  python3 scripts/real-agent-trial.py [--odnu PATH] [--agent claude|fake] [--out DIR]
 
 On a real repository instead (a clone; the source is only read):
 
@@ -39,16 +40,16 @@ A task file can also set environment variables for the setup and the agent ("env
 is the trial folder), and a task can expect a desktop notification ("expect_notice": title
 and body regexes). Then each link is checked on its own: a log the task names has the
 expected record ("expect_log", e.g. the gate's own record of a refusal), the agent wrote the
-notification (OSC 777) to its terminal, corral raised it as attention while the agent kept
+notification (OSC 777) to its terminal, Odnu raised it as attention while the agent kept
 working, the turn kept it, and it still needed you after the turn ended. That is how
 scripts/tasks/termaxa-refusal.json checks a Termaxa refusal under Claude Code.
 
-With --wrap-in tmux, each agent runs the way someone who lives in tmux would use corral:
-`corral wrap -- AGENT` in a tmux pane (a tmux server of the trial's own). Prompts are typed
-into the pane; permission answers and Esc still go through corral. On top of every other
-check: the agent shows in corral as wrapped, each prompt typed in the pane is its turn's
-input, the pane shows what corral shows, a resize in tmux reaches corral, and closing the
-pane ends the agent in corral too, with no turn left open.
+With --wrap-in tmux, each agent runs the way someone who lives in tmux would use Odnu:
+`odnu wrap -- AGENT` in a tmux pane (a tmux server of the trial's own). Prompts are typed
+into the pane; permission answers and Esc still go through Odnu. On top of every other
+check: the agent shows in Odnu as wrapped, each prompt typed in the pane is its turn's
+input, the pane shows what Odnu shows, a resize in tmux reaches Odnu, and closing the
+pane ends the agent in Odnu too, with no turn left open.
 
 --wrap-in herdr does the same in panes of a herdr server of the trial's own, and also checks
 that herdr sees the pane's program as the agent, knows which agent it is, and (for Claude
@@ -60,7 +61,7 @@ of the trial's own, and prompts are typed through it: each agent's pane is focus
 `herdr agent focus`, the prompt is typed into the interface, and Enter is pressed only once
 the text shows in that pane. On top of the herdr checks: the interface takes over the panes'
 size, its sidebar shows each agent (and Claude Code at rest) after each turn, and resizing the
-interface's window reaches every wrapped agent and corral. herdr gets a config of the trial's
+interface's window reaches every wrapped agent and Odnu. herdr gets a config of the trial's
 own for this: no first-run screens or update checks, and sidebar rows that read
 "pane agent state".
 """
@@ -105,18 +106,18 @@ def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-class Corral:
+class Odnu:
     def __init__(self, exe, runtime):
         self.exe = exe
-        self.env = dict(os.environ, CORRAL_RUNTIME_DIR=str(runtime), CORRAL_CONFIG="/nonexistent")
-        for k in ("CORRAL_SOCKET", "CORRAL_TERMINAL_ID"):
+        self.env = dict(os.environ, ODNU_RUNTIME_DIR=str(runtime), ODNU_STATE_DIR=str(Path(runtime) / "state"), ODNU_CONFIG="/nonexistent")
+        for k in ("ODNU_SOCKET", "ODNU_TERMINAL_ID"):
             self.env.pop(k, None)
         self.socket = Path(runtime) / "default.sock"
 
     def cli(self, *args, check=True, timeout=TURN_TIMEOUT + 30, env=None):
         p = subprocess.run([self.exe, *args], env=env or self.env, capture_output=True, text=True, timeout=timeout)
         if check and p.returncode not in (0,):
-            raise RuntimeError(f"corral {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
+            raise RuntimeError(f"odnu {' '.join(args)} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
         return p.stdout
 
     def get(self, tid):
@@ -138,7 +139,7 @@ class Corral:
 class NotLoggedIn(RuntimeError):
     def __init__(self, msg):
         super().__init__(f"the agent says it can't authenticate ({msg}). If this is Claude Code in the "
-                         f"container, log in again with:  docker run -it --rm -v corral-home:/home/node corral-trial login")
+                         f"container, log in again with:  docker run -it --rm -v odnu-home:/home/node odnu-trial login")
 
 
 class Recorder(threading.Thread):
@@ -261,14 +262,14 @@ def make_repo(path):
     (path / "test_util.py").write_text(
         "from util import add, shout\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_shout():\n    assert shout('hi') == 'HI!'\n"
     )
-    (path / "README.md").write_text("# trial\n\nA scratch repo for corral's real-agent trial.\n")
+    (path / "README.md").write_text("# trial\n\nA scratch repo for Odnu's real-agent trial.\n")
     git(path, "init", "-q")
     git(path, "add", "-A")
     git(path, "-c", "user.name=trial", "-c", "user.email=trial@example.com", "commit", "-qm", "init")
 
 
 def worktree_snapshot(repo, scratch):
-    """The same method corral uses: tree object from a private index copy."""
+    """The same method Odnu uses: tree object from a private index copy."""
     idx = scratch / f"idx-{time.time_ns()}"
     env = dict(os.environ, GIT_INDEX_FILE=str(idx), GIT_OPTIONAL_LOCKS="0")
     src = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
@@ -328,14 +329,14 @@ PROFILES = {
 
 
 class Trial:
-    def __init__(self, corral, agent, out, spec=None, src=None, wrap=None, interface=False):
-        self.c = corral
+    def __init__(self, odnu, agent, out, spec=None, src=None, wrap=None, interface=False):
+        self.c = odnu
         self.p = PROFILES[agent]
         self.spec = spec  # task file (real-repo mode)
         self.src = src  # repo to clone in real-repo mode
-        self.wrap = wrap  # "tmux" or "herdr": each agent runs with `corral wrap` in a pane
+        self.wrap = wrap  # "tmux" or "herdr": each agent runs with `odnu wrap` in a pane
         self.interface = interface  # herdr only: prompts are typed through herdr's interface
-        self.tmux_socket = f"corral-trial-{os.getpid()}"
+        self.tmux_socket = f"odnu-trial-{os.getpid()}"
         self.herdr_proc = None  # the trial's own herdr server
         self.panes = {}  # terminal id -> its pane
         self.labels = {}  # herdr pane -> its label, which herdr's sidebar shows
@@ -409,7 +410,7 @@ class Trial:
 
     # ---- wrap mode: the agent in a tmux or herdr pane ------------------------------
     #
-    # self.panes maps each wrapped agent's corral terminal to its pane: a tmux session
+    # self.panes maps each wrapped agent's Odnu terminal to its pane: a tmux session
     # name, or a herdr pane id.
 
     def tmux(self, *args, check=True):
@@ -456,7 +457,7 @@ class Trial:
                     raise RuntimeError("herdr's server didn't answer; see herdr-server.log")
                 time.sleep(0.3)
             # A fresh server has no workspace until a client or the CLI makes one.
-            made = self.herdr("workspace", "create", "--cwd", str(self.repo), "--label", "corral-trial", "--focus")
+            made = self.herdr("workspace", "create", "--cwd", str(self.repo), "--label", "odnu-trial", "--focus")
             root = ((found(made, "root_pane") or [{}])[0] or {}).get("pane_id")
             if not root:
                 raise RuntimeError(f"herdr made a workspace without a pane: {made}")
@@ -508,7 +509,7 @@ class Trial:
             time.sleep(0.5)
         time.sleep(1)
         self.save_interface("start")
-        named = "corral-trial" in self.interface_text()  # the trial's workspace, in herdr's sidebar
+        named = "odnu-trial" in self.interface_text()  # the trial's workspace, in herdr's sidebar
         self.check("wrap", "herdr's interface is attached and sizes the panes", after != before, f"first pane {before[0]}x{before[1]} with no interface, {after[0]}x{after[1]} with it; the workspace is {'' if named else 'not '}in the sidebar")
 
     def type_in_interface(self, pane, text):
@@ -557,7 +558,7 @@ class Trial:
 
     def stand_in_named(self, name, argv):
         """The stand-in agent under a real agent's name, since herdr only tracks agents it
-        knows by name. corral wrap takes the name; the program is still the stand-in."""
+        knows by name. odnu wrap takes the name; the program is still the stand-in."""
         bin_dir = self.scratch / "bin"
         bin_dir.mkdir(exist_ok=True)
         path = bin_dir / name
@@ -566,7 +567,7 @@ class Trial:
         return str(path)
 
     def launch(self, name, argv):
-        """Start an agent: in corral, or with `corral wrap` in a pane (--wrap-in tmux|herdr)."""
+        """Start an agent: in Odnu, or with `odnu wrap` in a pane (--wrap-in tmux|herdr)."""
         if not self.wrap:
             return self.c.cli("run", "--bg", "--name", name, "--cwd", str(self.repo), "--size", "40x120", "--", *argv).split()[0]
         exe = os.path.abspath(shutil.which(self.c.exe) or self.c.exe)  # the pane starts in the repo
@@ -589,15 +590,15 @@ class Trial:
                 if t.get("name") == name and t.get("wrapped") and t.get("pid"):
                     self.panes[t["id"]] = pane
                     rows, cols = self.pane_size(pane)
-                    self.check("wrap", f"{name} runs wrapped in a {self.wrap} pane, at the pane's size", (t["rows"], t["cols"]) == (rows, cols), f"corral {t['rows']}x{t['cols']}, pane {rows}x{cols}, pid {t['pid']}")
+                    self.check("wrap", f"{name} runs wrapped in a {self.wrap} pane, at the pane's size", (t["rows"], t["cols"]) == (rows, cols), f"odnu {t['rows']}x{t['cols']}, pane {rows}x{cols}, pid {t['pid']}")
                     if self.wrap == "herdr":
                         self.herdr_sees(name, pane, argv)
                     return t["id"]
             time.sleep(0.2)
-        raise RuntimeError(f"{name} never showed up in corral after `corral wrap` in {self.wrap}. The pane:\n{self.pane_text(pane)}")
+        raise RuntimeError(f"{name} never showed up in Odnu after `odnu wrap` in {self.wrap}. The pane:\n{self.pane_text(pane)}")
 
     def herdr_sees(self, name, pane, argv):
-        """herdr picks the agent in a pane by its foreground process's name, and corral wrap
+        """herdr picks the agent in a pane by its foreground process's name, and odnu wrap
         takes the agent's name."""
         want = os.path.basename(argv[0])[:15]
         deadline = time.time() + 5
@@ -623,7 +624,7 @@ class Trial:
         return self.herdr("pane", "read", pane, "--source", "visible", check=False, text=True)
 
     def type(self, tid, text):
-        """A prompt: typed into the agent's pane in wrap mode, else sent through corral."""
+        """A prompt: typed into the agent's pane in wrap mode, else sent through Odnu."""
         pane = self.panes.get(tid)
         if not pane:
             self.c.cli("send", tid, text)
@@ -640,7 +641,7 @@ class Trial:
 
     def typed(self, scenario, tid, turn, prompt):
         """Wrap mode: the prompt typed in the pane is the turn's input, the pane shows what
-        corral shows once the agent is done, and herdr (in herdr) tracks the agent."""
+        Odnu shows once the agent is done, and herdr (in herdr) tracks the agent."""
         pane = self.panes.get(tid)
         if not pane:
             return
@@ -649,7 +650,7 @@ class Trial:
         shown_on_pane = {line.rstrip() for line in self.pane_text(pane).splitlines()}
         mine = [line.rstrip() for line in self.c.read(tid).splitlines() if line.strip()]
         shown = sum(1 for line in mine if line in shown_on_pane)
-        self.check(scenario, "the pane shows what corral shows", mine and shown >= 0.8 * len(mine), f"{shown} of {len(mine)} lines of corral's screen are on the pane")
+        self.check(scenario, "the pane shows what Odnu shows", mine and shown >= 0.8 * len(mine), f"{shown} of {len(mine)} lines of Odnu's screen are on the pane")
         if self.wrap == "herdr":
             self.herdr_state(scenario, pane)
         if self.interface:
@@ -671,8 +672,8 @@ class Trial:
             self.check(scenario, "herdr shows the agent at rest after the turn", status in ("idle", "done"), f"status={status!r}")
 
     def wrap_end(self):
-        """Wrap mode, after the last prompt: a resize reaches corral, and closing each pane
-        ends its agent in corral too, with no turn left open."""
+        """Wrap mode, after the last prompt: a resize reaches Odnu, and closing each pane
+        ends its agent in Odnu too, with no turn left open."""
         resized = {}  # terminal id -> (the size it should get, or None for "any other size", the size before)
         if self.wrap == "tmux":
             for tid, pane in self.panes.items():
@@ -692,7 +693,7 @@ class Trial:
         else:
             # A new pane below the first agent's pane should make that pane shorter. With
             # no client attached, herdr 0.9.5 leaves an existing pane's terminal at its old
-            # size, and then there's no resize for corral to follow.
+            # size, and then there's no resize for Odnu to follow.
             tid, pane = next(iter(self.panes.items()))
             before = self.pane_size(pane)
             self.herdr("pane", "split", pane, "--direction", "down", "--no-focus")
@@ -702,7 +703,7 @@ class Trial:
             if self.pane_size(pane) != before:
                 resized[tid] = (None, before)
             else:
-                self.notes.append(f"herdr didn't resize the pane's terminal when it split the pane (still {before[0]}x{before[1]}), so there was no resize for corral to follow. Following a resize is checked in tmux.")
+                self.notes.append(f"herdr didn't resize the pane's terminal when it split the pane (still {before[0]}x{before[1]}), so there was no resize for Odnu to follow. Following a resize is checked in tmux.")
         for tid, (size, before) in resized.items():
             pane, t = self.panes[tid], self.c.get(tid)
             want = self.pane_size(pane)
@@ -711,8 +712,8 @@ class Trial:
                 time.sleep(0.2)
                 t = self.c.get(tid)
             ok = (t["rows"], t["cols"]) == want and (want == size if size else want != before)
-            what = "resizing herdr's interface reaches the agent and corral" if self.interface else f"a resize in {self.wrap} reaches corral"
-            self.check("wrap", f"{what} ({t['name']})", ok, f"corral {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}, before {before[0]}x{before[1]}")
+            what = "resizing herdr's interface reaches the agent and Odnu" if self.interface else f"a resize in {self.wrap} reaches Odnu"
+            self.check("wrap", f"{what} ({t['name']})", ok, f"odnu {t['rows']}x{t['cols']}, pane {want[0]}x{want[1]}, before {before[0]}x{before[1]}")
         for tid, pane in self.panes.items():
             if self.wrap == "tmux":
                 self.tmux("kill-session", "-t", pane)
@@ -724,7 +725,7 @@ class Trial:
                 time.sleep(0.2)
                 t = self.c.get(tid)
             how = f"signal {t.get('exit_signal')}" if t.get("exit_signal") else f"exit code {t.get('exit_code')}"
-            self.check("wrap", f"closing the pane ends the agent in corral too ({t['name']})", t["life"] == "exited", f"life={t['life']}, {how}")
+            self.check("wrap", f"closing the pane ends the agent in Odnu too ({t['name']})", t["life"] == "exited", f"life={t['life']}, {how}")
             self.check("wrap", f"no turn is left open ({t['name']})", not t.get("turn_open"), f"turn_open={t.get('turn_open')}")
 
     def cleanup(self):
@@ -879,7 +880,7 @@ class Trial:
         blocked = []
         if not self.started(scenario, tid, turn0, blocked, on_block, never, prompt):
             return blocked, None, self.c.turns(tid)[before:]
-        # Poll rather than `corral wait --after-turn`: that wakes when the agent leaves `working`,
+        # Poll rather than `odnu wait --after-turn`: that wakes when the agent leaves `working`,
         # and an agent that answers a prompt with `clear` (no fresh `working`) would never wake it.
         deadline = time.time() + timeout
         answered = None  # the block we last answered, until the agent moves on from it
@@ -958,7 +959,7 @@ class Trial:
     def check_ran(self, scenario, tid, turn, files):
         """What the turn ran, from Claude Code's session log: listed, and accounting for
         every file the turn changed."""
-        # corral reads the log when the turn ends and again 2 s later.
+        # Odnu reads the log when the turn ends and again 2 s later.
         wait = turn["ended_ms"] / 1000 + 3 - time.time()
         if wait > 0:
             time.sleep(wait)
@@ -1001,7 +1002,7 @@ class Trial:
             self.wrap_end()
 
         self.save_state()
-        self.c.cli("server", "stop", check=False)
+        self.c.cli("server", "stop", "--kill", check=False)
         time.sleep(0.5)
 
     def scenario(self, name, tid, prompt, expect=None, asks=False, deny=False):
@@ -1088,7 +1089,7 @@ class Trial:
         diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
         (self.out / "all-changes.diff").write_text(diff)
         self.save_state()
-        self.c.cli("server", "stop", check=False)
+        self.c.cli("server", "stop", "--kill", check=False)
         time.sleep(0.5)
 
     def task(self, tid, task):
@@ -1158,7 +1159,7 @@ class Trial:
         sent = raw_notifications(self.out, tid, t_start)
         seen = "; ".join(f"{t}: {b}" for _, t, b in sent) or "none in the terminal's output"
         self.check(name, "the agent wrote the notification to its terminal (OSC 777)", any(fits(t, b) for _, t, b in sent), seen)
-        # 3. What corral made of it: the first event that carried it.
+        # 3. What Odnu made of it: the first event that carried it.
         first = None
         for line in open(self.out / "events.jsonl"):
             e = json.loads(line)
@@ -1168,10 +1169,10 @@ class Trial:
                 break
         if first:
             att, n = first["attention"], first.get("notice") or {}
-            self.check(name, "corral raised it as attention (notice, from notify)", att.get("from") == "notify" and fits(n.get("title"), n.get("body")), att.get("msg", ""))
+            self.check(name, "Odnu raised it as attention (notice, from notify)", att.get("from") == "notify" and fits(n.get("title"), n.get("body")), att.get("msg", ""))
             self.check(name, "the agent was still working when it arrived", first.get("summary") == "working", f"summary={first.get('summary')}")
         else:
-            self.check(name, "corral raised it as attention (notice, from notify)", False, "no event carried a notice")
+            self.check(name, "Odnu raised it as attention (notice, from notify)", False, "no event carried a notice")
         # 4. The turn it happened in.
         if turn:
             kept = turn.get("notices") or []
@@ -1312,7 +1313,7 @@ class Trial:
 
     def report(self, version):
         ev = [json.loads(l) for l in open(self.out / "events.jsonl")]
-        lines = [f"# corral real-agent trial — {self.agent}", "", f"- agent: `{version}`", f"- when: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}"]
+        lines = [f"# Odnu real-agent trial — {self.agent}", "", f"- agent: `{version}`", f"- when: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}"]
         if self.spec:
             cloned = self.cloned or "?"
             quoted = f"`` {cloned} ``" if "`" in cloned else f"`{cloned}`"  # a subject may hold backticks
@@ -1321,9 +1322,9 @@ class Trial:
             host = subprocess.run([self.wrap, "-V"], capture_output=True, text=True).stdout.strip() or self.wrap
             if self.interface:
                 window = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip() or "tmux"
-                lines.append(f"- each agent ran with `corral wrap` in a pane of {host}, with herdr's interface attached in a window of {window}; prompts were typed through the interface")
+                lines.append(f"- each agent ran with `odnu wrap` in a pane of {host}, with herdr's interface attached in a window of {window}; prompts were typed through the interface")
             else:
-                lines.append(f"- each agent ran with `corral wrap` in a pane of {host}; prompts were typed into the pane")
+                lines.append(f"- each agent ran with `odnu wrap` in a pane of {host}; prompts were typed into the pane")
         lines.append("")
         passed = sum(1 for c in self.checks if c[2])
         if self.stopped:
@@ -1340,7 +1341,7 @@ class Trial:
                 lines.append(f"| {r['id']} | {r['title']} | {r['took']:.0f}s | {asked} | {r['turns']} | {r.get('files', '-')} | {r.get('end', '-')} | {lat} | {subs} |")
             snaps = ", ".join(str(round(r["snap_ms"])) for r in self.rows)
             lines += ["", f"Snapshot of the whole repo (same method as the ledger), before each task: {snaps} ms."]
-        lines += ["", "## Status timeline (from corral events)", ""]
+        lines += ["", "## Status timeline (from odnu events)", ""]
         last = {}
         t0 = ev[0]["t"] if ev else 0
         for e in ev:
@@ -1400,12 +1401,12 @@ class Trial:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corral", default=os.environ.get("CORRAL", "corral"))
+    ap.add_argument("--odnu", default=os.environ.get("ODNU_BIN", "odnu"))
     ap.add_argument("--agent", default="claude", choices=sorted(PROFILES))
     ap.add_argument("--out", default=None)
     ap.add_argument("--tasks", help="JSON task file: run its prompts on a clone of a real repo")
     ap.add_argument("--clone-from", help="with --tasks: the repo to clone (only read)")
-    ap.add_argument("--wrap-in", choices=["tmux", "herdr"], help="run each agent with `corral wrap` in a tmux or herdr pane, and type prompts into the pane")
+    ap.add_argument("--wrap-in", choices=["tmux", "herdr"], help="run each agent with `odnu wrap` in a tmux or herdr pane, and type prompts into the pane")
     ap.add_argument("--interface", action="store_true", help="with --wrap-in herdr: attach herdr's interface in a tmux window and type prompts through it")
     args = ap.parse_args()
     if bool(args.tasks) != bool(args.clone_from):
@@ -1415,10 +1416,10 @@ def main():
     spec = json.loads(Path(args.tasks).read_text()) if args.tasks else None
     if spec and spec.get("profile"):
         args.agent = spec["profile"]  # how prompts get answered: "claude" (menus) or "fake"
-    out = Path(args.out or tempfile.mkdtemp(prefix="corral-trial-"))
+    out = Path(args.out or tempfile.mkdtemp(prefix="odnu-trial-"))
     out.mkdir(parents=True, exist_ok=True)
-    runtime = Path(tempfile.mkdtemp(prefix="corral-trial-run-"))
-    c = Corral(args.corral, runtime)
+    runtime = Path(tempfile.mkdtemp(prefix="odnu-trial-run-"))
+    c = Odnu(args.odnu, runtime)
     version = "stand-in agent"
     if args.agent == "claude":
         version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip() or "claude (version unknown)"
@@ -1432,7 +1433,7 @@ def main():
         trial.notes.append(f"stopped early: {e}")
         log(f"stopped early: {e}")
         trial.save_state()
-        c.cli("server", "stop", check=False)
+        c.cli("server", "stop", "--kill", check=False)
     trial.cleanup()
     passed, total = trial.report(version)
     log(f"{passed}/{total} checks passed{' (stopped early)' if trial.stopped else ''}. Report: {out / 'REPORT.md'}")

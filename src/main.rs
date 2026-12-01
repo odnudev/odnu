@@ -16,13 +16,13 @@ use clap::{Parser, Subcommand};
 
 /// Terminals that outlive you, one API for every client, status from OSC 7501.
 #[derive(Parser)]
-#[command(name = "corral", version, about, long_about = None)]
+#[command(name = "odnu", version, about, long_about = None)]
 pub struct Cli {
     /// Server session name (one socket per session).
     #[arg(long, global = true, default_value = "default")]
     session: String,
     /// Speak the protocol through a command instead of the local socket,
-    /// e.g. --via "ssh box corral connect".
+    /// e.g. --via "ssh box odnu connect".
     #[arg(long, global = true)]
     via: Option<String>,
     #[command(subcommand)]
@@ -64,11 +64,11 @@ pub enum Cmd {
         argv: Vec<String>,
     },
     /// Run a program in this terminal (a tmux or herdr pane, any window) and record
-    /// it like one of corral's own: status, attention, and its turns in the ledger.
+    /// it like one of Odnu's own: status, attention, and its turns in the ledger.
     /// Every byte passes through unchanged. If no server can be reached, or this is
     /// already one of its terminals, the program just runs.
     Wrap {
-        /// Its name in corral (default: the program's name).
+        /// Its name in Odnu (default: the program's name).
         #[arg(long)]
         name: Option<String>,
         /// key=value, repeatable.
@@ -192,7 +192,7 @@ pub enum Cmd {
         clear: bool,
     },
     /// Print an OSC 7501 report for the terminal you're in (for scripts):
-    /// `corral emit working --msg "Syncing photos"`.
+    /// `odnu emit working --msg "Syncing photos"`.
     Emit {
         /// idle | working | done | blocked | error | clear
         state: String,
@@ -269,7 +269,7 @@ pub enum Cmd {
         #[command(subcommand)]
         action: ServerCmd,
     },
-    /// Bridge stdin/stdout to the local server (for `ssh host corral connect`).
+    /// Bridge stdin/stdout to the local server (for `ssh host odnu connect`).
     Connect,
     #[command(name = "__print-env", hide = true)]
     PrintEnv,
@@ -286,7 +286,7 @@ pub enum ServerCmd {
     /// Start in the background if not running.
     Start,
     /// Stop the server. Its terminals keep running, and the next server (started by
-    /// any corral command) takes them over.
+    /// any Odnu command) takes them over.
     Stop {
         /// End every terminal too.
         #[arg(long)]

@@ -1,4 +1,4 @@
-//! The board (Ctrl-b b, or `corral board`): every terminal, grouped by what it needs
+//! The board (Ctrl-b b, or `odnu board`): every terminal, grouped by what it needs
 //! from you, each in a few plain words: what it asks, the prompt it works on, what
 //! waits for review. Columns when the window is wide enough, else the groups one under
 //! another.
@@ -50,7 +50,7 @@ impl Group {
 }
 
 /// Its program works in turns: it reports its status, its turns are inferred, it runs
-/// through `corral wrap`, or it has had a turn.
+/// through `odnu wrap`, or it has had a turn.
 fn is_agent(t: &TerminalInfo) -> bool {
     t.reported || t.infer_turns || t.wrapped || t.brief.is_some()
 }
@@ -166,7 +166,7 @@ pub(super) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
         }
         Group::Idle => match t.life.as_str() {
             "stopped" => ("stopped · r starts it again".into(), None),
-            "waiting" => ("waiting for its `corral wrap` to come back".into(), None),
+            "waiting" => ("waiting for its `odnu wrap` to come back".into(), None),
             "restarting" => (format!("restarting ({} so far)", t.restarts), None),
             "exited" => (ended(t), None),
             _ if is_agent(t) => match &t.brief {

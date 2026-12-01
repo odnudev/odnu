@@ -1,5 +1,5 @@
 //! The one protocol: JSON-RPC 2.0, one JSON object per line, over a Unix socket
-//! (or any byte stream, e.g. `ssh host corral connect`). The TUI, the CLI,
+//! (or any byte stream, e.g. `ssh host odnu connect`). The TUI, the CLI,
 //! agents and services all use exactly this; there is no private client socket.
 //!
 //! Compatibility rules: unknown fields are ignored on both sides, new fields
@@ -30,7 +30,7 @@ pub const FEATURES: &[&str] = &[
     "survive",
 ];
 
-/// (method, summary) — served by `rpc.methods` and printed by `corral methods`.
+/// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
 pub const METHODS: &[(&str, &str)] = &[
     (
         "hello",
@@ -107,23 +107,23 @@ pub const METHODS: &[(&str, &str)] = &[
     ("terminal.label", "Set or remove labels."),
     (
         "wrap.open",
-        "corral wrap: register a terminal whose program runs elsewhere (or resume one after a server restart); its input arrives as wrap.input notifications.",
+        "odnu wrap: register a terminal whose program runs elsewhere (or resume one after a server restart); its input arrives as wrap.input notifications.",
     ),
-    ("wrap.started", "corral wrap: the wrapped program's pid."),
+    ("wrap.started", "odnu wrap: the wrapped program's pid."),
     (
         "wrap.pause",
-        "corral wrap: the server is stopping; the wrapper sends the rest to the next one.",
+        "odnu wrap: the server is stopping; the wrapper sends the rest to the next one.",
     ),
     (
         "wrap.output",
-        "corral wrap (notification): output the wrapped program wrote.",
+        "odnu wrap (notification): output the wrapped program wrote.",
     ),
     (
         "wrap.typed",
-        "corral wrap (notification): input typed in the outer terminal, for the next turn's prompt.",
+        "odnu wrap (notification): input typed in the outer terminal, for the next turn's prompt.",
     ),
-    ("wrap.resize", "corral wrap: the outer terminal's new size."),
-    ("wrap.exit", "corral wrap: the wrapped program exited."),
+    ("wrap.resize", "odnu wrap: the outer terminal's new size."),
+    ("wrap.exit", "odnu wrap: the wrapped program exited."),
     (
         "status.report",
         "Report a status record from outside the terminal, under a source name.",
@@ -327,8 +327,8 @@ pub struct TerminalInfo {
     /// The latest desktop notification (OSC 777), kept after it is acknowledged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<NoticeInfo>,
-    /// Its program runs in another terminal (tmux, herdr, ...) through `corral wrap`,
-    /// which feeds this one. corral records it but doesn't own the process.
+    /// Its program runs in another terminal (tmux, herdr, ...) through `odnu wrap`,
+    /// which feeds this one. Odnu records it but doesn't own the process.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
     /// Brought back from a repository's saved ledger after the server restarted: it

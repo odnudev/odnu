@@ -1,6 +1,6 @@
 //! Holders keep each terminal's program alive while servers come and go.
 //!
-//! The server starts one holder per program (`corral __hold`, with the program's spec
+//! The server starts one holder per program (`odnu __hold`, with the program's spec
 //! on stdin). The holder opens the terminal (a PTY), runs the program in it, and
 //! listens on a socket of its own. Whichever server connects gets the terminal itself:
 //! the PTY's master end, passed over the socket, which the server then reads, writes
@@ -153,10 +153,10 @@ impl Link {
     }
 }
 
-/// The program corral runs as, even after `cargo install` replaced its file: Linux
+/// The program Odnu runs as, even after `cargo install` replaced its file: Linux
 /// shows a replaced binary as "<path> (deleted)", and the path now holds the new one.
 pub fn exe() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("corral"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("odnu"));
     let s = exe.to_string_lossy();
     match s.strip_suffix(" (deleted)") {
         Some(path) => PathBuf::from(path),
@@ -262,7 +262,7 @@ pub fn attach(socket: &Path) -> Result<Held> {
 
 // ---- the holder process ----------------------------------------------------------
 
-/// `corral __hold`: read the spec, start the program, and hold its terminal until the
+/// `odnu __hold`: read the spec, start the program, and hold its terminal until the
 /// program has ended and a server knows it. Prints `ready <pid>` once it listens.
 pub fn main() -> i32 {
     close_inherited_fds();
@@ -321,7 +321,7 @@ pub fn main() -> i32 {
 }
 
 fn hold(spec: &Spec, ready: &mut std::fs::File) -> Result<()> {
-    set_name("corral-hold");
+    set_name("odnu-hold");
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: spec.rows.max(2),
@@ -779,10 +779,10 @@ mod tests {
     #[test]
     fn a_replaced_binary_is_found_at_its_path() {
         // current_exe() of a test binary has no suffix; the rule is what matters.
-        let s = "/home/u/.cargo/bin/corral (deleted)";
+        let s = "/home/u/.cargo/bin/odnu (deleted)";
         assert_eq!(
             s.strip_suffix(" (deleted)"),
-            Some("/home/u/.cargo/bin/corral")
+            Some("/home/u/.cargo/bin/odnu")
         );
         assert!(exe().is_absolute());
     }

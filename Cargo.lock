@@ -206,23 +206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corral"
-version = "0.11.0"
-dependencies = [
- "anyhow",
- "base64",
- "clap",
- "libc",
- "portable-pty",
- "ratatui",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "vt100",
-]
-
-[[package]]
 name = "crossterm"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -567,6 +550,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "odnu"
+version = "0.12.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "libc",
+ "portable-pty",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "vt100",
 ]
 
 [[package]]

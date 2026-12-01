@@ -3,7 +3,7 @@
 # It "works" on whatever you type, asks permission before anything mentioning
 # delete, and reports done. Like a real agent it edits files in its working
 # directory: each task appends to NOTES.fake.md and writes fake-out/<n>.txt.
-# Try:  corral run -- sh examples/fake-agent.sh
+# Try:  odnu run -- sh examples/fake-agent.sh
 status() { # status STATE [MSG] [KIND]
   msg=""
   [ -n "${2:-}" ] && msg=":msg=$(printf '%s' "$2" | base64 | tr -d '\n')"
