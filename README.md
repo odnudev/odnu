@@ -43,7 +43,7 @@ corral is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 12,900 lines of Rust plus about 5,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 13,400 lines of Rust plus about 6,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Quick start
 
@@ -60,6 +60,10 @@ In the TUI, press **Ctrl-b** then:
 | `n` / `p`, `1`–`9` | next / previous, pick |
 | `a` | jump to the next terminal that needs you |
 | `b` | the board: every terminal by what it needs (below) |
+| `%` / `"` | split the pane left and right / top and bottom (below) |
+| `o`, arrows | the next pane, the pane on that side |
+| `z` | the pane fills the screen, or the panes come back |
+| `!` | close the pane (its terminal keeps running) |
 | `v` | the review queue (below) |
 | `[` or `PgUp` | read the scrollback (below) |
 | `x` | end the program (again to remove it) |
@@ -85,6 +89,18 @@ Cards move between columns as their terminals change. The arrows or `h` `j` `k` 
 move, Enter (or a click) opens the terminal, `v` opens its turn in the review queue,
 `r` starts a stopped terminal again, and `q` goes back. A window narrower than about
 90 columns shows the groups one under another.
+
+**Splits.** As in tmux: Ctrl-b `%` splits the pane left and right, Ctrl-b `"` top
+and bottom, as deep as there is room. The new half shows the next terminal not
+already on screen (a new shell if every one is) and gets the keys. Each pane shows
+its own terminal at its own size, with its name and status in its title, and the
+focused one marked. Keys, the mouse and scrollback go to the focused pane: Ctrl-b
+`o` or an arrow moves to another, and so does a click. Picking a terminal (from the
+sidebar, the board, `n`/`p` or `1`–`9`) shows it in the focused pane, or goes to the
+pane that already shows it. Ctrl-b `z` lets the focused pane fill the screen until
+you press it again. Ctrl-b `!` closes a pane and leaves its terminal running in the
+sidebar. A terminal that is removed takes its pane with it. Panes are halves; they
+can't be resized yet.
 
 **Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
 of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
@@ -418,7 +434,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 94 unit tests and 50 end-to-end tests against a real server process:
+`cargo test` runs 98 unit tests and 51 end-to-end tests against a real server process:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -506,6 +522,15 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
   moving across and along (also when stacked), the selection staying with its
   terminal as it changes column, and drawing both layouts. The server's unit test
   covers which turn a board is told about.
+- **Splits:** in a TUI 100 columns wide, Ctrl-b `%` puts the next terminal beside
+  the first, both resized to 34 columns with a border between, and typing reaches
+  only the new pane. Ctrl-b `o` goes back, and Ctrl-b `"` splits that pane into 10
+  and 11 rows. Ctrl-b and an arrow, and a click, move the keys to the pane on that
+  side or clicked. Ctrl-b `z` gives the focused terminal the whole 69 columns and
+  gives it back. Ctrl-b `!` closes a pane, leaving its terminal running and the other
+  half filling the space. A terminal removed while it is shown takes its pane with
+  it. Unit tests cover halving, the smallest pane, closing, which pane an arrow
+  reaches, and zooming.
 - **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1, `q`
   goes back, the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp`
   goes a page up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
@@ -719,10 +744,10 @@ repository, and Codex or Gemini CLI with a real model.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
-- **TUI:** no splits yet; one terminal is shown at a time. The scrollback viewer has
-  no search yet, and a program that asks for every mouse move gets moves only while
-  a button is held. The board can't be scrolled past what fits, other than by moving
-  the selection.
+- **TUI:** panes split in halves and can't be resized, and the TUI doesn't remember
+  its panes when it starts again. The scrollback viewer has no search yet, and a
+  program that asks for every mouse move gets moves only while a button is held. The
+  board can't be scrolled past what fits, other than by moving the selection.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
@@ -747,6 +772,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
+| `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside corral and checks its turns against the disk |
 | `docker/` | Linux image with corral and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing) and an example service |

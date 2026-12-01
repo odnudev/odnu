@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 mod board;
+mod panes;
 
 pub struct Options {
     /// Start in the review queue.
@@ -62,7 +63,7 @@ const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · c new · q back";
 const SCROLL_KEYS: &str = "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom";
@@ -188,7 +189,11 @@ struct Ui {
     client: Client,
     terms: Vec<TerminalInfo>,
     selected: Option<String>,
-    view: Option<View>,
+    /// What each pane shows: a terminal and its screen. A pane with none says how to
+    /// start one.
+    views: BTreeMap<u32, View>,
+    /// How the screen right of the sidebar is split into panes, and which has the keys.
+    panes: panes::Panes,
     sidebar: bool,
     exit_with_program: bool,
     local: bool,
@@ -216,8 +221,8 @@ struct Ui {
 
 struct Layout {
     sidebar: Option<Rect>,
-    header: Option<Rect>,
-    pane: Rect,
+    /// Right of the sidebar and above the footer: where the panes go.
+    main: Rect,
     footer: Rect,
 }
 
@@ -569,7 +574,6 @@ impl Ui {
         };
         if self.sidebar && w >= 60 {
             let main_x = SIDEBAR_W + 1;
-            let main_w = w - main_x;
             Layout {
                 sidebar: Some(Rect {
                     x: 0,
@@ -577,25 +581,18 @@ impl Ui {
                     width: SIDEBAR_W,
                     height: h - 1,
                 }),
-                header: Some(Rect {
+                main: Rect {
                     x: main_x,
                     y: 0,
-                    width: main_w,
-                    height: 1,
-                }),
-                pane: Rect {
-                    x: main_x,
-                    y: 1,
-                    width: main_w,
-                    height: h - 2,
+                    width: w - main_x,
+                    height: h - 1,
                 },
                 footer,
             }
         } else {
             Layout {
                 sidebar: None,
-                header: None,
-                pane: Rect {
+                main: Rect {
                     x: 0,
                     y: 0,
                     width: w,
@@ -606,9 +603,51 @@ impl Ui {
         }
     }
 
+    /// Each pane shown: its title row, and where its terminal is drawn. Panes have a
+    /// title when the sidebar shows, or when there is more than one.
+    fn placed(&self) -> Vec<(u32, Option<Rect>, Rect)> {
+        let l = self.layout();
+        let titled = l.sidebar.is_some() || self.panes.count() > 1;
+        self.panes
+            .place(l.main)
+            .into_iter()
+            .map(|(id, r)| {
+                if titled && r.height >= 2 {
+                    let title = Rect { height: 1, ..r };
+                    let body = Rect {
+                        y: r.y + 1,
+                        height: r.height - 1,
+                        ..r
+                    };
+                    (id, Some(title), body)
+                } else {
+                    (id, None, r)
+                }
+            })
+            .collect()
+    }
+
+    /// Where the focused pane's terminal is drawn.
+    fn body(&self) -> Rect {
+        self.placed()
+            .into_iter()
+            .find(|(id, _, _)| *id == self.panes.focus)
+            .map_or(self.layout().main, |(_, _, body)| body)
+    }
+
     fn pane_size(&self) -> (u16, u16) {
-        let p = self.layout().pane;
-        (p.height.max(2), p.width.max(2))
+        let b = self.body();
+        (b.height.max(2), b.width.max(2))
+    }
+
+    /// The focused pane's terminal.
+    fn view(&self) -> Option<&View> {
+        self.views.get(&self.panes.focus)
+    }
+
+    /// The pane that shows a terminal: one at most.
+    fn pane_of(&self, id: &str) -> Option<u32> {
+        self.views.iter().find(|(_, v)| v.id == id).map(|(p, _)| *p)
     }
 
     fn flash(&mut self, msg: impl Into<String>) {
@@ -646,8 +685,18 @@ impl Ui {
         self.scroll = None;
         // Picking the terminal you're already on attaches nothing new, but it still
         // counts as looking at it: Ctrl-b a clears a refusal on the terminal you're on.
-        if self.view.as_ref().is_none_or(|v| v.id != id) {
-            self.attach(&id).await?;
+        // One shown in another pane is gone to there; any other comes to this pane.
+        match self.pane_of(&id) {
+            Some(p) if p != self.panes.focus => {
+                let zoomed = self.panes.zoom;
+                self.panes.focus = p;
+                self.panes.zoom = false;
+                if zoomed {
+                    self.resize_view().await;
+                }
+            }
+            Some(_) => {}
+            None => self.attach(&id).await?,
         }
         self.selected = Some(id.clone());
         if let Some(t) = self.terms.iter().find(|t| t.id == id).cloned()
@@ -664,8 +713,9 @@ impl Ui {
         Ok(())
     }
 
+    /// Show a terminal in the focused pane, instead of the one it showed.
     async fn attach(&mut self, id: &str) -> Result<()> {
-        if let Some(v) = &self.view {
+        if let Some(v) = self.views.remove(&self.panes.focus) {
             let _ = self
                 .client
                 .call("terminal.detach", json!({"id": v.id}))
@@ -689,10 +739,13 @@ impl Ui {
                 .decode(r["snapshot"].as_str().unwrap_or(""))
                 .unwrap_or_default(),
         );
-        self.view = Some(View {
-            id: id.to_string(),
-            parser,
-        });
+        self.views.insert(
+            self.panes.focus,
+            View {
+                id: id.to_string(),
+                parser,
+            },
+        );
         Ok(())
     }
 
@@ -732,8 +785,15 @@ impl Ui {
             .as_ref()
             .and_then(|s| self.terms.iter().position(|t| &t.id == s))
             .unwrap_or(0) as isize;
-        let next = self.terms[((at + delta).rem_euclid(n)) as usize].id.clone();
-        self.select(next).await
+        // The next one not shown in another pane: this pane goes through the rest.
+        let next = (1..=n)
+            .map(|k| &self.terms[((at + delta * k).rem_euclid(n)) as usize])
+            .find(|t| self.pane_of(&t.id).is_none_or(|p| p == self.panes.focus))
+            .map(|t| t.id.clone());
+        match next {
+            Some(id) => self.select(id).await,
+            None => Ok(()),
+        }
     }
 
     async fn next_attention(&mut self) -> Result<()> {
@@ -768,14 +828,42 @@ impl Ui {
         } else {
             self.client.call("terminal.rm", json!({"id": t.id})).await?;
             self.terms.retain(|x| x.id != t.id);
-            self.view = None;
-            self.scroll = None;
-            self.selected = None;
-            if let Some(first) = self.terms.first().map(|x| x.id.clone()) {
-                self.select(first).await?;
-            }
+            self.gone(&t.id).await?;
         }
         Ok(())
+    }
+
+    /// A terminal went away: its pane closes, or, the last pane, shows the first
+    /// terminal left (`corral run` leaves instead).
+    async fn gone(&mut self, id: &str) -> Result<Flow> {
+        let Some(p) = self.pane_of(id) else {
+            return Ok(Flow::Continue);
+        };
+        self.views.remove(&p);
+        if self.scroll.as_ref().is_some_and(|s| s.id == id) {
+            self.scroll = None;
+        }
+        let focused = p == self.panes.focus;
+        if self.panes.close(p) {
+            self.resize_view().await;
+            if focused {
+                self.scroll = None;
+                match self.view().map(|v| v.id.clone()) {
+                    Some(next) => self.select(next).await?,
+                    None => self.selected = None,
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+        self.scroll = None;
+        self.selected = None;
+        if self.exit_with_program {
+            return Ok(Flow::Quit(0));
+        }
+        if let Some(first) = self.terms.first().map(|t| t.id.clone()) {
+            self.select(first).await?;
+        }
+        Ok(Flow::Continue)
     }
 
     async fn send_input(&mut self, bytes: &mut Vec<u8>) {
@@ -809,15 +897,18 @@ impl Ui {
         }
     }
 
+    /// Every pane's terminal at its pane's size (zoomed: the focused one; the others
+    /// keep theirs until they show again).
     async fn resize_view(&mut self) {
-        let (rows, cols) = self.pane_size();
-        if let Some(v) = &self.view {
-            let id = v.id.clone();
+        for (p, _, body) in self.placed() {
+            let Some(id) = self.views.get(&p).map(|v| v.id.clone()) else {
+                continue;
+            };
             let _ = self
                 .client
                 .call(
                     "terminal.resize",
-                    json!({"id": id, "rows": rows, "cols": cols}),
+                    json!({"id": id, "rows": body.height.max(2), "cols": body.width.max(2)}),
                 )
                 .await;
         }
@@ -892,6 +983,24 @@ impl Ui {
                     // Whatever followed in this read belongs to the review keys.
                     return Ok(Step::Rest(i));
                 }
+                b"%" => self.split(panes::Dir::Across).await,
+                b"\"" => self.split(panes::Dir::Down).await,
+                b"o" => self.next_pane().await,
+                b"z" => self.zoom().await,
+                b"!" => self.close_pane().await,
+                key @ (b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1bOA" | b"\x1bOB"
+                | b"\x1bOC" | b"\x1bOD") => {
+                    let (dx, dy) = match key[2] {
+                        b'A' => (0, -1),
+                        b'B' => (0, 1),
+                        b'C' => (1, 0),
+                        _ => (-1, 0),
+                    };
+                    match self.panes.toward(self.layout().main, dx, dy) {
+                        Some(p) => self.focus_pane(p).await,
+                        None => Ok(()),
+                    }
+                }
                 b"b" => {
                     self.open_board(self.selected.clone());
                     // Whatever followed in this read belongs to the board's keys.
@@ -901,7 +1010,7 @@ impl Ui {
                 key @ (b"[" | b"\x1b[5~") => match self.open_scrollback(true).await {
                     Ok(true) => {
                         if key != b"[" {
-                            let rows = self.layout().pane.height as isize;
+                            let rows = self.body().height as isize;
                             self.scroll_by(-rows, false);
                         }
                         // Whatever followed in this read belongs to the scrollback keys.
@@ -954,7 +1063,7 @@ impl Ui {
     /// The scrollback being read, if it is the selected terminal's.
     fn reading(&self) -> Option<&Scrollback> {
         let s = self.scroll.as_ref()?;
-        (self.view.as_ref()?.id == s.id).then_some(s)
+        (self.view()?.id == s.id).then_some(s)
     }
 
     /// Starts reading the selected terminal's scrollback, from a copy taken now, at the
@@ -964,7 +1073,7 @@ impl Ui {
         if self.reading().is_some() {
             return Ok(true);
         }
-        let Some(id) = self.view.as_ref().map(|v| v.id.clone()) else {
+        let Some(id) = self.view().map(|v| v.id.clone()) else {
             return Ok(false);
         };
         if !self.history {
@@ -980,7 +1089,7 @@ impl Ui {
             return Ok(false);
         }
         let lines = strings(&r["lines"]);
-        let rows = self.layout().pane.height as usize;
+        let rows = self.body().height as usize;
         if lines.len() <= rows {
             if say {
                 self.flash("nothing has scrolled off this screen yet");
@@ -1000,7 +1109,7 @@ impl Ui {
     /// Moves through the scrollback. The wheel scrolling down to the bottom goes back to
     /// the live screen, as in most terminals; keys stay until q.
     fn scroll_by(&mut self, delta: isize, wheel: bool) {
-        let rows = self.layout().pane.height as usize;
+        let rows = self.body().height as usize;
         let Some(s) = self.scroll.as_mut() else {
             return;
         };
@@ -1016,7 +1125,7 @@ impl Ui {
     /// Keys while reading scrollback. If one leaves it, returns where the rest of
     /// `bytes` starts, to go on as ordinary input.
     fn on_scroll_keys(&mut self, bytes: &[u8]) -> Option<usize> {
-        let rows = self.layout().pane.height.max(1) as isize;
+        let rows = self.body().height.max(1) as isize;
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == PREFIX {
@@ -1076,7 +1185,21 @@ impl Ui {
             }
             return Ok(());
         }
-        if !m.within(l.pane) {
+        // A press or the wheel on another pane goes there; its title row only focuses.
+        let Some((p, _, body)) = self
+            .placed()
+            .into_iter()
+            .find(|(_, title, body)| m.within(*body) || title.is_some_and(|t| m.within(t)))
+        else {
+            return Ok(());
+        };
+        if p != self.panes.focus {
+            if m.left_press() || m.wheel().is_some() {
+                self.focus_pane(p).await?;
+            }
+            return Ok(());
+        }
+        if !m.within(body) {
             return Ok(());
         }
         if self.reading().is_some() {
@@ -1087,7 +1210,7 @@ impl Ui {
             }
             return Ok(());
         }
-        let Some(v) = &self.view else { return Ok(()) };
+        let Some(v) = self.view() else { return Ok(()) };
         let screen = v.parser.screen();
         let (mode, encoding) = (
             screen.mouse_protocol_mode(),
@@ -1097,7 +1220,7 @@ impl Ui {
         // A program that asked for the mouse gets it, at its own cells; Shift and the
         // wheel still read corral's scrollback.
         if mode != vt100::MouseProtocolMode::None && !(m.wheel().is_some() && m.shift()) {
-            let (col, row) = (m.x - l.pane.x + 1, m.y - l.pane.y + 1);
+            let (col, row) = (m.x - body.x + 1, m.y - body.y + 1);
             let running = self.current().is_some_and(|t| t.life == "running");
             if running
                 && col <= cols.get()
@@ -1152,16 +1275,14 @@ impl Ui {
 
     async fn on_note(&mut self, note: Note) -> Result<Flow> {
         let p = &note.params;
-        let is_view = |v: &Option<View>| {
-            v.as_ref()
-                .is_some_and(|v| p["id"].as_str() == Some(v.id.as_str()))
-        };
+        // Output goes to the pane that shows its terminal.
+        let shown = p["id"].as_str().and_then(|id| self.pane_of(id));
         match note.method.as_str() {
-            "terminal.output" if is_view(&self.view) => {
+            "terminal.output" if shown.is_some() => {
                 let data = b64()
                     .decode(p["data"].as_str().unwrap_or(""))
                     .unwrap_or_default();
-                if let Some(v) = &mut self.view {
+                if let Some(v) = shown.and_then(|pane| self.views.get_mut(&pane)) {
                     v.parser.process(&data);
                 }
                 if let Some(s) = &mut self.scroll
@@ -1170,7 +1291,7 @@ impl Ui {
                     s.newer = true;
                 }
             }
-            "terminal.snapshot" if is_view(&self.view) => {
+            "terminal.snapshot" if shown.is_some() => {
                 let mut parser = vt100::Parser::new(
                     nz(p["rows"].as_u64().unwrap_or(24)),
                     nz(p["cols"].as_u64().unwrap_or(80)),
@@ -1181,7 +1302,7 @@ impl Ui {
                         .decode(p["snapshot"].as_str().unwrap_or(""))
                         .unwrap_or_default(),
                 );
-                if let Some(v) = &mut self.view {
+                if let Some(v) = shown.and_then(|pane| self.views.get_mut(&pane)) {
                     v.parser = parser;
                 }
             }
@@ -1191,18 +1312,7 @@ impl Ui {
                 let mine = self.selected.as_deref() == Some(id.as_str());
                 if ev.kind == "removed" {
                     self.terms.retain(|t| t.id != id);
-                    if mine {
-                        self.view = None;
-                        self.scroll = None;
-                        self.selected = None;
-                        if self.exit_with_program {
-                            return Ok(Flow::Quit(0));
-                        }
-                        if let Some(first) = self.terms.first().map(|t| t.id.clone()) {
-                            self.select(first).await?;
-                        }
-                    }
-                    return Ok(Flow::Continue);
+                    return self.gone(&id).await;
                 }
                 let exited = ev.terminal.life == "exited";
                 let code = ev
@@ -1241,6 +1351,104 @@ impl Ui {
             _ => {}
         }
         Ok(Flow::Continue)
+    }
+
+    /// Split the focused pane (Ctrl-b % or "). The new pane shows the next terminal not
+    /// on screen, or a new shell if every one is, and gets the keys.
+    async fn split(&mut self, dir: panes::Dir) -> Result<()> {
+        let before = self.view().map(|v| v.id.clone());
+        if self.panes.split(self.layout().main, dir).is_none() {
+            self.flash("no room to split this pane");
+            return Ok(());
+        }
+        self.scroll = None;
+        self.resize_view().await;
+        let at = before
+            .and_then(|id| self.terms.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        let n = self.terms.len();
+        let next = (1..=n)
+            .map(|k| &self.terms[(at + k) % n])
+            .find(|t| !t.restored && self.pane_of(&t.id).is_none())
+            .map(|t| t.id.clone());
+        match next {
+            Some(id) => self.select(id).await,
+            None => {
+                self.selected = None;
+                self.new_shell().await
+            }
+        }
+    }
+
+    /// Give a pane the keys (Ctrl-b o, an arrow, a click). Zoomed, every pane shows again.
+    async fn focus_pane(&mut self, p: u32) -> Result<()> {
+        if p == self.panes.focus {
+            return Ok(());
+        }
+        let zoomed = self.panes.zoom;
+        self.panes.focus = p;
+        self.panes.zoom = false;
+        self.scroll = None;
+        if zoomed {
+            self.resize_view().await;
+        }
+        match self.view().map(|v| v.id.clone()) {
+            Some(id) => self.select(id).await,
+            None => {
+                self.selected = None;
+                Ok(())
+            }
+        }
+    }
+
+    async fn next_pane(&mut self) -> Result<()> {
+        let order = self.panes.order();
+        if order.len() < 2 {
+            self.flash("one pane: Ctrl-b % or \" splits it");
+            return Ok(());
+        }
+        let at = order
+            .iter()
+            .position(|p| *p == self.panes.focus)
+            .unwrap_or(0);
+        self.focus_pane(order[(at + 1) % order.len()]).await
+    }
+
+    /// The focused pane fills the screen, or every pane shows again (Ctrl-b z).
+    async fn zoom(&mut self) -> Result<()> {
+        if self.panes.count() < 2 {
+            self.flash("one pane: nothing to zoom");
+            return Ok(());
+        }
+        self.panes.zoom = !self.panes.zoom;
+        self.scroll = None;
+        self.resize_view().await;
+        Ok(())
+    }
+
+    /// Close the focused pane (Ctrl-b !). Its terminal keeps running, in the sidebar.
+    async fn close_pane(&mut self) -> Result<()> {
+        if self.panes.count() < 2 {
+            self.flash("the last pane stays (Ctrl-b x ends its program)");
+            return Ok(());
+        }
+        let p = self.panes.focus;
+        if let Some(v) = self.views.remove(&p) {
+            let _ = self
+                .client
+                .call("terminal.detach", json!({"id": v.id}))
+                .await;
+        }
+        self.panes.close(p);
+        self.scroll = None;
+        self.resize_view().await;
+        match self.view().map(|v| v.id.clone()) {
+            Some(id) => self.select(id).await,
+            None => {
+                self.selected = None;
+                Ok(())
+            }
+        }
     }
 
     /// The board fills the screen above the footer.
@@ -1304,7 +1512,7 @@ impl Ui {
             match key {
                 [PREFIX] => *prefix = true,
                 // Back to the terminal shown before; with none (`corral board`), out.
-                b"q" | b"\x1b" if self.view.is_none() => return Ok(Flow::Quit(0)),
+                b"q" | b"\x1b" if self.view().is_none() => return Ok(Flow::Quit(0)),
                 b"q" | b"\x1b" => {
                     self.board = None;
                     return Ok(Flow::Continue);
@@ -1787,34 +1995,47 @@ impl Ui {
         let mut cursor = None;
         {
             let buf = f.buffer_mut();
+            let dim = Style::default().fg(Color::DarkGray);
             if let Some(sb) = l.sidebar {
                 self.draw_sidebar(buf, sb);
                 for y in 0..sb.height {
-                    buf.set_stringn(sb.width, y, "│", 1, Style::default().fg(Color::DarkGray));
+                    buf.set_stringn(sb.width, y, "│", 1, dim);
                 }
             }
-            if let Some(h) = l.header {
-                self.draw_header(buf, h);
+            for b in self.panes.borders(l.main) {
+                for y in b.y..b.y + b.height {
+                    buf.set_stringn(b.x, y, "│", 1, dim);
+                }
             }
-            match (&self.view, self.reading()) {
-                (Some(_), Some(s)) => draw_scrollback(buf, l.pane, s),
-                (Some(v), None) => {
-                    let screen = v.parser.screen();
-                    draw_screen(buf, l.pane, screen);
-                    let (r, c) = screen.cursor_position();
-                    if !screen.hide_cursor() && r < l.pane.height && c < l.pane.width {
-                        cursor = Some((l.pane.x + c, l.pane.y + r));
+            // With more than one pane on screen, the focused one's title says so.
+            let many = self.panes.place(l.main).len() > 1;
+            for (p, title, body) in self.placed() {
+                let focused = p == self.panes.focus;
+                let view = self.views.get(&p);
+                if let Some(title) = title {
+                    let t = view.and_then(|v| self.terms.iter().find(|t| t.id == v.id));
+                    self.draw_header(buf, title, t, many.then_some(focused));
+                }
+                match (view, if focused { self.reading() } else { None }) {
+                    (Some(_), Some(s)) => draw_scrollback(buf, body, s),
+                    (Some(v), None) => {
+                        let screen = v.parser.screen();
+                        draw_screen(buf, body, screen);
+                        let (r, c) = screen.cursor_position();
+                        if focused && !screen.hide_cursor() && r < body.height && c < body.width {
+                            cursor = Some((body.x + c, body.y + r));
+                        }
                     }
-                }
-                (None, _) => {
-                    let msg = "No terminal selected. Ctrl-b c starts a shell.";
-                    buf.set_stringn(
-                        l.pane.x + 2,
-                        l.pane.y + 1,
-                        msg,
-                        l.pane.width.saturating_sub(2) as usize,
-                        Style::default().fg(Color::DarkGray),
-                    );
+                    (None, _) => {
+                        let msg = "No terminal selected. Ctrl-b c starts a shell.";
+                        buf.set_stringn(
+                            body.x + 2,
+                            body.y + 1,
+                            msg,
+                            body.width.saturating_sub(2) as usize,
+                            dim,
+                        );
+                    }
                 }
             }
             self.draw_footer(buf, l.footer);
@@ -1921,10 +2142,29 @@ impl Ui {
         }
     }
 
-    fn draw_header(&self, buf: &mut Buffer, area: Rect) {
-        let style = Style::default().bg(Color::Indexed(235));
+    /// A pane's title: its terminal's name, id and status. `focus` is set when panes
+    /// share the screen: the focused one is marked, the others dimmed.
+    fn draw_header(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        t: Option<&TerminalInfo>,
+        focus: Option<bool>,
+    ) {
+        let style = match focus {
+            Some(true) => Style::default().bg(Color::Indexed(238)),
+            _ => Style::default().bg(Color::Indexed(235)),
+        };
         fill(buf, area, style);
-        let Some(t) = self.current() else { return };
+        if focus == Some(true) {
+            buf.set_stringn(area.x, area.y, "▌", 1, style.fg(Color::Cyan));
+        }
+        let Some(t) = t else { return };
+        let style = if focus == Some(false) {
+            style.fg(Color::Gray)
+        } else {
+            style
+        };
         let (_, color) = label_of(t);
         let mut x = area.x + 1;
         let mut put = |buf: &mut Buffer, text: &str, st: Style| {
@@ -1989,7 +2229,7 @@ impl Ui {
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
                 let review = if waiting > 0 { format!("v review ({waiting})") } else { "v review".into() };
-                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · [ scroll · x kill · r restart · s sidebar · d detach")
+                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · x kill · r restart · s sidebar · d detach")
             }
             _ => match self.current() {
                 Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
@@ -2039,8 +2279,25 @@ impl Ui {
         self.terms = terms;
         self.away = None;
         self.ended = false;
-        self.view = None;
         self.scroll = None;
+        // Each pane shows its terminal again, at its size; a pane whose terminal is gone
+        // closes, unless it is the last.
+        let shown: Vec<(u32, String)> =
+            self.views.iter().map(|(p, v)| (*p, v.id.clone())).collect();
+        let focus = self.panes.focus;
+        self.views.clear();
+        for (p, id) in shown {
+            if p == focus {
+                continue;
+            }
+            if self.terms.iter().any(|t| t.id == id) {
+                self.panes.focus = p;
+                let _ = self.attach(&id).await;
+            } else {
+                self.panes.close(p);
+            }
+        }
+        self.panes.focus = focus;
         let pick = self
             .selected
             .clone()
@@ -2075,7 +2332,8 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         client,
         terms,
         selected: None,
-        view: None,
+        views: BTreeMap::new(),
+        panes: panes::Panes::new(),
         sidebar: opts.sidebar,
         exit_with_program: opts.exit_with_program,
         local: opts.local,
