@@ -113,6 +113,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 client,
                 tui::Options {
                     review: false,
+                    board: false,
                     focus: None,
                     sidebar: true,
                     exit_with_program: false,
@@ -169,6 +170,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     client,
                     tui::Options {
                         review: false,
+                        board: false,
                         focus: Some(t.id),
                         sidebar: false,
                         exit_with_program: true,
@@ -288,6 +290,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 client,
                 tui::Options {
                     review: false,
+                    board: false,
                     focus: Some(t.id),
                     sidebar: false,
                     exit_with_program: false,
@@ -508,12 +511,13 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Keep { id, turn } => review(open().await?, &id, turn, "keep", false).await,
         Cmd::Undo { id, turn, force } => review(open().await?, &id, turn, "undo", force).await,
         Cmd::Redo { id, turn, force } => review(open().await?, &id, turn, "redo", force).await,
-        Cmd::Review => {
+        cmd @ (Cmd::Review | Cmd::Board) => {
             let client = open().await?;
             tui::run(
                 client,
                 tui::Options {
-                    review: true,
+                    review: matches!(cmd, Cmd::Review),
+                    board: matches!(cmd, Cmd::Board),
                     focus: None,
                     sidebar: true,
                     exit_with_program: false,

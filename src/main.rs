@@ -255,6 +255,8 @@ pub enum Cmd {
     },
     /// The TUI's review queue: every unreviewed turn, with its diff.
     Review,
+    /// The TUI's board: every terminal, grouped by what it needs from you.
+    Board,
     /// Stream events as JSON lines.
     Events {
         #[arg(long = "label")]

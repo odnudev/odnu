@@ -655,6 +655,176 @@ fn the_tui_reads_back_what_scrolled_off_the_screen() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+#[test]
+fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    // An agent that will ask a question, one that will finish a turn, and a shell.
+    let asker = first_field(&inner(&[
+        "run", "--bg", "--name", "asker", "--", "sh", FAKE,
+    ]));
+    let doer = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "doer",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let shell = first_field(&inner(&[
+        "run", "--bg", "--name", "shell", "--", "sleep", "600",
+    ]));
+    for id in [&asker, &doer] {
+        s.eventually("ready", Duration::from_secs(5), || {
+            let t = get(id);
+            (t["summary"] != "idle").then(|| t.to_string())
+        });
+    }
+    inner(&["send", &doer, "write the docs"]);
+    s.eventually("a turn to review", Duration::from_secs(10), || {
+        let t = get(&doer);
+        (t["turns_unreviewed"] != 1).then(|| t.to_string())
+    });
+    inner(&["send", &asker, "delete the build"]);
+    s.eventually("a question", Duration::from_secs(5), || {
+        let t = get(&asker);
+        (t["summary"] != "blocked").then(|| t.to_string())
+    });
+    // `corral board` opens the TUI on the board: each terminal under what it needs,
+    // in plain words.
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "board",
+    ]));
+    let screen = || s.ok(&["read", &tui]);
+    let footer = |text: &str| text.lines().last().unwrap_or("").trim().to_string();
+    s.eventually("the board", Duration::from_secs(6), || {
+        let text = screen();
+        let lines: Vec<&str> = text.lines().collect();
+        let ok = lines
+            .first()
+            .is_some_and(|l| l.starts_with(" Board · 3 terminals · 1 needs you"))
+            && lines.get(1).is_some_and(|l| {
+                l.get(1..12) == Some("NEEDS YOU 1")
+                    && l.get(31..40) == Some("WORKING 0")
+                    && l.get(61..72) == Some("TO REVIEW 1")
+                    && l.get(91..97) == Some("IDLE 1")
+            })
+            && lines.get(3).is_some_and(|l| {
+                l.contains("asker t1")
+                    && l.contains("doer t2")
+                    && l.contains("◉1")
+                    && l.contains("shell t3")
+            })
+            && lines.get(4).is_some_and(|l| {
+                l.contains("Allow deleting build/?") && l.contains("2 files · write the docs")
+            })
+            && footer(&text).starts_with("board · ");
+        (!ok).then_some(text)
+    });
+    // It opened no terminal: none was resized to the TUI or had its attention seen.
+    assert_eq!(get(&asker)["cols"], 80);
+    assert_eq!(get(&doer)["attention"]["reason"], "done");
+    // It starts on the card that needs you; Enter opens its terminal.
+    s.ok(&["send", &tui, "--no-enter", "\r"]);
+    s.eventually("the asker's terminal", Duration::from_secs(5), || {
+        let text = screen();
+        let pane = right_of_sidebar(&text);
+        let ok = pane
+            .first()
+            .is_some_and(|h| h.contains("asker t1 · blocked"))
+            && text.contains("Allow deleting build/? [y/N]")
+            && footer(&text).starts_with("^b c new");
+        (!ok).then_some(text)
+    });
+    // Ctrl-b b brings the board back; across to the turn waiting for review, and v
+    // opens it in the review queue.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "b"]);
+    s.eventually("the board again", Duration::from_secs(5), || {
+        let text = screen();
+        (!text.starts_with(" Board ·")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "l"]);
+    s.eventually("the doer selected", Duration::from_secs(5), || {
+        let text = screen();
+        let ok = text
+            .lines()
+            .nth(3)
+            .is_some_and(|l| l.chars().nth(60) == Some('▌'));
+        (!ok).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "v"]);
+    s.eventually("its review", Duration::from_secs(5), || {
+        let text = screen();
+        let ok = text.contains("write the docs") && footer(&text).starts_with("y keep");
+        (!ok).then_some(text)
+    });
+    // From the review, back to the board; a click on a card opens that terminal.
+    s.ok(&["send", &tui, "--no-enter", "q"]);
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "b"]);
+    s.eventually("the board once more", Duration::from_secs(5), || {
+        let text = screen();
+        (!text.starts_with(" Board ·")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;95;4M\x1b[<0;95;4m"]);
+    s.eventually("the shell's terminal", Duration::from_secs(5), || {
+        let text = screen();
+        let pane = right_of_sidebar(&text);
+        (!pane
+            .first()
+            .is_some_and(|h| h.contains(&format!("shell {shell}"))))
+        .then_some(text)
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+    // A board with nothing opened from it has nothing to go back to: q leaves.
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "board",
+    ]));
+    s.eventually("the board", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.starts_with(" Board ·")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "q"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    assert_eq!(s.get(&tui)["exit_code"], 0);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// Asks for mouse reports (press and release, SGR), then shows each read it gets.
 const MOUSE_ECHO: &str = r#"
 import os, tty
