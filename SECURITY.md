@@ -1,0 +1,53 @@
+# Security
+
+Odnu runs your coding agents and records what they do. This page says what that
+protects, what it doesn't, what Odnu writes to disk, and how to report a problem.
+
+## What Odnu is not
+
+**Odnu is not a sandbox.** Agents run in its terminals with your user's rights, as
+they would in any terminal. Odnu doesn't stop an agent from doing anything: it shows
+what the agent did and lets you undo the files it changed. To limit what an agent can
+do, run it in a container or a VM, or put a gate such as
+[Termaxa](https://termaxa.com) in front of its commands.
+
+**Anything that runs as you can drive Odnu.** The server listens on a Unix socket only
+your user can open (0600, in a 0700 folder), and there is no check beyond that. Any
+process running as you can read every terminal's screen, type into any terminal,
+start programs, and keep or undo turns. That includes the agents Odnu runs: every
+terminal gets `ODNU_SOCKET` so that agents can drive Odnu on purpose. So an agent in
+one terminal can type into another one, a root shell included. `--via` carries the
+same protocol over a command such as `ssh`, so whoever can run that command can drive
+Odnu on the other machine.
+
+**The ledger is a record, not an audit log.** It is an ordinary git ref,
+`refs/odnu/ledger`, that anything with access to the repository can change, and
+`odnu wrap` runs its program unrecorded when it can't reach a server. Use it to review
+and undo work, not to prove what happened.
+
+## What Odnu writes, and where
+
+- **Snapshots.** Each turn's snapshots are git objects in the repository: the tracked
+  files, and untracked files that `.gitignore` doesn't exclude, up to 5 MB each. A
+  secret in an untracked file that isn't ignored (a stray `.env`, say) ends up in
+  `.git`. The ref isn't pushed or cloned unless you ask, and turns reviewed more than
+  30 days ago are dropped, after which `git gc` can remove their snapshots. Keep
+  secrets in ignored files.
+- **Screens.** A server that stops and leaves its terminals running writes each
+  terminal's screen, and anything typed but not yet sent, to files only you can read
+  in its runtime folder. The next server reads them and deletes them.
+- **The layout.** Each terminal's name, folder and command are kept in a file only you
+  can read in Odnu's state folder (`~/.local/state/odnu`), so terminals come back after
+  a reboot. With `restore_env = "saved"`, that file holds each terminal's environment
+  too, API keys included; by default it doesn't.
+- **What programs print** goes through Odnu's terminal emulator. A status report that
+  carries a control character is thrown away, and notification text is shown on one
+  line with control characters, and characters that reorder text, removed. The
+  emulator buffers a whole OSC sequence before acting on it, so a program can make it
+  allocate memory.
+
+## Reporting a vulnerability
+
+Use [private vulnerability reporting](https://github.com/odnudev/odnu/security/advisories/new):
+it opens a private thread with the maintainers. Anything that isn't sensitive can go in
+an issue.

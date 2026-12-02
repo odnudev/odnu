@@ -43,12 +43,25 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 13,400 lines of Rust plus about 6,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 13,500 lines of Rust plus about 6,100 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+
+## Install
+
+Odnu runs on Linux, WSL included.
+
+```sh
+cargo install odnu --locked       # from crates.io
+brew install odnudev/tap/odnu     # Homebrew on Linux
+```
+
+Or download `odnu-linux-x86_64` from [Releases](https://github.com/odnudev/odnu/releases):
+a static build that runs on any distribution, with its checksum in `SHA256SUMS`, and
+attested by GitHub (`gh release verify-asset`). From a clone,
+`cargo install --path . --locked`. It's one binary, `odnu`.
 
 ## Quick start
 
 ```sh
-cargo install --path .        # one binary: odnu
 odnu                          # the TUI; starts the server if needed
 ```
 
@@ -113,7 +126,7 @@ scrollback here; its own keys scroll it.
 terminal keeps running, and the next server takes them all over as they were, with
 the same ids and names, screens, status and open turns. Any `odnu` command starts
 it, the TUI waits for it, and agents run through `odnu wrap` come back to it. So
-upgrading is `cargo install --path . --locked && odnu server stop`.
+upgrading is installing the new version, then `odnu server stop`.
 `odnu server stop --kill` ends every terminal too. After the machine restarts, the
 terminals come back stopped, with their names, folders and commands: Ctrl-b `r` (or
 `odnu restart ID`) starts one again, and ones set to `--restart always` start by
@@ -453,7 +466,10 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 98 unit tests and 51 end-to-end tests against a real server process:
+`cargo test` runs 99 unit tests and 52 end-to-end tests against a real server process.
+CI runs them on every change, both on the glibc build and on the static musl build that
+releases ship, and the release workflow runs them again on the very binary it
+publishes. What they check:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -775,7 +791,8 @@ repository, and Codex or Gemini CLI with a real model.
   in a tmux window rather than a terminal app.
 - **Security:** access is the socket's permissions (0600 in a 0700 directory); there
   is no peer-credential check. The terminal parser buffers a whole OSC before
-  dispatch, so a program can make it allocate.
+  dispatch, so a program can make it allocate. [SECURITY.md](SECURITY.md) says what
+  Odnu protects and what it doesn't, and how to report a problem.
 - **Notifications:** desktop and phone notifications are left to services (see the example).
 
 ## Layout
@@ -797,6 +814,8 @@ repository, and Codex or Gemini CLI with a real model.
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing) and an example service |
+| `.github/workflows/` | CI on every change, and the release: tests, then the static Linux binary on GitHub |
+| `RELEASING.md` | How a release is cut, checked and published |
 
 ## License
 

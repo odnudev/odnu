@@ -1,0 +1,82 @@
+name: Release
+
+# A release is cut by pushing a tag that names Cargo.toml's version:
+#   git tag v0.12.0 && git push origin v0.12.0
+# A tag with a suffix, such as v0.12.0-rc.1, makes a pre-release. RELEASING.md has the rest.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    name: check, test and build odnu-linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag names Cargo.toml's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "${tag%%-*}" != "$version" ]; then
+            echo "::error::$GITHUB_REF_NAME doesn't name the version in Cargo.toml ($version)"
+            exit 1
+          fi
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target "$TARGET" --no-self-update
+          rustup default stable
+      - name: tmux, which some tests drive
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets --target "$TARGET" -- -D warnings
+      # The end-to-end tests run the release binary itself, so the file staged below is
+      # the one they passed with.
+      - name: Tests
+        run: cargo test --release --locked --target "$TARGET"
+      - name: Stage the binary and its checksum
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          bin="target/$TARGET/release/odnu"
+          file "$bin" | grep -q static
+          "$bin" --version
+          mkdir dist
+          cp "$bin" dist/odnu-linux-x86_64
+          (cd dist && sha256sum odnu-linux-x86_64 > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      # Drafted with every asset first, then published: an immutable release takes no
+      # assets once it's published, and publishing is when GitHub attests them.
+      - name: Draft, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/odnu-linux-x86_64 dist/SHA256SUMS \
+            --draft --verify-tag --generate-notes --title "Odnu ${GITHUB_REF_NAME#v}" $pre
+          gh release edit "$GITHUB_REF_NAME" --draft=false

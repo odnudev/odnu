@@ -1,10 +1,16 @@
 [package]
 name = "odnu"
-description = "A runtime for coding agents: terminals that outlive you, one API for every client, status from OSC 7501."
+description = "A runtime for coding agents: terminals that outlive you, status from the agents themselves, and every turn a diff you can keep or undo."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/odnudev/odnu"
+readme = "README.md"
+keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
+categories = ["command-line-utilities", "development-tools"]
+# The trial harness and its reports stay in the repository.
+exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/"]
 version = "0.12.0"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 anyhow = "1.0.105"
