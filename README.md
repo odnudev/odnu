@@ -90,6 +90,9 @@ The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and t
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
 from output timing. `!` means it needs you: blocked, an unseen error or done, a
 failed exit, or the bell. Looking at a terminal clears done, error and the bell.
+When there are more terminals than fit, the sidebar says how many more are above
+and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
+by itself to show the terminal you switch to.
 
 **The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
 in four columns by what it needs from you: **Needs you** (a question, an error, a
@@ -100,8 +103,9 @@ files wait for review and the prompt that changed them, with how long it has bee
 like that.
 Cards move between columns as their terminals change. The arrows or `h` `j` `k` `l`
 move, Enter (or a click) opens the terminal, `v` opens its turn in the review queue,
-`r` starts a stopped terminal again, and `q` goes back. A window narrower than about
-90 columns shows the groups one under another.
+`r` starts a stopped terminal again, and `q` goes back. The wheel scrolls the column
+under it, taking the selection along only if it would go off the board. A window
+narrower than about 90 columns shows the groups one under another.
 
 **Splits.** As in tmux: Ctrl-b `%` splits the pane left and right, Ctrl-b `"` top
 and bottom, as deep as there is room. The new half shows the next terminal not
@@ -119,8 +123,12 @@ can't be resized yet.
 of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
 or the arrows move a line, `PgUp`/`PgDn` (or space and `b`) a page, `g` and `G` go
 to the top and bottom, and `q` goes back. So does the wheel scrolling down to the
-bottom. A program that draws a full screen of its own (an editor, a pager) has no
-scrollback here; its own keys scroll it.
+bottom. `/` searches down and `?` up, from the edge of the screen, going round past
+the end; `n` finds the next match the same way and `N` the other way. Every match
+on screen is marked, and the footer says which of how many it is. A search in lower
+case matches either case; one with a capital matches exactly. A program that draws
+a full screen of its own (an editor, a pager) has no scrollback here; its own keys
+scroll it.
 
 **Restarts and upgrades.** `odnu server stop` stops only the server: every
 terminal keeps running, and the next server takes them all over as they were, with
@@ -134,8 +142,9 @@ themselves. Each running terminal has a small `odnu-hold` process that keeps it
 open. One server runs per session: one started while the last is still stopping
 waits for it.
 
-**Mouse.** On by default. The wheel scrolls back, and a click in the sidebar picks a
-terminal; in the review queue a click picks a turn and the wheel scrolls its diff. A
+**Mouse.** On by default. The wheel scrolls back, and over the sidebar or the board
+scrolls them; a click in the sidebar picks a terminal. In the review queue a click
+picks a turn and the wheel scrolls its diff. A
 program that asks for the mouse gets its clicks and its wheel, at its own cells;
 Shift and the wheel still scroll back. To select text, drag with Shift held, or turn
 the mouse off with Ctrl-b `m` and drag as usual.
@@ -555,8 +564,15 @@ publishes. What they check:
   and a click opens a card's terminal. Unit tests cover where each kind of terminal
   goes (a refusal, an inferred turn, a busy shell), what each card says, wrapping,
   moving across and along (also when stacked), the selection staying with its
-  terminal as it changes column, and drawing both layouts. The server's unit test
+  terminal as it changes column, drawing both layouts, and the wheel scrolling a
+  column (or the stacked list) with the selection pushed along only when it would go
+  off, while keys move the view no further than it takes. The server's unit test
   covers which turn a board is told about.
+- **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows ten and
+  "↓ 4 more"; the wheel scrolls one at a time without changing the terminal shown, a
+  click on "↓ 3 more" turns a page up to the last, a click picks one, and Ctrl-b `p`
+  scrolls back to show the terminal it switches to. Unit tests cover the window and
+  drawing "↑ 7 more" and "↓ 8 more".
 - **Splits:** in a TUI 100 columns wide, Ctrl-b `%` puts the next terminal beside
   the first, both resized to 34 columns with a border between, and typing reaches
   only the new pane. Ctrl-b `o` goes back, and Ctrl-b `"` splits that pane into 10
@@ -566,14 +582,18 @@ publishes. What they check:
   half filling the space. A terminal removed while it is shown takes its pane with
   it. Unit tests cover halving, the smallest pane, closing, which pane an arrow
   reaches, and zooming.
-- **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1, `q`
-  goes back, the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp`
-  goes a page up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
+- **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1;
+  `/line 42` finds it below and shows it in the middle, `?line 7` finds the nearest of
+  eleven above, and `N` the next one down, the footer counting each. `q` goes back,
+  the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp` goes a page
+  up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
   terminal. A program that asked for the mouse gets clicks and the wheel at its own
   cells, but not Shift and the wheel. Unit tests cover reading reports (SGR and the
   old X10 form, one cut off between reads, and the Escape key never held back),
   writing them in each mode and encoding a program asks for, drawing scrollback in
-  its colours, and mouse reports never ending up in a turn's prompt.
+  its colours, and mouse reports never ending up in a turn's prompt. Search has unit
+  tests for lines as plain text (colours dropped, wide characters two cells), both
+  ways round past either end, case, counting, and marking the matches on screen.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
   files. The index, HEAD and refs are verified unchanged.
@@ -782,9 +802,8 @@ repository, and Codex or Gemini CLI with a real model.
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
 - **TUI:** panes split in halves and can't be resized, and the TUI doesn't remember
-  its panes when it starts again. The scrollback viewer has no search yet, and a
-  program that asks for every mouse move gets moves only while a button is held. The
-  board can't be scrolled past what fits, other than by moving the selection.
+  its panes when it starts again. A program that asks for every mouse move gets
+  moves only while a button is held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface

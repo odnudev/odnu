@@ -151,6 +151,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // A test that failed half way may leave its inner session's server running.
+        let _ = self.cli(&["--session", "inner", "server", "stop", "--kill"]);
         let _ = self.cli(&["server", "stop", "--kill"]);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -618,6 +620,26 @@ fn the_tui_reads_back_what_scrolled_off_the_screen() {
         (!(top.starts_with("line 1 ") && top.trim_end().ends_with("lines 1–22 of 301")))
             .then_some(text)
     });
+    // / searches down from the top of the screen, and shows the match in the middle.
+    s.ok(&["send", &tui, "/line 42"]);
+    s.eventually("found below", Duration::from_secs(5), || {
+        let text = screen();
+        (!(text.contains("lines 31–52 of 301") && footer(&text).contains("line 42: 1 of 1")))
+            .then_some(text)
+    });
+    // ? searches up from the bottom of the screen: the nearest first, then on.
+    s.ok(&["send", &tui, "?line 7"]);
+    s.eventually("found above", Duration::from_secs(5), || {
+        let text = screen();
+        (!(text.contains("lines 1–22 of 301") && footer(&text).contains("line 7: 1 of 11")))
+            .then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "N"]);
+    s.eventually("the next one down", Duration::from_secs(5), || {
+        let text = screen();
+        (!(text.contains("lines 59–80 of 301") && footer(&text).contains("line 7: 2 of 11")))
+            .then_some(text)
+    });
     // q goes back to the live screen.
     s.ok(&["send", &tui, "--no-enter", "q"]);
     s.eventually("live again", Duration::from_secs(5), || {
@@ -649,6 +671,85 @@ fn the_tui_reads_back_what_scrolled_off_the_screen() {
         (t["life"] != "exited").then(|| t.to_string())
     });
     assert_eq!(s.get(&tui)["exit_code"], 0);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
+fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    for i in 1..=14 {
+        inner(&[
+            "run",
+            "--bg",
+            "--name",
+            &format!("sh{i:02}"),
+            "--",
+            "sleep",
+            "600",
+        ]);
+    }
+    // 23 rows of sidebar: ten terminals, and a row for how many more.
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    // The sidebar's rows, as many as the TUI has: blank until it draws.
+    let side = |text: &str| -> Vec<String> {
+        let mut rows: Vec<String> = text
+            .lines()
+            .map(|l| {
+                l.split_once('│')
+                    .map_or(l, |(left, _)| left)
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        rows.resize(rows.len().max(24), String::new());
+        rows
+    };
+    s.eventually("four more below", Duration::from_secs(6), || {
+        let text = screen();
+        let rows = side(&text);
+        (!(rows[1].contains("sh01") && rows[21] == "↓ 4 more")).then_some(text)
+    });
+    // The wheel turns one terminal at a time, without changing the one shown.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<65;5;10M"]);
+    s.eventually("one above", Duration::from_secs(5), || {
+        let text = screen();
+        let rows = side(&text);
+        (!(rows[0] == "↑ 1 more" && rows[1].contains("sh02") && rows[21] == "↓ 3 more"))
+            .then_some(text)
+    });
+    // A click on "↓ 3 more" turns a page, as far as the last.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;22M\x1b[<0;5;22m"]);
+    s.eventually("the last ten", Duration::from_secs(5), || {
+        let text = screen();
+        let rows = side(&text);
+        (!(rows[0] == "↑ 4 more" && rows[19].contains("sh14") && rows[21].is_empty()))
+            .then_some(text)
+    });
+    // A click on one opens it.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;2M\x1b[<0;5;2m"]);
+    s.eventually("sh05 shown", Duration::from_secs(5), || {
+        let text = screen();
+        let header = right_of_sidebar(&text).first().cloned().unwrap_or_default();
+        (!header.contains("sh05")).then_some(text)
+    });
+    // Ctrl-b p goes to the one before, and the sidebar scrolls back to show it.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "p"]);
+    s.eventually("sh04 shown and in view", Duration::from_secs(5), || {
+        let text = screen();
+        let rows = side(&text);
+        let header = right_of_sidebar(&text).first().cloned().unwrap_or_default();
+        (!(header.contains("sh04") && rows[0] == "↑ 3 more" && rows[1].contains("sh04")))
+            .then_some(text)
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 

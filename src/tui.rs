@@ -7,12 +7,13 @@
 //!
 //! Scrollback (Ctrl-b [ or Ctrl-b PgUp, or the wheel) reads a copy of the selected
 //! terminal's history, taken when you start, drawn as it showed: j/k line, PgUp/PgDn
-//! page, g/G top and bottom, q back. The wheel scrolling down to the bottom goes back.
+//! page, g/G top and bottom, / and ? search down and up, n/N the next match, q back.
+//! The wheel scrolling down to the bottom goes back.
 //!
-//! The mouse is on by default: the wheel scrolls back, a click in the sidebar picks a
-//! terminal, and a program that asked for the mouse gets its clicks and wheel (Shift
-//! and the wheel still scroll back). Shift-drag selects text; Ctrl-b m turns the
-//! mouse off, so a plain drag does.
+//! The mouse is on by default: the wheel scrolls back (and the sidebar, over it), a
+//! click in the sidebar picks a terminal, and a program that asked for the mouse gets
+//! its clicks and wheel (Shift and the wheel still scroll back). Shift-drag selects
+//! text; Ctrl-b m turns the mouse off, so a plain drag does.
 //!
 //! Review mode (Ctrl-b v, or `odnu review`) lists every finished agent turn
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
@@ -67,7 +68,8 @@ const WHEEL_LINES: isize = 3;
 const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · c new · q back";
-const SCROLL_KEYS: &str = "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom";
+const SCROLL_KEYS: &str =
+    "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom · / ? search · n N next";
 const SELECT_HINT: &str =
     "Shift-drag selects text · Ctrl-b m hands the mouse back to your terminal";
 
@@ -109,12 +111,159 @@ struct Scrollback {
     cols: u16,
     /// The terminal has printed more since the copy was taken.
     newer: bool,
+    /// A search being typed after `/` (down) or `?` (up): its bytes, and which way.
+    typing: Option<(Vec<u8>, bool)>,
+    /// The match shown, if a search found one.
+    found: Option<Found>,
+    /// The lines as plain text, made at the first search.
+    plain: Option<Vec<Plain>>,
 }
 
 impl Scrollback {
+    fn new(id: String, lines: Vec<String>, top: usize, cols: u16) -> Scrollback {
+        Scrollback {
+            id,
+            lines,
+            top,
+            cols,
+            newer: false,
+            typing: None,
+            found: None,
+            plain: None,
+        }
+    }
+
     fn max_top(&self, rows: usize) -> usize {
         self.lines.len().saturating_sub(rows)
     }
+}
+
+/// Where a search found its words: the line, the character they start at, and which
+/// of how many matches that is.
+struct Found {
+    query: Vec<char>,
+    line: usize,
+    start: usize,
+    index: usize,
+    count: usize,
+}
+
+/// A scrollback line as plain text: its characters, and the column and width of the
+/// cell each is in.
+struct Plain {
+    chars: Vec<char>,
+    cells: Vec<(u16, u16)>,
+}
+
+/// Scrollback lines as plain text, each drawn on a row `cols` wide as it showed.
+fn plain_lines(lines: &[String], cols: u16) -> Vec<Plain> {
+    let mut parser = vt100::Parser::new(nz(1), nz(u64::from(cols)), 0);
+    lines
+        .iter()
+        .map(|line| {
+            parser.process(b"\x1b[H\x1b[2K\x1b[0m");
+            parser.process(line.as_bytes());
+            let screen = parser.screen();
+            let mut plain = Plain {
+                chars: Vec::new(),
+                cells: Vec::new(),
+            };
+            for col in 0..cols {
+                let Some(cell) = screen.cell(0, col) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let width = if cell.is_wide() { 2 } else { 1 };
+                let text = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                };
+                for c in text.chars() {
+                    plain.chars.push(c);
+                    plain.cells.push((col, width));
+                }
+            }
+            while plain.chars.last() == Some(&' ') {
+                plain.chars.pop();
+                plain.cells.pop();
+            }
+            plain
+        })
+        .collect()
+}
+
+/// Each place `query` starts in `text`. A search in lower case matches either case;
+/// one with a capital matches exactly, as `less -i` and vim's smartcase do.
+fn starts(text: &[char], query: &[char]) -> Vec<usize> {
+    if query.is_empty() || query.len() > text.len() {
+        return Vec::new();
+    }
+    let fold = !query.iter().any(|c| c.is_uppercase());
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let same = |a: char, b: char| a == b || (fold && lower(a) == lower(b));
+    (0..=text.len() - query.len())
+        .filter(|&i| query.iter().enumerate().all(|(k, &q)| same(text[i + k], q)))
+        .collect()
+}
+
+/// The next match after `from` (a line, and a character in it) going down, or the
+/// one before it going up, going round past the end: the line, the character, and
+/// whether it went round.
+fn find(
+    plain: &[Plain],
+    query: &[char],
+    down: bool,
+    from: (usize, i64),
+) -> Option<(usize, usize, bool)> {
+    let n = plain.len();
+    if n == 0 {
+        return None;
+    }
+    let at = |l: usize| starts(&plain[l].chars, query);
+    let key = |l: usize, s: usize| (l, s as i64);
+    let line = from.0.min(n - 1);
+    if down {
+        for l in line..n {
+            if let Some(&s) = at(l).iter().find(|&&s| key(l, s) > from) {
+                return Some((l, s, false));
+            }
+        }
+        for l in 0..=line {
+            if let Some(&s) = at(l).iter().find(|&&s| key(l, s) <= from) {
+                return Some((l, s, true));
+            }
+        }
+    } else {
+        for l in (0..=line).rev() {
+            if let Some(&s) = at(l).iter().rev().find(|&&s| key(l, s) < from) {
+                return Some((l, s, false));
+            }
+        }
+        for l in (line..n).rev() {
+            if let Some(&s) = at(l).iter().rev().find(|&&s| key(l, s) >= from) {
+                return Some((l, s, true));
+            }
+        }
+    }
+    None
+}
+
+/// Which match (from 1) the one at `line`, `start` is, of how many.
+fn tally(plain: &[Plain], query: &[char], line: usize, start: usize) -> (usize, usize) {
+    let mut index = 0;
+    let mut count = 0;
+    for (l, p) in plain.iter().enumerate() {
+        for s in starts(&p.chars, query) {
+            count += 1;
+            if (l, s) <= (line, start) {
+                index += 1;
+            }
+        }
+    }
+    (index, count)
 }
 
 /// A mouse report from the terminal the TUI runs in, at a 0-based cell.
@@ -198,6 +347,10 @@ struct Ui {
     /// How the screen right of the sidebar is split into panes, and which has the keys.
     panes: panes::Panes,
     sidebar: bool,
+    /// The first terminal the sidebar shows, when they don't all fit.
+    side_top: usize,
+    /// The selection the sidebar last scrolled to: a new one is scrolled to once.
+    side_follows: Option<String>,
     exit_with_program: bool,
     local: bool,
     flash: Option<(String, Instant, Duration)>,
@@ -208,6 +361,8 @@ struct Ui {
     height: u16,
     /// Scrollback being read, instead of the live screen.
     scroll: Option<Scrollback>,
+    /// The last search in scrollback, and which way it went, for n and N.
+    last_search: Option<(String, bool)>,
     /// The mouse is ours (on by default); Ctrl-b m hands it back to the terminal.
     mouse: bool,
     /// A mouse report cut off at the end of the last read.
@@ -542,6 +697,171 @@ fn review_first(r: &ReviewView, visible: usize) -> usize {
     r.first.clamp(r.sel.saturating_sub(visible - 1), r.sel)
 }
 
+/// Rows the sidebar gives each terminal.
+const SIDE_ROWS: u16 = 2;
+
+/// What the sidebar shows of `n` terminals in `height` rows, starting at `top`. When
+/// they don't all fit, the first row says how many more are above and the row after
+/// the last terminal how many are below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SideWindow {
+    top: usize,
+    shown: usize,
+    /// The first terminal's row, from the sidebar's top.
+    y0: u16,
+    above: usize,
+    below: usize,
+}
+
+fn side_window(height: u16, n: usize, top: usize) -> SideWindow {
+    if n * SIDE_ROWS as usize <= height as usize {
+        return SideWindow {
+            top: 0,
+            shown: n,
+            y0: 0,
+            above: 0,
+            below: 0,
+        };
+    }
+    let shown = (height.saturating_sub(2) / SIDE_ROWS).max(1) as usize;
+    let top = top.min(n - shown);
+    SideWindow {
+        top,
+        shown,
+        y0: 1,
+        above: top,
+        below: n - top - shown,
+    }
+}
+
+/// The sidebar: each terminal on two rows, from `top` on when they don't all fit.
+fn draw_side(
+    buf: &mut Buffer,
+    area: Rect,
+    terms: &[TerminalInfo],
+    selected: Option<&str>,
+    top: usize,
+    spin: usize,
+) {
+    let w = area.width as usize;
+    let win = side_window(area.height, terms.len(), top);
+    let dim = Style::default().fg(Color::DarkGray);
+    if win.above > 0 {
+        buf.set_stringn(
+            area.x + 3,
+            area.y,
+            format!("↑ {} more", win.above),
+            w - 3,
+            dim,
+        );
+    }
+    if win.below > 0 {
+        let y = area.y + win.y0 + win.shown as u16 * SIDE_ROWS;
+        if y < area.y + area.height {
+            buf.set_stringn(
+                area.x + 3,
+                y,
+                format!("↓ {} more", win.below),
+                w.saturating_sub(3),
+                dim,
+            );
+        }
+    }
+    for (i, t) in terms.iter().enumerate().skip(win.top).take(win.shown) {
+        let y = area.y + win.y0 + ((i - win.top) as u16) * SIDE_ROWS;
+        if y + 1 >= area.y + area.height {
+            break;
+        }
+        let selected = selected == Some(t.id.as_str());
+        let base = if selected {
+            Style::default().bg(Color::Indexed(236))
+        } else {
+            Style::default()
+        };
+        fill(
+            buf,
+            Rect {
+                x: area.x,
+                y,
+                width: area.width,
+                height: 2,
+            },
+            base,
+        );
+        let (mut icon, color) = label_of(t);
+        if t.summary == "working" {
+            icon = SPINNER[spin % SPINNER.len()];
+        }
+        buf.set_stringn(
+            area.x,
+            y,
+            if selected { "▌" } else { " " },
+            1,
+            base.fg(Color::Cyan),
+        );
+        buf.set_stringn(area.x + 1, y, icon, 1, base.fg(color));
+        let name_style = if selected {
+            base.add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        let idx = if i < 9 {
+            format!("{}", i + 1)
+        } else {
+            String::new()
+        };
+        let mark = if t.attention.is_some() { "!" } else { "" };
+        let right = format!("{mark} {idx}");
+        let badge = if t.turns_unreviewed > 0 {
+            format!("◉{} ", t.turns_unreviewed)
+        } else {
+            String::new()
+        };
+        let right_w = right.chars().count() + badge.chars().count();
+        let name_room = w.saturating_sub(3 + right_w + 1);
+        buf.set_stringn(area.x + 3, y, &t.name, name_room, name_style);
+        let rx = area.x + area.width.saturating_sub(right.len() as u16 + 1);
+        if !badge.is_empty() {
+            let bx = rx.saturating_sub(badge.chars().count() as u16);
+            buf.set_stringn(
+                bx,
+                y,
+                &badge,
+                badge.chars().count(),
+                base.fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            );
+        }
+        let mark_color = match t.attention.as_ref().map(|a| a.reason.as_str()) {
+            Some("blocked") => Color::Yellow,
+            Some("error") | Some("exited") => Color::Red,
+            Some("notice") => Color::LightRed,
+            _ => Color::Green,
+        };
+        buf.set_stringn(
+            rx,
+            y,
+            &right,
+            right.len(),
+            base.fg(mark_color).add_modifier(Modifier::BOLD),
+        );
+        let dim = base.fg(if t.attention.is_some() {
+            color
+        } else {
+            Color::DarkGray
+        });
+        buf.set_stringn(area.x + 3, y + 1, detail(t), w.saturating_sub(4), dim);
+    }
+    if terms.is_empty() {
+        buf.set_stringn(
+            area.x + 1,
+            area.y,
+            "no terminals",
+            w - 1,
+            Style::default().fg(Color::DarkGray),
+        );
+    }
+}
+
 /// Scrollback lines drawn as they showed, with where they are in the top right.
 fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
     let rows = area.height.max(1) as usize;
@@ -552,6 +872,25 @@ fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
         parser.process(line.as_bytes());
     }
     draw_screen(buf, area, parser.screen());
+    // Every match on screen in yellow, the one found in magenta.
+    if let (Some(f), Some(plain)) = (&s.found, &s.plain) {
+        for (i, p) in plain.iter().enumerate().skip(top).take(rows) {
+            for start in starts(&p.chars, &f.query) {
+                let current = (i, start) == (f.line, f.start);
+                let bg = if current {
+                    Color::LightMagenta
+                } else {
+                    Color::Yellow
+                };
+                let style = Style::default().fg(Color::Black).bg(bg);
+                for &(col, width) in &p.cells[start..start + f.query.len()] {
+                    for x in col..(col + width).min(area.width) {
+                        buf[(area.x + x, area.y + (i - top) as u16)].set_style(style);
+                    }
+                }
+            }
+        }
+    }
     let last = (top + rows).min(s.lines.len());
     let marker = format!(" lines {}–{last} of {} ", top + 1, s.lines.len());
     let w = marker.chars().count() as u16;
@@ -1038,6 +1377,7 @@ impl Ui {
                 },
                 b"s" => {
                     self.sidebar = !self.sidebar;
+                    self.side_follows = None;
                     self.resize_view().await;
                     Ok(())
                 }
@@ -1065,6 +1405,27 @@ impl Ui {
     }
 
     /// The scrollback being read, if it is the selected terminal's.
+    /// A new selection: the sidebar scrolls as little as it takes to show it, once,
+    /// so the wheel can still look elsewhere afterwards.
+    fn follow_selection(&mut self) {
+        if self.side_follows == self.selected {
+            return;
+        }
+        let Some(sb) = self.layout().sidebar else {
+            return;
+        };
+        self.side_follows = self.selected.clone();
+        let Some(at) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.terms.iter().position(|t| &t.id == id))
+        else {
+            return;
+        };
+        let win = side_window(sb.height, self.terms.len(), self.side_top);
+        self.side_top = win.top.clamp((at + 1).saturating_sub(win.shown), at);
+    }
+
     fn reading(&self) -> Option<&Scrollback> {
         let s = self.scroll.as_ref()?;
         (self.view()?.id == s.id).then_some(s)
@@ -1100,13 +1461,9 @@ impl Ui {
             }
             return Ok(false);
         }
-        self.scroll = Some(Scrollback {
-            id,
-            top: lines.len() - rows,
-            cols: r["cols"].as_u64().unwrap_or(80) as u16,
-            lines,
-            newer: false,
-        });
+        let top = lines.len() - rows;
+        let cols = r["cols"].as_u64().unwrap_or(80) as u16;
+        self.scroll = Some(Scrollback::new(id, lines, top, cols));
         Ok(true)
     }
 
@@ -1137,6 +1494,11 @@ impl Ui {
                 self.scroll = None;
                 return Some(i);
             }
+            if self.scroll.as_ref().is_some_and(|s| s.typing.is_some()) {
+                let key = next_key(bytes, &mut i);
+                self.type_search(key);
+                continue;
+            }
             match next_key(bytes, &mut i) {
                 // Nothing here reaches the program: not even Ctrl-c, which leaves.
                 b"q" | b"\x1b" | b"\r" | b"\x03" => {
@@ -1151,10 +1513,99 @@ impl Ui {
                 b"u" | b"\x15" => self.scroll_by(-rows / 2, false),
                 b"g" | b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => self.scroll_by(isize::MIN, false),
                 b"G" | b"\x1b[F" | b"\x1b[4~" | b"\x1bOF" => self.scroll_by(isize::MAX, false),
+                b"/" | b"?" => {
+                    if let Some(s) = self.scroll.as_mut() {
+                        s.typing = Some((Vec::new(), bytes[i - 1] == b'/'));
+                    }
+                }
+                b"n" | b"N" => match self.last_search.clone() {
+                    Some((query, down)) => self.search(&query, down == (bytes[i - 1] == b'n')),
+                    None => self.flash("no search yet: / searches down, ? up"),
+                },
                 _ => self.flash(format!("scrollback: {SCROLL_KEYS}")),
             }
         }
         None
+    }
+
+    /// A key while `/` or `?` types a search: Enter looks, Esc lets it go.
+    fn type_search(&mut self, key: &[u8]) {
+        let Some(s) = self.scroll.as_mut() else {
+            return;
+        };
+        let Some((text, down)) = s.typing.as_mut() else {
+            return;
+        };
+        match key {
+            b"\r" => {
+                let (query, down) = (String::from_utf8_lossy(text).into_owned(), *down);
+                s.typing = None;
+                match (query.is_empty(), self.last_search.clone()) {
+                    // An empty search looks for the last one again, this way.
+                    (true, Some((last, _))) => self.search(&last, down),
+                    (true, None) => {}
+                    (false, _) => {
+                        self.last_search = Some((query.clone(), down));
+                        self.search(&query, down);
+                    }
+                }
+            }
+            b"\x1b" | b"\x03" => s.typing = None,
+            b"\x7f" | b"\x08" => {
+                let mut t = String::from_utf8_lossy(text).into_owned();
+                t.pop();
+                *text = t.into_bytes();
+            }
+            b"\x15" => text.clear(),
+            [b] if *b >= 0x20 => text.push(*b),
+            _ => {}
+        }
+    }
+
+    /// Look for `query` going down or up: on from the match shown, or from the edge of
+    /// the screen it goes toward; then show where it was found.
+    fn search(&mut self, query: &str, down: bool) {
+        let rows = self.body().height.max(1) as usize;
+        let Some(s) = self.scroll.as_mut() else {
+            return;
+        };
+        let plain = s.plain.get_or_insert_with(|| plain_lines(&s.lines, s.cols));
+        let q: Vec<char> = query.chars().collect();
+        let top = s.top.min(s.lines.len().saturating_sub(rows));
+        let from = match &s.found {
+            Some(f) if f.query == q => (f.line, f.start as i64),
+            _ if down => (top, -1),
+            _ => ((top + rows).min(s.lines.len()).saturating_sub(1), i64::MAX),
+        };
+        let say = match find(plain, &q, down, from) {
+            None => {
+                s.found = None;
+                Some(format!("not found: {query}"))
+            }
+            Some((line, start, round)) => {
+                let (index, count) = tally(plain, &q, line, start);
+                s.found = Some(Found {
+                    query: q,
+                    line,
+                    start,
+                    index,
+                    count,
+                });
+                if line < top || line >= top + rows {
+                    s.top = line.saturating_sub(rows / 2).min(s.max_top(rows));
+                }
+                round.then(|| {
+                    if down {
+                        "past the last line: on from the first".to_string()
+                    } else {
+                        "past the first line: on from the last".to_string()
+                    }
+                })
+            }
+        };
+        if let Some(msg) = say {
+            self.flash(msg);
+        }
     }
 
     fn toggle_mouse(&mut self) {
@@ -1178,15 +1629,26 @@ impl Ui {
         if let Some(sb) = l.sidebar
             && m.within(sb)
         {
-            // Each terminal takes two rows.
-            if m.left_press()
-                && let Some(id) = self
-                    .terms
-                    .get(((m.y - sb.y) / 2) as usize)
-                    .map(|t| t.id.clone())
-            {
-                self.select(id).await?;
+            let win = side_window(sb.height, self.terms.len(), self.side_top);
+            let page = win.shown.saturating_sub(1).max(1);
+            let row = m.y - sb.y;
+            match m.wheel() {
+                Some(d) => self.side_top = win.top.saturating_add_signed(d),
+                None if !m.left_press() => {}
+                // A click on "↑ n more" or "↓ n more" turns a page.
+                None if row < win.y0 => self.side_top = win.top.saturating_sub(page),
+                None if row >= win.y0 + win.shown as u16 * SIDE_ROWS => {
+                    self.side_top = win.top + page
+                }
+                None => {
+                    let at = win.top + ((row - win.y0) / SIDE_ROWS) as usize;
+                    if let Some(id) = self.terms.get(at).map(|t| t.id.clone()) {
+                        self.select(id).await?;
+                    }
+                }
             }
+            // Past the end, the next draw stops at the last terminal.
+            self.side_top = side_window(sb.height, self.terms.len(), self.side_top).top;
             return Ok(());
         }
         // A press or the wheel on another pane goes there; its title row only focuses.
@@ -1579,7 +2041,7 @@ impl Ui {
         let area = self.board_area();
         if let Some(d) = m.wheel() {
             if let Some(b) = self.board.as_mut() {
-                b.step(&self.terms, area, 0, d);
+                b.wheel(&self.terms, area, m.x, d);
             }
             return Ok(());
         }
@@ -2052,100 +2514,8 @@ impl Ui {
     }
 
     fn draw_sidebar(&self, buf: &mut Buffer, area: Rect) {
-        let w = area.width as usize;
-        for (i, t) in self.terms.iter().enumerate() {
-            let y = area.y + (i as u16) * 2;
-            if y + 1 >= area.y + area.height {
-                break;
-            }
-            let selected = self.selected.as_deref() == Some(t.id.as_str());
-            let base = if selected {
-                Style::default().bg(Color::Indexed(236))
-            } else {
-                Style::default()
-            };
-            fill(
-                buf,
-                Rect {
-                    x: area.x,
-                    y,
-                    width: area.width,
-                    height: 2,
-                },
-                base,
-            );
-            let (mut icon, color) = label_of(t);
-            if t.summary == "working" {
-                icon = SPINNER[self.spin % SPINNER.len()];
-            }
-            buf.set_stringn(
-                area.x,
-                y,
-                if selected { "▌" } else { " " },
-                1,
-                base.fg(Color::Cyan),
-            );
-            buf.set_stringn(area.x + 1, y, icon, 1, base.fg(color));
-            let name_style = if selected {
-                base.add_modifier(Modifier::BOLD)
-            } else {
-                base
-            };
-            let idx = if i < 9 {
-                format!("{}", i + 1)
-            } else {
-                String::new()
-            };
-            let mark = if t.attention.is_some() { "!" } else { "" };
-            let right = format!("{mark} {idx}");
-            let badge = if t.turns_unreviewed > 0 {
-                format!("◉{} ", t.turns_unreviewed)
-            } else {
-                String::new()
-            };
-            let right_w = right.chars().count() + badge.chars().count();
-            let name_room = w.saturating_sub(3 + right_w + 1);
-            buf.set_stringn(area.x + 3, y, &t.name, name_room, name_style);
-            let rx = area.x + area.width.saturating_sub(right.len() as u16 + 1);
-            if !badge.is_empty() {
-                let bx = rx.saturating_sub(badge.chars().count() as u16);
-                buf.set_stringn(
-                    bx,
-                    y,
-                    &badge,
-                    badge.chars().count(),
-                    base.fg(Color::Magenta).add_modifier(Modifier::BOLD),
-                );
-            }
-            let mark_color = match t.attention.as_ref().map(|a| a.reason.as_str()) {
-                Some("blocked") => Color::Yellow,
-                Some("error") | Some("exited") => Color::Red,
-                Some("notice") => Color::LightRed,
-                _ => Color::Green,
-            };
-            buf.set_stringn(
-                rx,
-                y,
-                &right,
-                right.len(),
-                base.fg(mark_color).add_modifier(Modifier::BOLD),
-            );
-            let dim = base.fg(if t.attention.is_some() {
-                color
-            } else {
-                Color::DarkGray
-            });
-            buf.set_stringn(area.x + 3, y + 1, detail(t), w.saturating_sub(4), dim);
-        }
-        if self.terms.is_empty() {
-            buf.set_stringn(
-                area.x + 1,
-                area.y,
-                "no terminals",
-                w - 1,
-                Style::default().fg(Color::DarkGray),
-            );
-        }
+        let selected = self.selected.as_deref();
+        draw_side(buf, area, &self.terms, selected, self.side_top, self.spin);
     }
 
     /// A pane's title: its terminal's name, id and status. `focus` is set when panes
@@ -2228,9 +2598,20 @@ impl Ui {
             }
             _ if self.board.is_some() => BOARD_KEYS.to_string(),
             _ if self.reading().is_some() => {
-                let newer = self.reading().is_some_and(|s| s.newer);
-                let since = if newer { " · more output since: q shows it" } else { "" };
-                format!("scrollback{since} · {SCROLL_KEYS}")
+                let Some(s) = self.reading() else { return };
+                if let Some((text, down)) = &s.typing {
+                    let prompt = format!("{}{}", if *down { "/" } else { "?" }, String::from_utf8_lossy(text));
+                    buf.set_stringn(area.x + 1, area.y, &prompt, area.width.saturating_sub(1) as usize, Style::default());
+                    let w = prompt.chars().count() as u16 + 1;
+                    buf.set_stringn(area.x + w, area.y, " Enter looks · Esc lets go", area.width.saturating_sub(w) as usize, style);
+                    return;
+                }
+                let since = if s.newer { " · more output since: q shows it" } else { "" };
+                let found = match &s.found {
+                    Some(f) => format!(" · {}: {} of {}", f.query.iter().collect::<String>(), f.index, f.count),
+                    None => String::new(),
+                };
+                format!("scrollback{since}{found} · {SCROLL_KEYS}")
             }
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
@@ -2339,6 +2720,8 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         views: BTreeMap::new(),
         panes: panes::Panes::new(),
         sidebar: opts.sidebar,
+        side_top: 0,
+        side_follows: None,
         exit_with_program: opts.exit_with_program,
         local: opts.local,
         review: None,
@@ -2349,6 +2732,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         width,
         height,
         scroll: None,
+        last_search: None,
         mouse: true,
         pending: Vec::new(),
         history,
@@ -2421,6 +2805,7 @@ async fn event_loop(
     let mut dirty = true;
     loop {
         if dirty {
+            ui.follow_selection();
             terminal.draw(|f| ui.draw(f))?;
             dirty = false;
         }
@@ -2465,6 +2850,7 @@ async fn event_loop(
                 let (w, h) = crossterm::terminal::size().unwrap_or((ui.width, ui.height));
                 ui.width = w;
                 ui.height = h;
+                ui.side_follows = None;
                 ui.resize_view().await;
                 terminal.autoresize()?;
                 dirty = true;
@@ -2615,13 +3001,7 @@ mod tests {
     #[test]
     fn scrollback_draws_its_lines_as_they_showed_and_says_where_they_are() {
         let lines = (1..=10).map(|i| format!("\x1b[31mline {i}")).collect();
-        let s = Scrollback {
-            id: "t1".into(),
-            lines,
-            top: 4,
-            cols: 40,
-            newer: false,
-        };
+        let s = Scrollback::new("t1".into(), lines, 4, 40);
         let area = Rect {
             x: 2,
             y: 1,
@@ -2650,6 +3030,146 @@ mod tests {
         let s = Scrollback { top: 99, ..s };
         draw_scrollback(&mut buf, area, &s);
         assert!(row(&buf, 3).starts_with("line 10"), "{}", row(&buf, 3));
+    }
+
+    fn rows(buf: &Buffer) -> Vec<String> {
+        let a = buf.area;
+        (a.y..a.y + a.height)
+            .map(|y| {
+                (a.x..a.x + a.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_sidebar_scrolls_when_its_terminals_do_not_fit() {
+        let all = SideWindow {
+            top: 0,
+            shown: 5,
+            y0: 0,
+            above: 0,
+            below: 0,
+        };
+        assert_eq!(side_window(10, 5, 3), all, "all fit: nothing to scroll");
+        // Twenty in 13 rows: a row for each "more", and five terminals between.
+        let at = |top, above, below| SideWindow {
+            top,
+            shown: 5,
+            y0: 1,
+            above,
+            below,
+        };
+        assert_eq!(side_window(13, 20, 0), at(0, 0, 15));
+        assert_eq!(side_window(13, 20, 7), at(7, 7, 8));
+        assert_eq!(
+            side_window(13, 20, 99),
+            at(15, 15, 0),
+            "past the end: the last five"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_says_how_many_more_are_above_and_below() {
+        let terms: Vec<TerminalInfo> = (1..=20)
+            .map(|i| {
+                serde_json::from_value(json!({"id": format!("t{i}"), "name": format!("term{i}"),
+                    "life": "running", "summary": "quiet", "activity": "quiet", "argv": ["bash"]}))
+                .unwrap()
+            })
+            .collect();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 13,
+        };
+        let mut buf = Buffer::empty(area);
+        draw_side(&mut buf, area, &terms, Some("t9"), 7, 0);
+        let lines = rows(&buf);
+        assert_eq!(lines[0].trim(), "↑ 7 more", "{lines:#?}");
+        assert!(
+            lines[1].contains("term8") && lines[1].ends_with('8'),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[3].starts_with('▌') && lines[3].contains("term9 "),
+            "{lines:#?}"
+        );
+        assert!(lines[9].contains("term12"), "{lines:#?}");
+        assert_eq!(lines[11].trim(), "↓ 8 more", "{lines:#?}");
+    }
+
+    fn reading(lines: &[&str]) -> Scrollback {
+        let lines = lines.iter().map(|l| l.to_string()).collect();
+        Scrollback::new("t1".into(), lines, 0, 20)
+    }
+
+    #[test]
+    fn scrollback_lines_become_plain_text_with_their_cells() {
+        let s = reading(&["\x1b[31mred\x1b[0m and 日本 x  "]);
+        let plain = plain_lines(&s.lines, s.cols);
+        assert_eq!(plain[0].chars.iter().collect::<String>(), "red and 日本 x");
+        let cells: Vec<(u16, u16)> = plain[0].cells.clone();
+        assert_eq!(cells[8], (8, 2), "日 is two cells wide");
+        assert_eq!(cells[9], (10, 2));
+        assert_eq!(cells[11], (13, 1), "x after the wide pair");
+    }
+
+    #[test]
+    fn a_search_goes_either_way_round_past_the_ends_and_minds_capitals_only_if_given() {
+        let s = reading(&["alpha one", "beta Alpha", "gamma", "alphabet alpha"]);
+        let plain = plain_lines(&s.lines, s.cols);
+        let q: Vec<char> = "alpha".chars().collect();
+        // Down from the top of the screen: the first, then on, then round again.
+        assert_eq!(find(&plain, &q, true, (0, -1)), Some((0, 0, false)));
+        assert_eq!(find(&plain, &q, true, (0, 0)), Some((1, 5, false)));
+        assert_eq!(find(&plain, &q, true, (1, 5)), Some((3, 0, false)));
+        assert_eq!(find(&plain, &q, true, (3, 0)), Some((3, 9, false)));
+        assert_eq!(find(&plain, &q, true, (3, 9)), Some((0, 0, true)));
+        // Up from the bottom of the screen: the last first.
+        assert_eq!(find(&plain, &q, false, (3, i64::MAX)), Some((3, 9, false)));
+        assert_eq!(find(&plain, &q, false, (0, 0)), Some((3, 9, true)));
+        // With a capital, only that.
+        let exact: Vec<char> = "Alpha".chars().collect();
+        assert_eq!(find(&plain, &exact, true, (0, -1)), Some((1, 5, false)));
+        assert_eq!(find(&plain, &exact, true, (1, 5)), Some((1, 5, true)));
+        assert_eq!(tally(&plain, &q, 3, 0), (3, 4));
+        let none: Vec<char> = "delta".chars().collect();
+        assert_eq!(find(&plain, &none, true, (0, -1)), None);
+    }
+
+    #[test]
+    fn matches_on_screen_are_marked_and_the_one_found_most() {
+        let mut s = reading(&["one alpha", "two", "alpha alpha"]);
+        let plain = plain_lines(&s.lines, s.cols);
+        s.found = Some(Found {
+            query: "alpha".chars().collect(),
+            line: 2,
+            start: 6,
+            index: 3,
+            count: 3,
+        });
+        s.plain = Some(plain);
+        // Wide enough that the line count in the top right stays clear of the words.
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 3,
+        };
+        let mut buf = Buffer::empty(area);
+        draw_scrollback(&mut buf, area, &s);
+        assert_eq!(buf[(4, 0)].bg, Color::Yellow);
+        assert_eq!(buf[(8, 0)].bg, Color::Yellow);
+        assert_eq!(buf[(9, 0)].bg, Color::Reset, "only the word");
+        assert_eq!(buf[(0, 2)].bg, Color::Yellow);
+        assert_eq!(buf[(6, 2)].bg, Color::LightMagenta, "the one found");
+        assert_eq!(buf[(10, 2)].bg, Color::LightMagenta);
+        assert_eq!(buf[(0, 1)].bg, Color::Reset);
     }
 
     #[test]

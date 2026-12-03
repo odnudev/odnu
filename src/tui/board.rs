@@ -258,6 +258,10 @@ struct Plan {
 pub(super) struct Board {
     /// The terminal the selection is on: it follows the terminal from group to group.
     pub selected: Option<String>,
+    /// Stacked: the first line shown. Columns: the first card shown in each. The wheel
+    /// moves them; the selection moves them only as far as it takes to show it.
+    top: usize,
+    first: [usize; 4],
 }
 
 impl Board {
@@ -269,7 +273,11 @@ impl Board {
             .filter(|id| on_board(id))
             .map(String::from)
             .or_else(|| cols.iter().flatten().next().map(|t| t.id.clone()));
-        Board { selected }
+        Board {
+            selected,
+            top: 0,
+            first: [0; 4],
+        }
     }
 
     /// The selection's column and place in it; the first card if it went away.
@@ -323,6 +331,57 @@ impl Board {
             }
         }
         self.selected = Some(cols[c][i].id.clone());
+        self.keep(area, &cols);
+    }
+
+    /// Keep the view as it shows now, the selection in it.
+    fn keep(&mut self, area: Rect, cols: &[Vec<&TerminalInfo>; 4]) {
+        let plan = self.plan(area, cols);
+        self.top = plan.top;
+        self.first = plan.first;
+    }
+
+    /// The wheel: move the list (stacked) or the column at `x` by `dy`, the selection
+    /// along with it only if it would go off the board.
+    pub fn wheel(&mut self, terms: &[TerminalInfo], area: Rect, x: u16, dy: isize) {
+        let cols = columns(terms);
+        self.keep(area, &cols);
+        let sel = self.at(&cols);
+        if stacked(area) {
+            let lines = stacked_lines(&cols);
+            let room = area.height.saturating_sub(1).max(1) as usize;
+            let max = lines.len().saturating_sub(room);
+            self.top = (self.top as isize + dy).clamp(0, max as isize) as usize;
+            let shown = self.top..(self.top + room).min(lines.len());
+            let at = sel.and_then(|s| lines.iter().position(|l| *l == Some(s)));
+            if let Some(at) = at
+                && !shown.contains(&at)
+            {
+                let mut cards = lines[shown].iter().flatten();
+                let card = if at < self.top {
+                    cards.next()
+                } else {
+                    cards.last()
+                };
+                if let Some(&(c, i)) = card {
+                    self.selected = Some(cols[c][i].id.clone());
+                }
+            }
+            return;
+        }
+        let c = (x.saturating_sub(area.x) / (col_width(area) + 1)) as usize;
+        let Some(col) = cols.get(c).filter(|col| !col.is_empty()) else {
+            return;
+        };
+        let fit = fit(area);
+        let max = col.len().saturating_sub(fit);
+        self.first[c] = (self.first[c] as isize + dy).clamp(0, max as isize) as usize;
+        if let Some((sc, si)) = sel
+            && sc == c
+        {
+            let si = si.clamp(self.first[c], self.first[c] + fit - 1);
+            self.selected = Some(col[si.min(col.len() - 1)].id.clone());
+        }
     }
 
     fn plan(&self, area: Rect, cols: &[Vec<&TerminalInfo>; 4]) -> Plan {
@@ -334,18 +393,15 @@ impl Board {
             first: [0; 4],
         };
         if plan.stacked {
-            // A heading per group with cards, then a line per card, below the title.
-            let mut lines: Vec<Option<(usize, usize)>> = Vec::new();
-            for (c, col) in cols.iter().enumerate().filter(|(_, col)| !col.is_empty()) {
-                lines.push(None);
-                lines.extend((0..col.len()).map(|i| Some((c, i))));
-            }
+            let lines = stacked_lines(cols);
             let room = area.height.saturating_sub(1) as usize;
             let at = sel.and_then(|s| lines.iter().position(|l| *l == Some(s)));
-            plan.top = match at {
-                Some(at) if room > 0 && at >= room => at + 1 - room,
-                _ => 0,
-            };
+            plan.top = self.top.min(lines.len().saturating_sub(room));
+            if let Some(at) = at
+                && room > 0
+            {
+                plan.top = plan.top.clamp((at + 1).saturating_sub(room), at);
+            }
             for (n, line) in lines.iter().enumerate().skip(plan.top).take(room) {
                 if let Some((col, idx)) = *line {
                     plan.slots.push(Slot {
@@ -363,13 +419,14 @@ impl Board {
             return plan;
         }
         let col_w = col_width(area);
-        let room = area.height.saturating_sub(3);
-        let fit = ((room + 1) / CARD_H).max(1) as usize;
+        let fit = fit(area);
         for (c, col) in cols.iter().enumerate() {
-            let first = match sel {
-                Some((sc, si)) if sc == c && si >= fit => si + 1 - fit,
-                _ => 0,
-            };
+            let mut first = self.first[c].min(col.len().saturating_sub(fit));
+            if let Some((sc, si)) = sel
+                && sc == c
+            {
+                first = first.clamp((si + 1).saturating_sub(fit), si);
+            }
             plan.first[c] = first;
             for (k, idx) in (first..col.len()).take(fit).enumerate() {
                 let y = area.y + 3 + k as u16 * CARD_H;
@@ -526,6 +583,23 @@ impl Board {
             );
         }
     }
+}
+
+/// Stacked, the board's lines below its title: a heading per group with cards, then a
+/// line per card.
+fn stacked_lines(cols: &[Vec<&TerminalInfo>; 4]) -> Vec<Option<(usize, usize)>> {
+    let mut lines = Vec::new();
+    for (c, col) in cols.iter().enumerate().filter(|(_, col)| !col.is_empty()) {
+        lines.push(None);
+        lines.extend((0..col.len()).map(|i| Some((c, i))));
+    }
+    lines
+}
+
+/// In columns, how many cards a column shows.
+fn fit(area: Rect) -> usize {
+    let room = area.height.saturating_sub(3);
+    ((room + 1) / CARD_H).max(1) as usize
 }
 
 fn stacked(area: Rect) -> bool {
@@ -692,7 +766,7 @@ fn title_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Group, age, columns, group, words, wrap};
+    use super::{Board, Group, age, col_width, columns, group, words, wrap};
     use crate::proto::TerminalInfo;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -937,6 +1011,72 @@ mod tests {
         let b = Board::new(Some("t4"), &terms);
         terms.retain(|t| t.id != "t4");
         assert_eq!(b.current(&terms).as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_column_and_moves_the_selection_only_to_keep_it_shown() {
+        // Ten idle shells: one column with more cards than fit, three here.
+        let terms: Vec<TerminalInfo> = (1..=10)
+            .map(|i| term(&format!("t{i}"), &format!("sh{i}"), json!({})))
+            .collect();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 14,
+        };
+        let idle = 3 * (col_width(area) + 1) + 2;
+        let first = |b: &Board| b.plan(area, &columns(&terms)).first[3];
+        let mut b = Board::new(Some("t1"), &terms);
+        b.wheel(&terms, area, idle, 1);
+        assert_eq!(
+            (first(&b), b.selected.as_deref()),
+            (1, Some("t2")),
+            "pushed along"
+        );
+        b.wheel(&terms, area, idle, 2);
+        assert_eq!((first(&b), b.selected.as_deref()), (3, Some("t4")));
+        b.wheel(&terms, area, idle, 1);
+        assert_eq!((first(&b), b.selected.as_deref()), (4, Some("t5")));
+        b.wheel(&terms, area, idle, -2);
+        assert_eq!(
+            (first(&b), b.selected.as_deref()),
+            (2, Some("t5")),
+            "still shown, so it stays"
+        );
+        b.wheel(&terms, area, idle, 99);
+        assert_eq!(
+            (first(&b), b.selected.as_deref()),
+            (7, Some("t8")),
+            "the end holds"
+        );
+        // The wheel over another column leaves this one be.
+        b.wheel(&terms, area, 2, -5);
+        assert_eq!((first(&b), b.selected.as_deref()), (7, Some("t8")));
+        // Keys move the view only as far as it takes to show the selection.
+        b.step(&terms, area, 0, -1);
+        assert_eq!((first(&b), b.selected.as_deref()), (6, Some("t7")));
+        b.step(&terms, area, 0, 1);
+        assert_eq!(
+            (first(&b), b.selected.as_deref()),
+            (6, Some("t8")),
+            "no jump back"
+        );
+        // Stacked, the wheel moves the whole list: a heading and ten lines, five shown.
+        let narrow = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 6,
+        };
+        let mut b = Board::new(Some("t1"), &terms);
+        b.wheel(&terms, narrow, 0, 3);
+        assert_eq!(b.plan(narrow, &columns(&terms)).top, 3);
+        assert_eq!(
+            b.selected.as_deref(),
+            Some("t3"),
+            "the first card still shown"
+        );
     }
 
     fn text(buf: &Buffer) -> Vec<String> {
