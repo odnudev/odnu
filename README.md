@@ -208,6 +208,23 @@ turn across all agents, each with its prompt, its result and a colored diff.
 | `o` | open that agent's terminal |
 | `q` | back |
 
+**Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,
+⚑ worth a look or ✗ a problem. Anyone can write one, you or an agent in another
+terminal, and a note from inside an Odnu terminal says which terminal it came from:
+
+```console
+$ odnu note alpha 1 --verdict look "the retry loop never stops if the server is down"
+t1 turn 1: ⚑ worth a look · you
+$ odnu notes alpha 1
+⚑ worth a look · you · just now
+  the retry loop never stops if the server is down
+```
+
+The latest verdict leads the turn in the review queue, on the board's card and in
+`odnu turns`, and the queue shows every note above the diff, as it arrives. Notes
+are saved with the turn. The words are cleaned first: no escape sequences or control
+characters, at most 4,000 characters.
+
 How it stays safe and honest:
 
 - **Your repo is untouched.** Snapshots are tree objects written from a *copy*
@@ -610,6 +627,12 @@ publishes. What they check:
   its colours, and mouse reports never ending up in a turn's prompt. Search has unit
   tests for lines as plain text (colours dropped, wide characters two cells), both
   ways round past either end, case, counting, and marking the matches on screen.
+- **Notes:** a note from you and one from an agent in another terminal, its colours
+  taken out and its terminal named; the latest in `odnu turns`, every one in full in
+  `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,
+  words that clean to nothing and a turn that isn't there refused; and the notes
+  still there after a restart. A note arriving while the TUI's review queue is open
+  shows above the diff at once. Unit tests cover cleaning the words and the marks.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the

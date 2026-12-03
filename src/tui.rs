@@ -328,8 +328,9 @@ struct ReviewView {
     /// The first turn in the list's window, so it stays put while the selection moves
     /// inside it.
     first: usize,
-    /// Which (terminal, turn) `lines` shows.
-    shown: Option<(String, u32)>,
+    /// Which (terminal, turn) `lines` shows, and how many notes it had then: a new
+    /// note draws it again.
+    shown: Option<(String, u32, usize)>,
     lines: Vec<String>,
     scroll: usize,
 }
@@ -690,6 +691,31 @@ fn next_key<'a>(bytes: &'a [u8], i: &mut usize) -> &'a [u8] {
     };
     *i = end + 1;
     &bytes[start..=end]
+}
+
+/// A verdict's colour: green for fine, yellow for worth a look, red for a problem.
+fn verdict_color(verdict: Option<&str>) -> Color {
+    match verdict {
+        Some("ok") => Color::Green,
+        Some("look") => Color::Yellow,
+        Some("problem") => Color::Red,
+        _ => Color::Cyan,
+    }
+}
+
+/// A note's first line in the review queue ("⚑ worth a look · reviewer t3 · 2m ago"),
+/// and its verdict.
+fn note_header(line: &str) -> Option<Option<&'static str>> {
+    let (mark, rest) = line.split_once(' ')?;
+    let verdict = match mark {
+        "✓" => Some("ok"),
+        "⚑" => Some("look"),
+        "✗" => Some("problem"),
+        "•" => None,
+        _ => return None,
+    };
+    let word = ["fine ·", "worth a look ·", "a problem ·", "note ·"];
+    word.iter().any(|w| rest.starts_with(w)).then_some(verdict)
 }
 
 /// The review list's width, and how many turns it has room for (two rows each).
@@ -2294,7 +2320,7 @@ impl Ui {
             }
             return Ok(());
         };
-        let key = (t.terminal.clone(), t.turn);
+        let key = (t.terminal.clone(), t.turn, t.notes.len());
         if r.shown.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -2310,6 +2336,18 @@ impl Ui {
                     .into(),
             ),
             None => lines.push("› (no prompt: the agent started this turn on its own)".into()),
+        }
+        // What reviews found, the latest last, each wrapped to the pane.
+        let (list_w, _) = review_list(self.width, self.height);
+        let room = self.width.saturating_sub(list_w + 4) as usize;
+        for n in &t.notes {
+            let when = board::age(n.at_ms, now_ms());
+            lines.push(format!("{} {} · {} · {when} ago", n.mark(), n.word(), n.by));
+            for para in n.text.lines() {
+                for line in board::wrap(para, room, usize::MAX) {
+                    lines.push(format!("  {line}"));
+                }
+            }
         }
         for n in &t.notices {
             lines.push(format!("⚠ {}", n.text()));
@@ -2590,11 +2628,20 @@ impl Ui {
                 if t.files.len() == 1 { "" } else { "s" }
             );
             let warn = if t.overlaps.is_empty() { "" } else { "⚠ " };
+            // The latest review's verdict leads, in its colour.
+            let mut x = 2;
+            if let Some(n) = t.notes.last() {
+                let style = base
+                    .fg(verdict_color(n.verdict.as_deref()))
+                    .add_modifier(Modifier::BOLD);
+                buf.set_stringn(x, y + 1, n.mark(), 1, style);
+                x += 2;
+            }
             buf.set_stringn(
-                2,
+                x,
                 y + 1,
                 format!("{warn}{files} · {what}"),
-                (list_w as usize).saturating_sub(3),
+                (list_w as usize).saturating_sub(x as usize + 1),
                 base.fg(Color::DarkGray),
             );
         }
@@ -2627,6 +2674,10 @@ impl Ui {
                 Style::default().fg(Color::Red)
             } else if line.starts_with('›') {
                 Style::default().add_modifier(Modifier::BOLD)
+            } else if let Some(verdict) = note_header(line) {
+                Style::default()
+                    .fg(verdict_color(verdict))
+                    .add_modifier(Modifier::BOLD)
             } else if line.starts_with('⚠') {
                 Style::default().fg(Color::Yellow)
             } else {

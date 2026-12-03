@@ -253,6 +253,29 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Attach a note to a turn: what a review found, and a verdict. The words follow
+    /// the turn, or come on stdin with `-`. Inside an Odnu terminal, the note says it
+    /// came from that terminal.
+    Note {
+        id: String,
+        turn: u32,
+        /// ok, look (worth a look) or problem.
+        #[arg(long, value_parser = ["ok", "look", "problem"])]
+        verdict: Option<String>,
+        /// Who wrote it, if not you or this terminal.
+        #[arg(long)]
+        by: Option<String>,
+        /// The words; `-` reads them from stdin.
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Show the notes on a turn (default: the latest finished turn).
+    Notes {
+        id: String,
+        turn: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The TUI's review queue: every unreviewed turn, with its diff.
     Review,
     /// The TUI's board: every terminal, grouped by what it needs from you.

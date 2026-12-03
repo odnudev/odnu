@@ -9,8 +9,8 @@ use crate::hold;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
-    self, Attention, Event, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo, TurnBrief,
-    TurnInfo, code, now_ms,
+    self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo,
+    TurnBrief, TurnInfo, code, now_ms,
 };
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
@@ -152,6 +152,8 @@ struct Turn {
     snapped_ms: Option<u64>,
     /// Its start and end were inferred from typing and quiet: the program reports nothing.
     inferred: bool,
+    /// What reviews found, oldest first.
+    notes: Vec<NoteInfo>,
 }
 
 impl Turn {
@@ -180,6 +182,7 @@ impl Turn {
             log: None,
             snapped_ms: None,
             inferred: false,
+            notes: Vec::new(),
         }
     }
 
@@ -216,6 +219,7 @@ impl Turn {
             ran_more: self.ran_more,
             log: self.log.as_ref().map(|l| l.display().to_string()),
             inferred: self.inferred,
+            notes: self.notes.clone(),
         }
     }
 }
@@ -249,6 +253,13 @@ pub enum Job {
         turn: u32,
         action: String,
         force: bool,
+        reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+    /// Attach a note to a turn, saved before the answer.
+    Note {
+        term: u64,
+        turn: u32,
+        note: NoteInfo,
         reply: tokio::sync::oneshot::Sender<Reply>,
     },
     /// Answered once every job sent before it is done, saves included.
@@ -964,6 +975,10 @@ impl Term {
             input: proto::first_line(&t.input, proto::BRIEF_MAX),
             files: t.files.len() as u32,
             review: t.review.as_str().into(),
+            verdict: t
+                .notes
+                .last()
+                .map(|n| n.verdict.clone().unwrap_or_else(|| "note".into())),
         })
     }
 
@@ -1728,6 +1743,12 @@ struct TurnsParams {
     /// keep | undo | redo
     action: Option<String>,
     force: bool,
+    /// turns.note: ok | look | problem, or none for a plain note.
+    verdict: Option<String>,
+    text: Option<String>,
+    /// Who wrote it, in a few words; or `from`, the terminal it came from.
+    by: Option<String>,
+    from: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2087,10 +2108,18 @@ async fn dispatch(
             }
             Ok(json!(out))
         }),
-        "turns.diff" | "turns.review" => {
+        "turns.diff" | "turns.review" | "turns.note" => {
             let q: TurnsParams = match params(p) {
                 Ok(q) => q,
                 Err(e) => return Some(Err(e)),
+            };
+            let note = if req.method == "turns.note" {
+                match new_note(&lock(shared), &q) {
+                    Ok(n) => Some(n),
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                None
             };
             let target = {
                 let core = lock(shared);
@@ -2113,7 +2142,9 @@ async fn dispatch(
                 Err(e) => return Some(Err(e)),
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let job = if req.method == "turns.diff" {
+            let job = if let Some(note) = note {
+                Job::Note { term, turn, note, reply: tx }
+            } else if req.method == "turns.diff" {
                 Job::Diff { term, turn, path: q.path.clone(), reply: tx }
             } else {
                 Job::Review { term, turn, action: q.action.clone().unwrap_or_default(), force: q.force, reply: tx }
@@ -2873,6 +2904,8 @@ struct TurnRecord {
     log: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     inferred: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<NoteInfo>,
     /// Fields this version doesn't know, written by a newer one: kept as they are
     /// when another run's records are saved again.
     #[serde(flatten)]
@@ -2913,6 +2946,7 @@ impl TurnRecord {
             ran_more: tr.ran_more,
             log: tr.log.clone(),
             inferred: tr.inferred,
+            notes: tr.notes.clone(),
             extra: serde_json::Map::new(),
         }
     }
@@ -2948,6 +2982,7 @@ impl TurnRecord {
             log: self.log.clone(),
             snapped_ms: None,
             inferred: self.inferred,
+            notes: self.notes.clone(),
         }
     }
 
@@ -3655,6 +3690,39 @@ fn ledger_worker(
                 let _ = reply.send(result);
                 None
             }
+            Job::Note {
+                term,
+                turn,
+                note,
+                reply,
+            } => {
+                let result = {
+                    let mut core = lock(&shared);
+                    match core.terms.get_mut(&term) {
+                        Some(t) => {
+                            let label = t.label();
+                            let name = t.name.clone();
+                            let tr = &mut t.turns[turn as usize - 1];
+                            tr.notes.push(note);
+                            let past = tr.notes.len().saturating_sub(proto::MAX_NOTES);
+                            tr.notes.drain(..past);
+                            let info = tr.info(&label, &name);
+                            core.emit(term, "updated", vec!["turns"]);
+                            Ok((json!(info), info.repo.clone()))
+                        }
+                        None => Err((code::NOT_FOUND, format!("t{term} is gone"))),
+                    }
+                };
+                // Saved before the answer, as a review is.
+                let result = result.map(|(info, root)| {
+                    if let Some(repo) = root.and_then(|r| resolve(Path::new(&r))) {
+                        save_ledger(&shared, &repo, &mut known);
+                    }
+                    info
+                });
+                let _ = reply.send(result);
+                None
+            }
             Job::Flush { reply } => {
                 let _ = reply.send(());
                 None
@@ -3742,6 +3810,46 @@ fn turn_diff(shared: &Shared, term: u64, turn: u32, path: Option<&str>) -> Reply
     let (diff, truncated) = ledger::diff_text(&repo, &base, &head, path)
         .map_err(|e| (code::SPAWN, format!("{e:#}")))?;
     Ok(json!({"terminal": format!("t{term}"), "turn": turn, "diff": diff, "truncated": truncated}))
+}
+
+/// A note as `turns.note` asks for it, checked: a verdict that is one of
+/// `proto::VERDICTS` or none, words after cleaning, and who wrote it: `by`, else the
+/// terminal it came from, else you.
+fn new_note(core: &Core, q: &TurnsParams) -> Result<NoteInfo, (i64, String)> {
+    let verdict = q
+        .verdict
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(v) = verdict
+        && !proto::VERDICTS.contains(&v)
+    {
+        return Err((
+            code::PARAMS,
+            format!("verdict is ok, look or problem, not {v:?}"),
+        ));
+    }
+    let text = proto::note_text(q.text.as_deref().unwrap_or(""));
+    if text.is_empty() {
+        return Err((code::PARAMS, "a note needs words".into()));
+    }
+    let by = match (q.by.as_deref(), q.from.as_deref()) {
+        (Some(by), _) if !by.trim().is_empty() => crate::term::shown(by.as_bytes(), proto::MAX_BY),
+        (_, Some(from)) => match core.find(from) {
+            Some(id) => {
+                let t = &core.terms[&id];
+                format!("{} {}", t.name, t.label())
+            }
+            None => crate::term::shown(from.as_bytes(), proto::MAX_BY),
+        },
+        _ => "you".into(),
+    };
+    Ok(NoteInfo {
+        by,
+        verdict: verdict.map(String::from),
+        text,
+        at_ms: now_ms(),
+    })
 }
 
 fn review_turn(

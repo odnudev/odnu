@@ -179,6 +179,7 @@ typed and what it prints instead, and are marked `inferred`:
 | `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[]` |
+| `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
 
 - **undo** restores the turn's files to how they were before it, and **redo**
   re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
@@ -187,6 +188,18 @@ typed and what it prints instead, and are marked `inferred`:
 - Every undo or redo first snapshots the current state. Its tree id is `backup`,
   so `git restore --source=<backup> -- <path>` brings back anything a forced
   restore overwrote.
+- **A note** is what a review found: a verdict, `ok` (fine), `look` (worth a look)
+  or `problem`, or none for a plain note, and its words. Anyone may write one: you,
+  a review command, an agent in another terminal. `by` says who in a few words; or
+  `from`, the id of the terminal it came from, which the server names as
+  `<name> <id>` (`odnu note` sends the id of the terminal it runs in, from
+  `ODNU_TERMINAL_ID`); with neither it is `you`. The words are cleaned before they
+  are kept: escape sequences, control characters other than line breaks (tabs become
+  spaces) and characters that reorder text are taken out, spaces at line ends and
+  blank lines at either end trimmed, and past 4,000 characters the rest is cut,
+  marked with `…`. Words that clean to nothing are refused, as is a verdict not in
+  the list. A turn keeps its last 20 notes. A note is saved with the turn before
+  the answer, and a turn event (`turns`) follows.
 - In a shared checkout, undo and redo leave alone the files whose `by` names only
   other agents, and list them in `left`. A file whose `by` names this turn's agent and
   another is in `shared`: without `force`, nothing is touched and `applied` is
@@ -215,6 +228,7 @@ TurnInfo:
 | `ran_more` | calls past the 400 a turn keeps: counted, not listed; absent when none |
 | `log` | the session log they were read from |
 | `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
+| `notes[]` | `by, verdict?, text, at_ms`: what reviews found, oldest first (`turns.note`); absent when there are none |
 
 RanInfo:
 
@@ -295,7 +309,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
-| `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). |
+| `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest note's (`ok`, `look`, `problem`, or `note` for one without); absent when the turn has no notes. |
 
 ## OSC 7501 inside terminals
 
