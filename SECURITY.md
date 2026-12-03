@@ -12,9 +12,13 @@ do, run it in a container or a VM, or put a gate such as
 [Termaxa](https://termaxa.com) in front of its commands.
 
 **Anything that runs as you can drive Odnu.** The server listens on a Unix socket only
-your user can open (0600, in a 0700 folder), and there is no check beyond that. Any
-process running as you can read every terminal's screen, type into any terminal,
-start programs, and keep or undo turns. That includes the agents Odnu runs: every
+your user can open (0600, in a 0700 folder), and it also checks who connects: a
+process of another user is refused even if those permissions are loosened. So are
+other users at the socket each running terminal's holder listens on, which hands the
+terminal to whoever connects. Odnu won't use a folder of another user's for its
+sockets, and won't talk to a server that another user runs. Root is let in, since no
+permission keeps it out anyway. Any process running as you can read every terminal's
+screen, type into any terminal, start programs, and keep or undo turns. That includes the agents Odnu runs: every
 terminal gets `ODNU_SOCKET` so that agents can drive Odnu on purpose. So an agent in
 one terminal can type into another one, a root shell included. `--via` carries the
 same protocol over a command such as `ssh`, so whoever can run that command can drive
@@ -43,8 +47,8 @@ and undo work, not to prove what happened.
 - **What programs print** goes through Odnu's terminal emulator. A status report that
   carries a control character is thrown away, and notification text is shown on one
   line with control characters, and characters that reorder text, removed. The
-  emulator buffers a whole OSC sequence before acting on it, so a program can make it
-  allocate memory.
+  emulator keeps an OSC sequence until it ends, up to 64 KiB: a longer one is cut
+  there and ignored, so printing one can't make Odnu hold more.
 
 ## Reporting a vulnerability
 

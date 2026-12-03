@@ -39,6 +39,10 @@ and a person checks the release before it reaches anyone's machine.
    chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version
    ```
 
+   `gh release verify-asset` needs a current `gh`: Ubuntu's own package is too old
+   to have it, so install `gh` from GitHub's apt repository, or run that line where
+   `gh` is current (PowerShell's, say).
+
 5. `cargo publish` from that commit, so `cargo install odnu` gets it too.
 6. The Homebrew tap, odnudev/homebrew-tap: `Formula/odnu.rb` gets the new version,
    its URL and the sha256 computed from the downloaded asset (it must match

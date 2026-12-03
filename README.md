@@ -789,9 +789,9 @@ repository, and Codex or Gemini CLI with a real model.
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
   in a tmux window rather than a terminal app.
-- **Security:** access is the socket's permissions (0600 in a 0700 directory); there
-  is no peer-credential check. The terminal parser buffers a whole OSC before
-  dispatch, so a program can make it allocate. [SECURITY.md](SECURITY.md) says what
+- **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
+  ignored, but nothing stands between your own processes: anything running as you,
+  the agents included, can drive every terminal. [SECURITY.md](SECURITY.md) says what
   Odnu protects and what it doesn't, and how to report a problem.
 - **Notifications:** desktop and phone notifications are left to services (see the example).
 

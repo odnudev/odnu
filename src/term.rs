@@ -45,6 +45,86 @@ pub enum Effect {
 /// How many `;`-separated fields of an OSC vte keeps (its `MAX_OSC_PARAMS`).
 const OSC_FIELDS: usize = 16;
 
+/// The longest OSC that reaches the parser. vte keeps every byte of an OSC until the
+/// sequence ends, with no limit, so a program could make Odnu hold any amount. A
+/// status report is at most 4096 bytes, and titles and notices far less.
+pub const MAX_OSC: usize = 64 * 1024;
+
+/// Where vte stands, as far as OSCs go. Every other state of vte's behaves as `Out`
+/// here: only ESC leads anywhere, and only `ESC ]` to an OSC.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum OscAt {
+    #[default]
+    Out,
+    Esc,
+    /// In an OSC, this many bytes in.
+    In(usize),
+    /// In an OSC past `MAX_OSC`: the rest is left out, and the parser, which holds
+    /// its start, is told to ignore it when it ends.
+    Cut,
+}
+
+/// Keeps OSCs that reach the parser to `MAX_OSC` bytes, following vte 0.15's state
+/// machine to the byte, so nothing outside an OSC is ever left out.
+pub struct OscGuard {
+    at: OscAt,
+    limit: usize,
+}
+
+impl Default for OscGuard {
+    fn default() -> OscGuard {
+        OscGuard {
+            at: OscAt::Out,
+            limit: MAX_OSC,
+        }
+    }
+}
+
+impl OscGuard {
+    /// Hand `bytes` on in order, leaving out whatever would take an OSC past
+    /// `MAX_OSC`. `ignore` is true for the byte that ends such an OSC: the parser
+    /// should end the sequence and not act on it.
+    pub fn pass(&mut self, bytes: &[u8], mut out: impl FnMut(&[u8], bool)) {
+        let mut from = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            self.at = match self.at {
+                OscAt::Out if b == 0x1b => OscAt::Esc,
+                OscAt::Out => OscAt::Out,
+                // C0 controls run without leaving ESC; CAN and SUB cancel it.
+                OscAt::Esc => match b {
+                    b']' => OscAt::In(0),
+                    0x18 | 0x1a | 0x20..=0x7e => OscAt::Out,
+                    _ => OscAt::Esc,
+                },
+                OscAt::In(n) => match b {
+                    0x07 | 0x18 | 0x1a => OscAt::Out,
+                    0x1b => OscAt::Esc,
+                    0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => OscAt::In(n),
+                    _ if n < self.limit => OscAt::In(n + 1),
+                    _ => {
+                        out(&bytes[from..i], false);
+                        from = i + 1;
+                        OscAt::Cut
+                    }
+                },
+                OscAt::Cut => {
+                    from = i + 1;
+                    match b {
+                        0x07 | 0x18 | 0x1a | 0x1b => {
+                            out(&bytes[i..=i], true);
+                            if b == 0x1b { OscAt::Esc } else { OscAt::Out }
+                        }
+                        _ => OscAt::Cut,
+                    }
+                }
+            };
+        }
+        if from < bytes.len() {
+            out(&bytes[from..], false);
+        }
+    }
+}
+
 /// Text a program sent, made safe to show on one line: whitespace runs as one
 /// space, no control characters, nothing that reorders text, and at most `max`
 /// characters, a cut marked with `…`.
@@ -82,6 +162,8 @@ pub(crate) fn shown(bytes: &[u8], max: usize) -> String {
 #[derive(Default)]
 pub struct Hooks {
     out: Vec<Effect>,
+    /// The OSC ending now was cut at `MAX_OSC`: act on none of it.
+    ignore_osc: bool,
 }
 
 impl vt100::Callbacks for Hooks {
@@ -90,6 +172,9 @@ impl vt100::Callbacks for Hooks {
     }
 
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        if self.ignore_osc {
+            return;
+        }
         let title: String = String::from_utf8_lossy(title)
             .chars()
             .filter(|c| !c.is_control())
@@ -99,6 +184,9 @@ impl vt100::Callbacks for Hooks {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if self.ignore_osc {
+            return;
+        }
         match params.first() {
             Some(&b"7501") => {
                 let body = params[1..].join(&b';');
@@ -167,6 +255,7 @@ impl vt100::Callbacks for Hooks {
 
 pub struct Emulator {
     parser: vt100::Parser<Hooks>,
+    osc: OscGuard,
     /// The previous chunk ended in ESC, for spotting RIS across reads.
     pending_esc: bool,
 }
@@ -184,6 +273,7 @@ impl Emulator {
                 SCROLLBACK,
                 Hooks::default(),
             ),
+            osc: OscGuard::default(),
             pending_esc: false,
         }
     }
@@ -219,7 +309,12 @@ impl Emulator {
         if bytes.is_empty() {
             return;
         }
-        self.parser.process(bytes);
+        let parser = &mut self.parser;
+        self.osc.pass(bytes, |piece, ignore| {
+            parser.callbacks_mut().ignore_osc = ignore;
+            parser.process(piece);
+            parser.callbacks_mut().ignore_osc = false;
+        });
         effects.append(&mut self.parser.callbacks_mut().out);
     }
 
@@ -631,5 +726,150 @@ mod tests {
                 &format!("{}…", "b".repeat(500))
             )]
         );
+    }
+
+    /// A screen as a plain parser draws it, or as one behind a guard that cuts every
+    /// OSC past `limit` bytes. vt100 draws no OSC, so the two differ only if the
+    /// guard left out something that wasn't in an OSC.
+    fn drawn(chunks: &[&[u8]], limit: Option<usize>) -> String {
+        let mut p = vt100::Parser::new(nz(6), nz(40), 0);
+        let mut g = OscGuard {
+            at: OscAt::Out,
+            limit: limit.unwrap_or(MAX_OSC),
+        };
+        for c in chunks {
+            if limit.is_some() {
+                g.pass(c, |piece, _| p.process(piece));
+            } else {
+                p.process(c);
+            }
+        }
+        let s = p.screen();
+        format!("{:?} at {:?}", s.contents_formatted(), s.cursor_position())
+    }
+
+    /// Where vte enters and leaves an OSC, as vte 0.15 does it: each case has text
+    /// before and after, and most an OSC longer than the limits below.
+    const TRICKY: &[&[u8]] = &[
+        b"a\x1b]0;title\x07b",
+        b"a\x1b]2;t\x1b\\b",
+        b"a\x1b\x07]0;title\x07b",
+        b"a\x1b\x07]never ended",
+        b"a\x1b(]b",
+        b"a\x1b[1;2]b",
+        b"a\x1bP1;2|x\x1b]0;title\x07b",
+        b"\xe2\x82\x1b]0;title\x07\xacb",
+        b"a\x9d0;xyz\x07b",
+        b"a\x1b\x1b]0;title\x07b",
+        b"a\x1b\x18]b",
+        b"a\x1b\x7f]0;title\x07b",
+        b"a\x1b\xc3]0;title\x07b",
+        b"a\x1b]0;title\x18b",
+        b"a\x1b]0;title\x1a\x1b]2;untitled\x07b",
+        b"a\x1b]0;\x01\x02title\x7f\x07b",
+        b"a\x1b]0;ti\x9ctle\x07b",
+        b"a\x1bX sos \x1b]0;title\x07b",
+        b"a\x1b^pm\x9c]b\x1b\\c",
+        b"a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b",
+        b"a\x1b]0;title\x1bcb",
+    ];
+
+    #[test]
+    fn the_guard_never_leaves_out_what_is_not_in_an_osc() {
+        for case in TRICKY {
+            let whole = drawn(&[case], None);
+            for limit in [MAX_OSC, 3, 1, 0] {
+                assert_eq!(drawn(&[case], Some(limit)), whole, "{case:?} limit {limit}");
+                for at in 0..=case.len() {
+                    let (x, y) = case.split_at(at);
+                    assert_eq!(
+                        drawn(&[x, y], Some(limit)),
+                        whole,
+                        "{case:?} limit {limit} split at {at}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_guard_cuts_every_osc_vte_would_keep() {
+        // The cases above where vte never enters an OSC.
+        let no_osc: [&[u8]; 5] = [
+            b"a\x1b(]b",
+            b"a\x1b[1;2]b",
+            b"a\x9d0;xyz\x07b",
+            b"a\x1b\x18]b",
+            b"a\x1b^pm\x9c]b\x1b\\c",
+        ];
+        for case in TRICKY {
+            let mut g = OscGuard {
+                at: OscAt::Out,
+                limit: 1,
+            };
+            let mut passed = 0;
+            g.pass(case, |p, _| passed += p.len());
+            assert_eq!(passed < case.len(), !no_osc.contains(case), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn an_osc_past_the_limit_is_cut_ignored_and_never_shown() {
+        for end in [&b"\x07"[..], b"\x1b\\", b"\x18"] {
+            let mut e = Emulator::new(6, 40);
+            let mut bytes = b"\x1b]0;".to_vec();
+            bytes.resize(bytes.len() + MAX_OSC + 10, b'x');
+            bytes.extend_from_slice(end);
+            bytes.extend_from_slice(b"after\x1b]0;next\x07");
+            assert_eq!(e.feed(&bytes), vec![Effect::Title("next".into())]);
+            assert!(e.screen().contents().starts_with("after"), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn an_osc_at_the_limit_is_whole_and_one_byte_more_is_not() {
+        let head = "777;notify;t;";
+        for (extra, whole) in [(0, true), (1, false)] {
+            let mut e = Emulator::new(6, 40);
+            let body = "b".repeat(MAX_OSC - head.len() + extra);
+            let fx = e.feed(format!("\x1b]{head}{body}\x07").as_bytes());
+            assert_eq!(!fx.is_empty(), whole, "{extra} past the limit");
+        }
+    }
+
+    #[test]
+    fn a_long_osc_split_across_reads_is_cut_and_the_next_report_still_counts() {
+        let mut e = Emulator::new(6, 40);
+        let mut fx = e.feed(b"\x1b]777;notify;");
+        let chunk = vec![b'x'; 1000];
+        for _ in 0..(MAX_OSC / 1000 + 50) {
+            fx.extend(e.feed(&chunk));
+        }
+        fx.extend(e.feed(b"\x1b\\\x1b]7501;state=idle\x07"));
+        assert_eq!(
+            fx,
+            vec![Effect::Status(Report::Set {
+                id: String::new(),
+                record: Record::new(State::Idle)
+            })]
+        );
+    }
+
+    #[test]
+    fn the_parser_never_gets_more_than_the_limit_of_one_osc() {
+        let mut g = OscGuard::default();
+        let mut passed = 0;
+        let mut ignored = Vec::new();
+        let chunk = vec![b'x'; 4096];
+        g.pass(b"\x1b]0;", |p, _| passed += p.len());
+        for _ in 0..1024 {
+            g.pass(&chunk, |p, _| passed += p.len());
+        }
+        g.pass(b"\x07", |p, ignore| {
+            passed += p.len();
+            ignored.push(ignore);
+        });
+        assert_eq!(passed, 2 + MAX_OSC + 1);
+        assert_eq!(ignored, vec![true]);
     }
 }

@@ -34,7 +34,10 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>>>;
+/// Calls waiting for their answers; `None` once the connection is gone, so a call
+/// made after that fails at once instead of waiting for an answer that never comes.
+type Pending =
+    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>>>>;
 
 pub struct Client {
     tx: mpsc::UnboundedSender<String>,
@@ -52,7 +55,7 @@ impl Client {
     {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let (note_tx, note_rx) = mpsc::unbounded_channel::<Note>();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         tokio::spawn(async move {
             let mut w = w;
             while let Some(line) = rx.recv().await {
@@ -88,13 +91,15 @@ impl Client {
                         }),
                         None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                     };
-                    if let Some(waiter) = pend.lock().unwrap().remove(&id) {
+                    let waiter = pend.lock().unwrap().as_mut().and_then(|p| p.remove(&id));
+                    if let Some(waiter) = waiter {
                         let _ = waiter.send(result);
                     }
                 }
             }
-            // Connection gone: fail everything still waiting.
-            for (_, waiter) in pend.lock().unwrap().drain() {
+            // Connection gone: fail everything still waiting, and every later call.
+            let gone = pend.lock().unwrap().take().unwrap_or_default();
+            for (_, waiter) in gone {
                 let _ = waiter.send(Err(RpcError {
                     code: -1,
                     message: "connection to the server closed".into(),
@@ -112,6 +117,7 @@ impl Client {
 
     pub async fn connect(socket: &std::path::Path) -> Result<Client> {
         let stream = UnixStream::connect(socket).await?;
+        refuse_other_user(&stream, socket)?;
         let (r, w) = stream.into_split();
         Ok(Client::from_io(r, w, None))
     }
@@ -119,8 +125,10 @@ impl Client {
     /// Connect to the session's server, starting one if nothing answers.
     pub async fn connect_or_start(session: &str) -> Result<Client> {
         let socket = paths::socket_path(session);
-        if let Ok(c) = Client::connect(&socket).await {
-            return Ok(c);
+        match Client::connect(&socket).await {
+            Ok(c) => return Ok(c),
+            Err(e) if e.is::<OtherUser>() => return Err(e),
+            Err(_) => {}
         }
         start_server(session)?;
         for _ in 0..200 {
@@ -160,7 +168,10 @@ impl Client {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        match self.pending.lock().unwrap().as_mut() {
+            Some(pending) => pending.insert(id, tx),
+            None => bail!("connection to the server closed"),
+        };
         let line =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         self.tx
@@ -190,6 +201,31 @@ impl Client {
             .take()
             .expect("notifications already taken")
     }
+}
+
+/// A socket that another user's process listens on.
+#[derive(Debug)]
+pub struct OtherUser(String);
+
+impl std::fmt::Display for OtherUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OtherUser {}
+
+/// Never talk to another user's server: what is typed and shown would go to them.
+pub fn refuse_other_user(stream: &UnixStream, socket: &std::path::Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    if let Some(uid) = paths::other_user(stream.as_raw_fd())? {
+        return Err(OtherUser(format!(
+            "{} belongs to uid {uid}, another user; not using it",
+            socket.display()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Start `odnu server run` detached from this terminal, logging to the session log.
@@ -222,4 +258,24 @@ pub fn start_server(session: &str) -> Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_after_the_server_hung_up_fails_instead_of_waiting() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (r, w) = ours.into_split();
+        let client = Client::from_io(r, w, None);
+        drop(theirs);
+        // The client hears the hang-up before it makes its call, as when a server
+        // refuses a connection at once.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let call = client.call("server.status", json!({}));
+        let answer = tokio::time::timeout(Duration::from_secs(2), call).await;
+        let err = answer.expect("an answer, not a wait").unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+    }
 }
