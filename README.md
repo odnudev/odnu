@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 13,500 lines of Rust plus about 6,100 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 14,600 lines of Rust plus about 7,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -482,7 +482,8 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 99 unit tests and 52 end-to-end tests against a real server process.
+`cargo test` runs 118 unit tests and 57 end-to-end tests against a real server process.
+Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
 publishes. What they check:
@@ -609,6 +610,13 @@ publishes. What they check:
   its colours, and mouse reports never ending up in a turn's prompt. Search has unit
   tests for lines as plain text (colours dropped, wide characters two cells), both
   ways round past either end, case, counting, and marking the matches on screen.
+- **Other users and long OSCs:** as root, with every folder and socket opened to
+  everyone, another user gets nothing from the server or from a terminal's holder,
+  and root refuses a server that another user runs. A title of 32 MB leaves the
+  server's memory flat, and the text and title after it are right. Unit tests cover
+  the peer check, a link or another user's folder refused, and the OSC guard: it
+  draws what a plain parser draws, at every split point, and cuts every OSC vte would
+  keep. A call made after the server hung up fails instead of waiting.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
   files. The index, HEAD and refs are verified unchanged.
