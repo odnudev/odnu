@@ -507,6 +507,11 @@ fn serve(
             let Ok((conn, _)) = listener.accept() else {
                 continue;
             };
+            // Whoever connects gets the terminal: never another user, even if the
+            // folder's permissions are loosened.
+            if !matches!(crate::paths::other_user(conn.as_raw_fd()), Ok(None)) {
+                continue;
+            }
             if server.is_some() {
                 let busy = Hello {
                     v: VERSION,

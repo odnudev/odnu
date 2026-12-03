@@ -3060,6 +3060,8 @@ unsafe extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
     #[link_name = "flock"]
     fn libc_flock(fd: i32, op: i32) -> i32;
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
 }
 
 #[test]
@@ -3494,4 +3496,166 @@ fn a_program_never_blocks_on_its_terminal_while_no_server_reads_it() {
     s.ok(&["server", "start"]);
     let text = s.ok(&["read", &id]);
     assert!(text.contains("finished"), "{text}");
+}
+
+/// Only root can act as another user, so the tests that need one run only as root.
+fn as_root() -> bool {
+    unsafe { libc_getuid() == 0 }
+}
+
+const NOBODY: u32 = 65534;
+
+#[test]
+fn another_user_is_refused_even_if_the_permissions_let_them_in() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !as_root() {
+        return;
+    }
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sleep", "60"]));
+    let open = |p: &std::path::Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let held = s.dir.join("default.held");
+    let holder = std::fs::read_dir(&held)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "sock"))
+        .expect("a holder's socket");
+    // Every folder and socket on the way opened to everyone.
+    open(&s.dir, 0o755);
+    open(&s.dir.join("default.sock"), 0o777);
+    open(&held, 0o755);
+    open(&holder, 0o777);
+    let out = s
+        .cmd()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .args(["ls"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&id));
+    let log = std::fs::read_to_string(s.dir.join("default.log")).unwrap();
+    assert!(log.contains("refused a connection from uid 65534"), "{log}");
+    // The holder hands its terminal to whoever connects: root hears it, another user
+    // hears nothing.
+    let heard = |uid: u32| {
+        let mut c = Command::new("python3");
+        c.args([
+            "-c",
+            "import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(3); \
+             s.connect(sys.argv[1]); print(len(s.recv(65536)))",
+        ])
+        .arg(&holder);
+        if uid != 0 {
+            c.uid(uid).gid(uid);
+        }
+        let out = c.output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert!(heard(0) > 0, "root hears the holder");
+    assert_eq!(heard(NOBODY), 0, "another user hears nothing");
+    assert!(s.ok(&["ls"]).contains(&id));
+}
+
+#[test]
+fn a_server_of_another_user_is_never_used() {
+    use std::os::unix::process::CommandExt;
+    if !as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "odnu-e2e-theirs-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    let theirs = dir.join("theirs");
+    let mine = dir.join("mine");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::create_dir_all(&mine).unwrap();
+    std::os::unix::fs::chown(&dir, Some(NOBODY), Some(NOBODY)).unwrap();
+    std::os::unix::fs::chown(&theirs, Some(NOBODY), Some(NOBODY)).unwrap();
+    let odnu = |home: &std::path::Path| {
+        let mut c = Command::new(BIN);
+        c.env("ODNU_RUNTIME_DIR", home)
+            .env("ODNU_STATE_DIR", home.join("state"))
+            .env("ODNU_CONFIG", home.join("config.toml"))
+            .env_remove("ODNU_SOCKET")
+            .env_remove("ODNU_TERMINAL_ID")
+            .current_dir(home);
+        c
+    };
+    let as_nobody = |args: &[&str]| {
+        odnu(&theirs)
+            .uid(NOBODY)
+            .gid(NOBODY)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = as_nobody(&["server", "start"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // Pointed at it, root refuses to use it and starts nothing in its place.
+    let out = odnu(&mine)
+        .env("ODNU_SOCKET", theirs.join("default.sock"))
+        .args(["ls"])
+        .output()
+        .unwrap();
+    let _ = as_nobody(&["server", "stop", "--kill"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(err.contains("belongs to uid 65534, another user"), "{err}");
+}
+
+/// The server's resident memory, in KiB.
+fn server_rss_kib(s: &Server) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server_pid(s))).unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap()
+}
+
+#[test]
+fn a_huge_osc_cannot_make_the_server_hold_it() {
+    let s = Server::start("");
+    let before = server_rss_kib(&s);
+    // A title of 32 MB, then text and a title that fits.
+    let script = "import sys, time\n\
+        out = sys.stdout\n\
+        out.write('\\x1b]0;')\n\
+        for _ in range(512): out.write('x' * 65536)\n\
+        out.write('\\x07after\\x1b]0;fits\\x07')\n\
+        out.flush()\n\
+        time.sleep(60)\n";
+    let id = first_field(&s.ok(&["run", "--bg", "--", "python3", "-c", script]));
+    s.eventually("text after it", Duration::from_secs(30), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("after")).then_some(text)
+    });
+    let text = s.ok(&["read", &id]);
+    assert!(!text.contains("xxx"), "{text}");
+    assert_eq!(s.get(&id)["title"], "fits");
+    let grew = server_rss_kib(&s).saturating_sub(before);
+    assert!(grew < 16 * 1024, "the server grew by {grew} KiB");
 }

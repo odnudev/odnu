@@ -649,6 +649,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     found.ok_or_else(|| anyhow!("the server did not start"))?
                 }
             };
+            crate::client::refuse_other_user(&stream, &socket)?;
             let (mut r, mut w) = stream.into_split();
             let up =
                 tokio::spawn(async move { tokio::io::copy(&mut tokio::io::stdin(), &mut w).await });

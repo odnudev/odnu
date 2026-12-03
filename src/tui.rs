@@ -21,6 +21,7 @@
 
 use crate::client::{Client, Note};
 use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
+use crate::term::OscGuard;
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use ratatui::backend::CrosstermBackend;
@@ -81,6 +82,8 @@ fn nz(v: u64) -> NonZeroU16 {
 struct View {
     id: String,
     parser: vt100::Parser,
+    /// Raw program output reaches `parser`: its OSCs are kept short, as the server's.
+    osc: OscGuard,
 }
 
 enum Flow {
@@ -744,6 +747,7 @@ impl Ui {
             View {
                 id: id.to_string(),
                 parser,
+                osc: OscGuard::default(),
             },
         );
         Ok(())
@@ -1283,7 +1287,8 @@ impl Ui {
                     .decode(p["data"].as_str().unwrap_or(""))
                     .unwrap_or_default();
                 if let Some(v) = shown.and_then(|pane| self.views.get_mut(&pane)) {
-                    v.parser.process(&data);
+                    let View { parser, osc, .. } = v;
+                    osc.pass(&data, |piece, _| parser.process(piece));
                 }
                 if let Some(s) = &mut self.scroll
                     && p["id"].as_str() == Some(s.id.as_str())
@@ -1304,6 +1309,7 @@ impl Ui {
                 );
                 if let Some(v) = shown.and_then(|pane| self.views.get_mut(&pane)) {
                     v.parser = parser;
+                    v.osc = OscGuard::default();
                 }
             }
             "event" => {

@@ -4437,7 +4437,13 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => { tokio::spawn(handle_conn(shared.clone(), stream, shutdown.clone())); }
+                // The socket's permissions keep other users out; this keeps them out
+                // even if those permissions are loosened.
+                Ok((stream, _)) => match paths::other_user(stream.as_raw_fd()) {
+                    Ok(None) => { tokio::spawn(handle_conn(shared.clone(), stream, shutdown.clone())); }
+                    Ok(Some(uid)) => eprintln!("refused a connection from uid {uid}, another user"),
+                    Err(e) => eprintln!("refused a connection: {e}"),
+                },
                 Err(e) => eprintln!("accept: {e}"),
             },
             _ = shutdown.notified() => break,

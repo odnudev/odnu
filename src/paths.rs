@@ -91,8 +91,109 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// Make `dir` if it isn't there, and make it private (0700). One that is already there
+/// must be a folder of this user's, not a link: in a shared `/tmp`, another user could
+/// make `odnu-<uid>` first and put a socket of theirs in it.
 pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} isn't a folder of yours", dir.display()),
+        ));
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// The user at the other end of a Unix socket.
+pub fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let got = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if got != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
+/// The uid at the other end of a Unix socket, when that is another user. Root counts
+/// as this user, since no permission keeps it out anyway.
+pub fn other_user(fd: std::os::fd::RawFd) -> std::io::Result<Option<u32>> {
+    let peer = peer_uid(fd)?;
+    Ok((peer != uid() && peer != 0).then_some(peer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("odnu-paths-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_socket_peer_of_the_same_user_is_not_another_user() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(a.as_raw_fd()).unwrap(), uid());
+        assert_eq!(other_user(b.as_raw_fd()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_private_dir_is_made_private_and_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("link");
+        let real = dir.join("real");
+        ensure_private_dir(&real).unwrap();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only root can give a folder to another user, so this runs only as root.
+    #[test]
+    fn a_folder_of_another_user_is_refused() {
+        if uid() != 0 {
+            return;
+        }
+        let dir = scratch("owner");
+        let theirs = dir.join("odnu-0");
+        std::fs::create_dir(&theirs).unwrap();
+        std::os::unix::fs::chown(&theirs, Some(65534), Some(65534)).unwrap();
+        let err = ensure_private_dir(&theirs).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
