@@ -2577,8 +2577,15 @@ impl Ui {
             head,
         );
         let n = r.items.len();
+        // Who reviews them, when an agent was marked as the reviewer.
+        let by = self
+            .terms
+            .iter()
+            .find(|t| t.reviewer)
+            .map(|t| format!(" · reviewer {} {}", t.name, t.id))
+            .unwrap_or_default();
         let title = format!(
-            " Review · {n} turn{} waiting",
+            " Review · {n} turn{} waiting{by}",
             if n == 1 { "" } else { "s" }
         );
         buf.set_stringn(0, 0, &title, w as usize, head.add_modifier(Modifier::BOLD));

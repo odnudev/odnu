@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 14,600 lines of Rust plus about 7,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 16,000 lines of Rust plus about 7,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -376,7 +376,8 @@ command = ["claude", "-p", "--setting-sources", "user", "--strict-mcp-config",
 ```
 
 Ask with `odnu ask alpha 1` (without the number, its latest finished turn), or `a`
-in the review queue. `--wait` waits for the answer and prints it:
+in the review queue. While a reviewer agent is marked (below), asking goes to it
+instead. `--wait` waits for the answer and prints it:
 
 ```console
 $ odnu ask alpha 1 --wait
@@ -407,6 +408,50 @@ passed over.
   second opinion, not a guarantee: the agent wrote what the reviewer reads.
 - **Each review costs what the command costs.** With `every_turn`, that is one per
   turn that changed files.
+
+### A reviewer agent
+
+One agent can review the work of all the others: one model can check another's, and
+it keeps what it learns about the code from one review to the next. Start it in an
+Odnu terminal, in the folder the other agents work in, and mark it:
+
+```sh
+odnu run --bg --name reviewer --cwd ~/code/app -- claude \
+  --disallowedTools Edit Write NotebookEdit \
+  --allowedTools "Bash(odnu show *)" "Bash(odnu note *)"
+odnu reviewer reviewer
+```
+
+From then on, each turn of another agent that changes files waits for it. When it is
+free, Odnu types in the next task: one line that names the turn, says to read it with
+`odnu show ID TURN` (what the agent was asked, what it ran and what it changed) and to
+answer with `odnu note ID TURN --verdict ...`. Turns of one agent that wait together
+go as one task, up to five. `odnu ask` and `a` go to the reviewer too, ahead of the
+rest, and the review command's `every_turn` waits while one is marked.
+
+```console
+$ odnu reviewer
+reviewer: reviewer t3
+reviewing: t1 turns 4, 5
+waiting: t2 turn 1
+```
+
+- **Free means:** running, no turn open, settled (idle, done or error), and nothing
+  typed into it for 2 s, so a task never lands in the middle of yours.
+- **Its answer is a note.** A note from its terminal on a turn it was given takes that
+  turn off its hands. A turn it ends without one gets a note from Odnu saying there
+  was no review, and so does a task it hasn't started on after a minute.
+- **It changes nothing.** Its own turns are never reviewed, and one that changes files
+  gets a note from Odnu, ⚑ worth a look.
+- **An undone turn leaves the queue.** Asking still reviews one.
+- **Start it narrow.** It needs to read files and run `odnu`, nothing more. The Claude
+  Code flags above take away the tools that edit and let it run `odnu show` and `odnu
+  note` without asking; anything else it tries waits for you in its terminal. What it
+  reads was written by other agents and can carry text aimed at it, so the worst a
+  fooled reviewer can do is write a wrong note.
+- **It stays the reviewer** through `odnu server stop`, as long as it runs.
+  `odnu reviewer --off` ends that, and so does removing its terminal. What was
+  waiting for it is forgotten when the server stops: ask again with `odnu ask`.
 
 ## Alongside herdr, tmux, or any terminal
 
@@ -693,6 +738,15 @@ publishes. What they check:
   answer shows above the diff. Unit tests cover the input and its cut, reading the
   verdict, notes from a failure or an empty answer, and a command that hangs stopped
   with everything it started.
+- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`)
+  marked as the reviewer while another agent works: the first turn goes to it at
+  once, the next two come in while it reviews and go as one task, and it reads each
+  with `odnu show` and answers each with `odnu note`. The review queue names it.
+  Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
+  undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
+  `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
+  one that writes a file gets its turn flagged and is never given that turn; marking
+  another moves the mark, and removing it lets go of what it had.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the
@@ -918,6 +972,10 @@ repository, and Codex or Gemini CLI with a real model.
   the agents included, can drive every terminal. [SECURITY.md](SECURITY.md) says what
   Odnu protects and what it doesn't, and how to report a problem.
 - **Notifications:** desktop and phone notifications are left to services (see the example).
+- **Reviews:** the review command and the reviewer agent are tested with stand-ins,
+  not yet with Claude Code itself (`claude -p` as the command, an interactive
+  Claude Code as the reviewer). What waits for the reviewer agent doesn't outlive the
+  server.
 
 ## Layout
 
@@ -932,12 +990,13 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |
+| `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
-| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing) and an example service |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
 | `.github/workflows/` | CI on every change, and the release: tests, then the static Linux binary on GitHub |
 | `RELEASING.md` | How a release is cut, checked and published |
 

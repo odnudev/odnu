@@ -608,6 +608,78 @@ async fn run(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
         }
+        Cmd::Show { id, turn } => {
+            let client = open().await?;
+            let list = client
+                .call("turns.list", json!({"id": id, "turn": turn}))
+                .await?;
+            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            let found = match turn {
+                Some(n) => turns.into_iter().find(|t| t.turn == n),
+                None => turns.into_iter().rev().find(|t| t.ended_ms.is_some()),
+            };
+            let Some(t) = found else {
+                return Err(anyhow!(match turn {
+                    Some(n) => format!("{id} has no turn {n}"),
+                    None => format!("{id} has no finished turns"),
+                }));
+            };
+            let diff = match client
+                .call("turns.diff", json!({"id": t.terminal, "turn": t.turn}))
+                .await
+            {
+                Ok(v) => v["diff"].as_str().unwrap_or("").to_string(),
+                Err(e) => format!("(no diff: {e:#})\n"),
+            };
+            print!("{}", crate::review::turn_text(&t, &diff));
+            Ok(0)
+        }
+        Cmd::Reviewer { id, off } => {
+            let client = open().await?;
+            let r = client
+                .call("turns.reviewer", json!({"id": id, "off": off}))
+                .await?;
+            let Some(rid) = r["reviewer"]["id"].as_str() else {
+                println!("no reviewer");
+                return Ok(0);
+            };
+            println!(
+                "reviewer: {} {rid}",
+                r["reviewer"]["name"].as_str().unwrap_or("")
+            );
+            if let Some(task) = r["task"].as_object() {
+                let turns: Vec<String> = task["turns"]
+                    .as_array()
+                    .map(|a| a.iter().map(|n| n.to_string()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "reviewing: {} turn{} {}",
+                    task["terminal"].as_str().unwrap_or(""),
+                    if turns.len() == 1 { "" } else { "s" },
+                    turns.join(", ")
+                );
+            }
+            let waiting: Vec<String> = r["waiting"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|w| {
+                            format!(
+                                "{} turn {}",
+                                w["terminal"].as_str().unwrap_or(""),
+                                w["turn"]
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if waiting.is_empty() {
+                println!("waiting: nothing");
+            } else {
+                println!("waiting: {}", waiting.join(", "));
+            }
+            Ok(0)
+        }
         Cmd::Notes { id, turn, json } => {
             let client = open().await?;
             let list = client
