@@ -49,6 +49,17 @@ fn one_line(s: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// How long ago, in words: "just now", "5m ago", "3h ago", "2d ago".
+fn ago(at_ms: u64, now_ms: u64) -> String {
+    let s = now_ms.saturating_sub(at_ms) / 1000;
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
 /// A failed call and what came back: `✗ $ ls /nope → Exit code 2 · ls: …`.
 fn with_error(r: &proto::RanInfo) -> String {
     match &r.error {
@@ -407,6 +418,21 @@ async fn run(cli: Cli) -> Result<i32> {
                     t.removed,
                     what
                 );
+                // What a review found: the latest note's first line.
+                if let Some(n) = t.notes.last() {
+                    let more = match t.notes.len() {
+                        1 => String::new(),
+                        k => format!(" ({k} notes: odnu notes {} {})", t.terminal, t.turn),
+                    };
+                    let first = n.text.lines().next().unwrap_or("");
+                    println!(
+                        "     {} {} · {}: {}{more}",
+                        n.mark(),
+                        n.word(),
+                        n.by,
+                        one_line(first, 120)
+                    );
+                }
                 // Desktop notifications sent during the turn, e.g. Termaxa refusing a command.
                 for n in t.notices.iter().take(3) {
                     println!("     ⚠ {}", one_line(&n.text(), 200));
@@ -505,6 +531,80 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(log) = &t.log {
                 println!("  from {log}");
+            }
+            Ok(0)
+        }
+        Cmd::Note {
+            id,
+            turn,
+            verdict,
+            by,
+            text,
+        } => {
+            let text = if text == ["-"] {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                s
+            } else {
+                text.join(" ")
+            };
+            let client = open().await?;
+            let t = client
+                .call(
+                    "turns.note",
+                    json!({"id": id, "turn": turn, "verdict": verdict, "text": text,
+                           "by": by, "from": parent()}),
+                )
+                .await?;
+            let t: proto::TurnInfo = serde_json::from_value(t)?;
+            if let Some(n) = t.notes.last() {
+                println!(
+                    "{} turn {}: {} {} · {}",
+                    t.terminal,
+                    t.turn,
+                    n.mark(),
+                    n.word(),
+                    n.by
+                );
+            }
+            Ok(0)
+        }
+        Cmd::Notes { id, turn, json } => {
+            let client = open().await?;
+            let list = client
+                .call("turns.list", json!({"id": id, "turn": turn}))
+                .await?;
+            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            let found = match turn {
+                Some(n) => turns.into_iter().find(|t| t.turn == n),
+                None => turns.into_iter().rev().find(|t| t.ended_ms.is_some()),
+            };
+            let Some(t) = found else {
+                return Err(anyhow!(match turn {
+                    Some(n) => format!("{id} has no turn {n}"),
+                    None => format!("{id} has no finished turns"),
+                }));
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t.notes)?);
+                return Ok(0);
+            }
+            if t.notes.is_empty() {
+                println!("{} turn {}: no notes", t.terminal, t.turn);
+                return Ok(0);
+            }
+            let now = proto::now_ms();
+            for n in &t.notes {
+                println!(
+                    "{} {} · {} · {}",
+                    n.mark(),
+                    n.word(),
+                    n.by,
+                    ago(n.at_ms, now)
+                );
+                for line in n.text.lines() {
+                    println!("  {line}");
+                }
             }
             Ok(0)
         }

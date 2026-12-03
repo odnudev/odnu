@@ -156,7 +156,12 @@ pub(super) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
                     n => format!("{n} files"),
                 };
                 // The count first, as in the review queue: a long prompt is what gets cut.
-                return (format!("{files} · {}", prompt(b)), b.ended_ms);
+                // A review's verdict before it.
+                let mark = match b.verdict.as_deref() {
+                    Some(v) => format!("{} ", crate::proto::verdict_mark(Some(v))),
+                    None => String::new(),
+                };
+                return (format!("{mark}{files} · {}", prompt(b)), b.ended_ms);
             }
             match (t.attention.as_ref().map(|a| a.reason.as_str()), &t.brief) {
                 (Some("bell"), _) => ("rang the bell".into(), None),

@@ -1410,6 +1410,21 @@ fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
         let text = s.ok(&["read", &tui]);
         (!(text.contains("Review · 2 turns waiting") && text.contains("+- one"))).then_some(text)
     });
+    // A note arriving while the queue is open shows above the diff, at once.
+    inner(&[
+        "note",
+        &a,
+        "1",
+        "--verdict",
+        "problem",
+        "one is the wrong number",
+    ]);
+    s.eventually("the note", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        let shown =
+            text.contains("✗ a problem · you · ") && text.contains("  one is the wrong number");
+        (!shown).then_some(text)
+    });
     s.ok(&["send", &tui, "--no-enter", "y"]); // keep turn 1
     s.eventually("one left", Duration::from_secs(5), || {
         let text = s.ok(&["read", &tui]);
@@ -1431,6 +1446,97 @@ fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
         .collect();
     assert_eq!(reviews, vec!["kept", "undone"]);
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
+fn notes_on_a_turn_say_who_wrote_them_show_with_it_and_outlive_a_restart() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, "add the parser", "--wait", "--timeout", "10"]);
+    s.settled_turn(&id, 1);
+    // A note from you.
+    let out = s.ok(&[
+        "note",
+        &id,
+        "1",
+        "--verdict",
+        "look",
+        "the",
+        "retry",
+        "loop",
+        "never",
+        "stops",
+    ]);
+    assert_eq!(out.trim(), format!("{id} turn 1: ⚑ worth a look · you"));
+    // One from an agent in another terminal says which, without its colours.
+    let script = format!(
+        "{BIN} note {id} 1 --verdict ok \"$(printf 'fine \\033[31mby\\033[0m me\\nsecond line')\"; sleep 30"
+    );
+    s.ok(&[
+        "run", "--bg", "--name", "reviewer", "--", "sh", "-c", &script,
+    ]);
+    s.eventually("two notes", Duration::from_secs(5), || {
+        let n = s.turns(&[&id])[0]["notes"].as_array().map_or(0, Vec::len);
+        (n != 2).then(|| format!("{n} notes"))
+    });
+    let notes = s.turns(&[&id])[0]["notes"].clone();
+    assert_eq!(notes[1]["by"], "reviewer t2");
+    assert_eq!(notes[1]["verdict"], "ok");
+    assert_eq!(notes[1]["text"], "fine by me\nsecond line");
+    // `odnu turns` shows the latest, `odnu notes` every one in full.
+    let turns = s.ok(&["turns", &id]);
+    assert!(
+        turns.contains(&format!(
+            "✓ fine · reviewer t2: fine by me (2 notes: odnu notes {id} 1)"
+        )),
+        "{turns}"
+    );
+    let all = s.ok(&["notes", &id, "1"]);
+    assert_eq!(
+        all,
+        "⚑ worth a look · you · just now\n  the retry loop never stops\n\
+         ✓ fine · reviewer t2 · just now\n  fine by me\n  second line\n"
+    );
+    // The board's card leads with the verdict.
+    let info = s.get(&id);
+    assert_eq!(info["brief"]["verdict"], "ok");
+    // The server checks what it is given.
+    let mut rpc = Rpc::connect(&s);
+    let bad = rpc.call(
+        "turns.note",
+        json!({"id": id, "turn": 1, "verdict": "great", "text": "x"}),
+    );
+    assert_eq!(
+        bad["error"]["message"],
+        "verdict is ok, look or problem, not \"great\""
+    );
+    let empty = rpc.call(
+        "turns.note",
+        json!({"id": id, "turn": 1, "text": " \u{1b}[0m \n"}),
+    );
+    assert_eq!(empty["error"]["message"], "a note needs words");
+    let missing = rpc.call("turns.note", json!({"id": id, "turn": 9, "text": "x"}));
+    assert_eq!(missing["error"]["message"], format!("{id} has no turn 9"));
+    // Saved with the turn: after a restart they are still there.
+    s.restart();
+    let back = s.turns(&[]);
+    let turn = back
+        .iter()
+        .find(|t| t["input"] == "add the parser")
+        .expect("the turn");
+    assert_eq!(turn["notes"], notes);
 }
 
 #[test]

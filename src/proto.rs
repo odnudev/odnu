@@ -28,6 +28,7 @@ pub const FEATURES: &[&str] = &[
     "turns.inferred",
     "history",
     "survive",
+    "turns.note",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -147,6 +148,10 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "turns.review",
         "keep, undo or redo a turn. Undo refuses files changed since unless forced, and keeps a backup.",
+    ),
+    (
+        "turns.note",
+        "Attach a note to a turn: a review's verdict (ok, look or problem) and its words, kept with the turn.",
     ),
 ];
 
@@ -366,6 +371,9 @@ pub struct TurnBrief {
     /// open | unreviewed | kept | undone | empty
     #[serde(default)]
     pub review: String,
+    /// The latest note's verdict (ok, look, problem), or "note" for one without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
 }
 
 /// The longest prompt line a `TurnBrief` carries, in characters.
@@ -461,6 +469,129 @@ pub struct TurnInfo {
     /// status. It opened on an Enter on typed text and ended when output stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred: bool,
+    /// What reviews found, oldest first (`turns.note`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<NoteInfo>,
+}
+
+/// A note on a turn: what a review found, by whoever wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NoteInfo {
+    /// Who wrote it: a terminal ("reviewer t3"), a review command, or "you".
+    pub by: String,
+    /// ok | look | problem; none for a plain note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// The verdicts a note can carry.
+pub const VERDICTS: [&str; 3] = ["ok", "look", "problem"];
+/// The most notes a turn keeps: past it, the oldest go.
+pub const MAX_NOTES: usize = 20;
+/// The longest note, in characters; a longer one is cut.
+pub const MAX_NOTE: usize = 4000;
+/// The longest `by`, in characters.
+pub const MAX_BY: usize = 64;
+
+impl NoteInfo {
+    /// Its mark: ✓ ok, ⚑ worth a look, ✗ a problem, • a plain note.
+    pub fn mark(&self) -> &'static str {
+        verdict_mark(self.verdict.as_deref())
+    }
+
+    /// Its verdict in words.
+    pub fn word(&self) -> &'static str {
+        match self.verdict.as_deref() {
+            Some("ok") => "fine",
+            Some("look") => "worth a look",
+            Some("problem") => "a problem",
+            _ => "note",
+        }
+    }
+}
+
+pub fn verdict_mark(verdict: Option<&str>) -> &'static str {
+    match verdict {
+        Some("ok") => "✓",
+        Some("look") => "⚑",
+        Some("problem") => "✗",
+        _ => "•",
+    }
+}
+
+/// Escape sequences taken out, whole: CSI (colours, cursor moves) to its final byte,
+/// OSC to BEL or ST, and any other ESC with the character after it.
+fn without_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A note's words as another program wrote them, made safe to show: escape sequences
+/// taken out, lines kept, tabs as spaces, other control characters and characters
+/// that reorder text dropped, spaces at line ends and blank lines at either end
+/// trimmed, and at most `MAX_NOTE` characters, a cut marked with `…`.
+pub fn note_text(raw: &str) -> String {
+    let mut lines: Vec<String> = without_escapes(raw)
+        .replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(|line| {
+            line.chars()
+                .filter_map(|c| match c {
+                    '\t' => Some(' '),
+                    '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' => None,
+                    c if c.is_control() => None,
+                    c => Some(c),
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let text = lines[start..].join("\n");
+    if text.chars().count() <= MAX_NOTE {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_NOTE - 1).collect();
+    cut.push('…');
+    cut
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -708,6 +839,46 @@ pub fn key_bytes(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_note_is_cleaned_to_be_shown_and_capped() {
+        use super::{MAX_NOTE, note_text};
+        assert_eq!(
+            note_text("\n\n  \x1b[31mred\x1b[0m\tand \x1b]0;title\x07plain  \r\nnext\x08 line\n\n"),
+            "  red and plain\nnext line"
+        );
+        assert_eq!(
+            note_text("a\u{202e}b\u{2066}c\x1b]8;;http://x\x1b\\d"),
+            "abcd"
+        );
+        assert_eq!(note_text(" \n \t\n"), "");
+        let long = "x".repeat(MAX_NOTE + 10);
+        let cut = note_text(&long);
+        assert_eq!(cut.chars().count(), MAX_NOTE);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn verdicts_have_marks_and_words() {
+        use super::NoteInfo;
+        let note = |v: Option<&str>| NoteInfo {
+            verdict: v.map(String::from),
+            ..NoteInfo::default()
+        };
+        let all: Vec<(&str, &str)> = [Some("ok"), Some("look"), Some("problem"), None]
+            .into_iter()
+            .map(|v| (note(v).mark(), note(v).word()))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                ("✓", "fine"),
+                ("⚑", "worth a look"),
+                ("✗", "a problem"),
+                ("•", "note")
+            ]
+        );
+    }
+
     use super::*;
 
     fn turn(files: Value, overlaps: &[&str]) -> TurnInfo {
