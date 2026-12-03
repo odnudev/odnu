@@ -279,6 +279,21 @@ pub enum Cmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Show a turn as a review reads it: what the agent was asked, what it ran, how it
+    /// ended, and its diff (default: the latest finished turn).
+    Show {
+        id: String,
+        turn: Option<u32>,
+    },
+    /// Mark the agent in a terminal as the reviewer: every other agent's turn that
+    /// changes files goes to it as a task, and it answers with notes. Without an id,
+    /// show the reviewer and its queue.
+    Reviewer {
+        id: Option<String>,
+        /// No reviewer any more.
+        #[arg(long, conflicts_with = "id")]
+        off: bool,
+    },
     /// Show the notes on a turn (default: the latest finished turn).
     Notes {
         id: String,

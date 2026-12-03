@@ -15,27 +15,35 @@ and a person checks the release before it reaches anyone's machine.
   releases published after it's turned on.
 - In the security settings, **Private vulnerability reporting** on, since
   [SECURITY.md](SECURITY.md) points there.
+- Settings, General, Pull Requests: **Allow squash merging** only, with the pull
+  request's title as the commit's title and its commits' messages as the body;
+  merge commits and rebase merging off; **Automatically delete head branches** on.
+  Each change then lands on `main` as one commit titled like its pull request, with
+  `(#N)` after it. The same on the tap.
 
 ## Each release
 
-1. With CI green on `main`, one release-prep commit:
+1. With CI green on `main`, one release-prep pull request (it can carry the
+   release's last change too), titled `vX.Y.Z: headline`, such as
+   `v0.14.0: a second opinion on every turn`:
    - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
      both committed;
-   - the README's line counts recounted (below);
-   - the release's headline as the commit message.
+   - the README's line counts recounted (below).
+
+   Squash-merged, it is one commit on `main` with that title.
 2. Wait for CI on that commit. Never tag a red or unfinished one.
 3. Tag exactly that commit, and push that tag alone (never `--tags`):
 
    ```bash
-   git tag v0.13.0 && git push origin v0.13.0
+   git tag v0.14.0 && git push origin v0.14.0
    ```
 
 4. When the Release workflow is done, check the release from outside:
 
    ```bash
-   gh release download v0.13.0 -R odnudev/odnu -D /tmp/odnu-v0.13.0
-   cd /tmp/odnu-v0.13.0 && sha256sum -c SHA256SUMS
-   gh release verify-asset v0.13.0 odnu-linux-x86_64 -R odnudev/odnu
+   gh release download v0.14.0 -R odnudev/odnu -D /tmp/odnu-v0.14.0
+   cd /tmp/odnu-v0.14.0 && sha256sum -c SHA256SUMS
+   gh release verify-asset v0.14.0 odnu-linux-x86_64 -R odnudev/odnu
    chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version
    ```
 
@@ -48,7 +56,7 @@ and a person checks the release before it reaches anyone's machine.
    its URL and the sha256 computed from the downloaded asset (it must match
    `SHA256SUMS`), as a PR on the tap.
 
-A tag with a suffix, such as `v0.13.0-rc.1`, makes a pre-release, which goes no
+A tag with a suffix, such as `v0.14.0-rc.1`, makes a pre-release, which goes no
 further than GitHub: no crates.io, no tap. A published tag is never moved or reused; a
 bad release is followed by the next patch version.
 

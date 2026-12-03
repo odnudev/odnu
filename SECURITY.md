@@ -24,6 +24,14 @@ one terminal can type into another one, a root shell included. `--via` carries t
 same protocol over a command such as `ssh`, so whoever can run that command can drive
 Odnu on the other machine.
 
+**A review is a second opinion, not a guarantee.** A review command or a reviewer
+agent reads what the agent under review wrote, and that can carry text aimed at the
+reviewer. Its answer is only ever a note: keeping or undoing stays yours. The review
+command runs in the repository the agent changed, so pick one that can only read; the
+README says how to keep `claude -p` away from the hooks and MCP servers an agent can
+write there. The reviewer agent gets its tasks typed into its terminal, so start it
+with the fewest permissions that still let it read files and run `odnu`.
+
 **The ledger is a record, not an audit log.** It is an ordinary git ref,
 `refs/odnu/ledger`, that anything with access to the repository can change, and
 `odnu wrap` runs its program unrecorded when it can't reach a server. Use it to review
@@ -37,6 +45,8 @@ and undo work, not to prove what happened.
   `.git`. The ref isn't pushed or cloned unless you ask, and turns reviewed more than
   30 days ago are dropped, after which `git gc` can remove their snapshots. Keep
   secrets in ignored files.
+- **Notes.** What reviews find is saved with the turn in the ledger, as its prompt
+  and the commands it ran are: a reviewer that quotes a secret keeps it there too.
 - **Screens.** A server that stops and leaves its terminals running writes each
   terminal's screen, and anything typed but not yet sent, to files only you can read
   in its runtime folder. The next server reads them and deletes them.

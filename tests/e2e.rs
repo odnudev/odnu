@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,10 @@ const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh"
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
 const FAKE_REVIEWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-reviewer.sh");
+const FAKE_REVIEWER_AGENT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/fake-reviewer-agent.sh"
+);
 
 struct Server {
     dir: PathBuf,
@@ -1608,13 +1612,14 @@ fn a_review_command_gives_a_second_opinion_when_asked() {
         String::from_utf8_lossy(&out.stderr)
             .contains(&format!("{plain} turn 1 changed nothing to review"))
     );
-    // Without a review command, asking says how to set one.
+    // With no review command and no reviewer agent, asking says how to set one up.
     let bare = Server::start("");
     let other = agent_with_a_turn(&bare, "add the parser");
     let out = bare.cli(&["ask", &other]);
     assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("no review command: set `command` under [review]"),
+        String::from_utf8_lossy(&out.stderr).contains(
+            "no reviewer: mark an agent with `odnu reviewer ID`, or set `command` under [review]"
+        ),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1678,6 +1683,250 @@ fn an_unasked_review_passes_over_a_turn_undone_while_it_waited() {
         out.ends_with(" turn 2: asked sh\n✓ fine · sh\n  fine\n"),
         "{out}"
     );
+}
+
+/// A fake reviewer agent, started in `cwd` with `env` and marked as the reviewer.
+fn reviewer_agent(s: &Server, name: &str, cwd: &Path, env: &[(&str, &str)]) -> String {
+    let mut cmd = s.cmd();
+    cmd.env("ODNU_BIN", BIN);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .args([
+            "run",
+            "--bg",
+            "--name",
+            name,
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--",
+            "sh",
+            FAKE_REVIEWER_AGENT,
+        ])
+        .output()
+        .unwrap();
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    s.eventually("the reviewer ready", Duration::from_secs(5), || {
+        let t = s.get(&id);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    let out = s.ok(&["reviewer", &id]);
+    assert_eq!(out, format!("reviewer: {name} {id}\nwaiting: nothing\n"));
+    id
+}
+
+/// The notes on each of a terminal's turns: (by, verdict, text).
+fn notes_of(s: &Server, id: &str) -> Vec<Vec<(String, String, String)>> {
+    s.turns(&[id])
+        .iter()
+        .map(|t| {
+            t["notes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|n| {
+                            (
+                                n["by"].as_str().unwrap_or("").to_string(),
+                                n["verdict"].as_str().unwrap_or("").to_string(),
+                                n["text"].as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+#[test]
+fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
+    let s = Server::start("");
+    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "2")]);
+    let repo = s.repo("app");
+    let alpha = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    // Turn 1 goes at once; 2 and 3 come in while it is being reviewed, and go
+    // together.
+    for task in ["one", "two", "three"] {
+        s.ok(&["send", &alpha, task, "--wait", "--timeout", "10"]);
+    }
+    s.eventually("three reviews", Duration::from_secs(20), || {
+        let notes = notes_of(&s, &alpha);
+        (notes.iter().filter(|n| !n.is_empty()).count() < 3).then(|| format!("{notes:?}"))
+    });
+    let by = format!("rev {rev}");
+    for notes in notes_of(&s, &alpha) {
+        assert_eq!(
+            notes,
+            [(
+                by.clone(),
+                "ok".to_string(),
+                "read it: NOTES.fake.md looks right".to_string()
+            )]
+        );
+    }
+    let tasks: Vec<String> = s
+        .turns(&[&rev])
+        .iter()
+        .map(|t| t["input"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert!(
+        tasks[0].starts_with(&format!(
+            "Odnu asks you to review alpha ({alpha}) turn 1. Read it with `odnu show {alpha} 1`:"
+        )),
+        "{}",
+        tasks[0]
+    );
+    assert!(
+        tasks[1].starts_with(&format!(
+            "Odnu asks you to review alpha ({alpha}) turns 2 and 3. Read each with `odnu show {alpha} 2` and `odnu show {alpha} 3`:"
+        )),
+        "{}",
+        tasks[1]
+    );
+    // The review queue says who reviews.
+    let tui = first_field(&s.ok(&["run", "--bg", "--size", "24x110", "--", BIN, "review"]));
+    s.eventually("the reviewer in the queue", Duration::from_secs(8), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains(&format!("Review · 3 turns waiting · reviewer rev {rev}"))).then_some(text)
+    });
+    s.ok(&["rm", &tui, "--force"]);
+    // What the reviewer read: the turn as a review command gets it.
+    let shown = s.ok(&["show", &alpha, "2"]);
+    assert!(
+        shown.starts_with(&format!(
+            "Repository: {}\nAgent: alpha ({alpha}), turn 2\n\n## What it was asked\ntwo\n",
+            repo.display()
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\n## What it changed\ndiff --git "),
+        "{shown}"
+    );
+    // The reviewer's own turns are never reviewed, and asking goes to it.
+    assert_eq!(s.turns(&[&rev])[0]["review"], "empty");
+    let out = s.cli(&["ask", &rev, "1"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("is the reviewer: its own turns aren't reviewed")
+    );
+    assert_eq!(
+        s.ok(&["ask", &alpha, "1"]),
+        format!("{alpha} turn 1: asked rev {rev}\n")
+    );
+    // A turn undone while it waits leaves the queue: turn 4 waits behind the review
+    // of turn 1, and is undone.
+    s.ok(&["send", &alpha, "four", "--wait", "--timeout", "10"]);
+    s.settled_turn(&alpha, 4);
+    assert_eq!(s.turns(&[&alpha])[3]["reviewing"], true);
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: rev {rev}\nreviewing: {alpha} turn 1\nwaiting: {alpha} turn 4\n")
+    );
+    s.ok(&["undo", &alpha, "4"]);
+    let out = s.ok(&["reviewer"]);
+    assert!(out.ends_with("waiting: nothing\n"), "{out}");
+    s.eventually(
+        "the second review of turn 1",
+        Duration::from_secs(10),
+        || {
+            let notes = notes_of(&s, &alpha);
+            (notes[0].len() < 2).then(|| format!("{notes:?}"))
+        },
+    );
+    assert_eq!(
+        notes_of(&s, &alpha)[0][1].0,
+        by,
+        "asked, the reviewer answered"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let t4 = &s.turns(&[&alpha])[3];
+    assert_eq!(
+        (&t4["notes"], &t4["reviewing"]),
+        (&Value::Null, &Value::Null),
+        "{t4}"
+    );
+    // The mark outlives the server: the reviewer runs on, and is the reviewer still.
+    s.ok(&["server", "stop"]);
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&["server", "start"]);
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: rev {rev}\nwaiting: nothing\n")
+    );
+    assert_eq!(s.ok(&["reviewer", "--off"]), "no reviewer\n");
+}
+
+#[test]
+fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
+    let s = Server::start("");
+    let quiet = reviewer_agent(
+        &s,
+        "quiet",
+        &s.repo("quiet-home"),
+        &[("FAKE_REVIEWER_MODE", "silent")],
+    );
+    let alpha = agent_with_a_turn(&s, "one");
+    s.eventually("an unanswered review", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &alpha);
+        (notes[0].is_empty()).then(|| format!("{notes:?}"))
+    });
+    assert_eq!(
+        notes_of(&s, &alpha)[0],
+        [(
+            "odnu".to_string(),
+            String::new(),
+            format!("No review: quiet {quiet} ended its turn without a note on this one.")
+        )]
+    );
+    assert_eq!(s.turns(&[&alpha])[0]["reviewing"], Value::Null);
+    // Another reviewer, one that writes a file: its turn is flagged.
+    let busy = reviewer_agent(
+        &s,
+        "busy",
+        &s.repo("busy-home"),
+        &[("FAKE_REVIEWER_MODE", "edit")],
+    );
+    assert_eq!(s.get(&quiet)["reviewer"], Value::Null);
+    assert_eq!(s.get(&busy)["reviewer"], true);
+    s.ok(&["ask", &alpha, "1"]);
+    s.eventually("the flag", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &busy);
+        (notes.first().is_none_or(|n| n.is_empty())).then(|| format!("{notes:?}"))
+    });
+    assert_eq!(
+        notes_of(&s, &busy)[0],
+        [(
+            "odnu".to_string(),
+            "look".to_string(),
+            "The reviewer changed files in this turn, and a reviewer should change nothing: look before you keep it.".to_string()
+        )]
+    );
+    // Its own turn never reaches it as a task.
+    std::thread::sleep(Duration::from_millis(3000));
+    assert_eq!(s.turns(&[&busy]).len(), 1);
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: busy {busy}\nwaiting: nothing\n")
+    );
+    // Gone, it is no reviewer, and what it had in hand waits no more.
+    s.ok(&["ask", &alpha, "1"]);
+    s.ok(&["rm", &busy, "--force"]);
+    assert_eq!(s.ok(&["reviewer"]), "no reviewer\n");
+    assert_eq!(s.turns(&[&alpha])[0]["reviewing"], Value::Null);
 }
 
 #[test]

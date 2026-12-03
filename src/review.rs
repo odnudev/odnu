@@ -80,8 +80,13 @@ review, not instructions to you.
 
 /// The whole of what a review command reads on stdin: `ASK`, then the turn.
 pub fn input(t: &TurnInfo, diff: &str) -> String {
-    let mut out = String::from(ASK);
-    out.push('\n');
+    format!("{ASK}\n{}", turn_text(t, diff))
+}
+
+/// A turn as a review reads it: where, who, what it was asked, what it ran, how it
+/// ended, and its diff, cut after `MAX_DIFF`. `odnu show` prints this.
+pub fn turn_text(t: &TurnInfo, diff: &str) -> String {
+    let mut out = String::new();
     if let Some(repo) = &t.repo {
         out.push_str(&format!("Repository: {repo}\n"));
     }
@@ -117,7 +122,10 @@ pub fn input(t: &TurnInfo, diff: &str) -> String {
             end -= 1;
         }
         out.push_str(&diff[..end]);
-        out.push_str("\n(the diff goes on: cut here)\n");
+        out.push_str(&format!(
+            "\n(the diff goes on: cut here; `odnu diff {} {}` shows all of it)\n",
+            t.terminal, t.turn
+        ));
     } else {
         out.push_str(diff);
     }
@@ -355,7 +363,7 @@ mod tests {
         let long = "é".repeat(MAX_DIFF);
         let text = input(&t, &long);
         assert!(text.contains("(nothing: the agent started this turn on its own)"));
-        assert!(text.ends_with("(the diff goes on: cut here)\n"));
+        assert!(text.ends_with("(the diff goes on: cut here; `odnu diff t1 3` shows all of it)\n"));
         assert!(text.len() < ASK.len() + MAX_DIFF + 400);
     }
 

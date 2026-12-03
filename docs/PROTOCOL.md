@@ -180,7 +180,8 @@ typed and what it prints instead, and are marked `inferred`:
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[]` |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
-| `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started (feature `turns.ask`) |
+| `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started, by the reviewer agent if one is marked, else the review command (feature `turns.ask`) |
+| `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer) or `off?` (none); with neither, nothing changes | `reviewer` (`id, name`, or null), `task` (`terminal, turns[], sent_ms`: what it was given and hasn't answered, or null), `waiting[]` (`terminal, turn`, in order) (feature `turns.reviewer`) |
 
 - **undo** restores the turn's files to how they were before it, and **redo**
   re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
@@ -212,6 +213,23 @@ typed and what it prints instead, and are marked `inferred`:
   each turn that ends `unreviewed` is asked about with no call, and one undone
   before its review starts is passed over. The README describes what the command
   reads and how it answers.
+- **The reviewer agent** (`turns.reviewer`) is one terminal's agent that reviews the
+  others' turns. While one is marked, `turns.ask` queues the turn for it, ahead of
+  the rest, and the review command's `every_turn` waits. Every other terminal's turn
+  that ends `unreviewed` is queued. When the reviewer is free (running, no turn
+  open, its root record `idle`, `done` or `error`, or quiet when its turns are
+  inferred, and nothing typed into it for 2 s), the server types in the next task as
+  `terminal.send` does, text then Enter: one line naming the turn, `odnu show ID
+  TURN` to read it and `odnu note ID TURN --verdict ...` to answer. The turns of one
+  terminal waiting together go as one task, up to five. A note from the reviewer's
+  terminal (`from`) on a turn it was given takes that turn off its hands. When its
+  turn ends, or a minute after a task it never started on, each turn left gets a note
+  by `odnu` saying there was no review. Its own turns are never queued, and one that
+  changes files gets a note by `odnu` with the verdict `look`. An undone turn leaves
+  the queue. While a turn is queued or in the task, it has `reviewing: true`.
+  Refused as the reviewer: a terminal restored from the ledger, or one without the
+  ledger. The mark is kept with the terminal across a server restart; the queue is
+  not. Removing the terminal ends it.
 - In a shared checkout, undo and redo leave alone the files whose `by` names only
   other agents, and list them in `left`. A file whose `by` names this turn's agent and
   another is in `shared`: without `force`, nothing is touched and `applied` is
@@ -241,7 +259,7 @@ TurnInfo:
 | `log` | the session log they were read from |
 | `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
 | `notes[]` | `by, verdict?, text, at_ms`: what reviews found, oldest first (`turns.note`); absent when there are none |
-| `reviewing` | `true` while the review command is asked about it or reviewing it (`turns.ask`); absent otherwise |
+| `reviewing` | `true` while the review command or the reviewer agent is asked about it or reviewing it (`turns.ask`, `turns.reviewer`); absent otherwise |
 
 RanInfo:
 
@@ -321,6 +339,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `created_ms`, `last_output_ms` | server clock |
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
+| `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 | `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest note's (`ok`, `look`, `problem`, or `note` for one without); absent when the turn has no notes. |
 

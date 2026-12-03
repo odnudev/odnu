@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     "survive",
     "turns.note",
     "turns.ask",
+    "turns.reviewer",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -156,7 +157,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "turns.ask",
-        "Ask the review command from the config for a second opinion on a turn; its answer comes back as a note.",
+        "Ask for a second opinion on a turn: the reviewer agent if one is marked, else the review command from the config. The answer comes back as a note.",
+    ),
+    (
+        "turns.reviewer",
+        "Mark a terminal as the reviewer, or none, and see its queue: the agent there gets a review task for every other agent's turn that changed files, and answers with notes.",
     ),
 ];
 
@@ -350,6 +355,9 @@ pub struct TerminalInfo {
     /// status and is known to (Gemini CLI) or was started with `infer_turns`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub infer_turns: bool,
+    /// The agent here is the reviewer (`turns.reviewer`): other agents' turns go to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewer: bool,
     /// The turn a board shows for this terminal: the open one, else the latest that
     /// waits for review, else the latest. None before its first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
