@@ -924,6 +924,71 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
 }
 
 #[test]
+fn borders_move_by_keys_and_drags_and_the_panes_come_back_next_time() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let size = |id: &str| {
+        let t: Value = serde_json::from_str(&inner(&["get", id])).unwrap();
+        (t["rows"].as_u64().unwrap(), t["cols"].as_u64().unwrap())
+    };
+    let [alpha, beta] = ["alpha", "beta"]
+        .map(|name| first_field(&inner(&["run", "--bg", "--name", name, "--", "sh"])));
+    let sizes = |want: [(u64, u64); 2], what: &str| {
+        s.eventually(what, Duration::from_secs(5), || {
+            let got = [size(&alpha), size(&beta)];
+            (got != want).then(|| format!("{got:?}, not {want:?}"))
+        });
+    };
+    // Side by side in a TUI 100 wide: 69 columns right of the sidebar, 34 for each.
+    let tui = tui_on_inner(&s);
+    sizes([(22, 69), (24, 80)], "alpha in the one pane");
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "%"]);
+    sizes([(22, 34), (22, 34)], "side by side");
+    // Ctrl-b Alt-Right moves the border five columns right, and a second Alt-Right
+    // right after it goes on without Ctrl-b.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[1;3C\x1b[1;3C"]);
+    sizes([(22, 44), (22, 24)], "ten columns right");
+    // Ctrl-b Ctrl-Left moves it one back.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[1;5D"]);
+    sizes([(22, 43), (22, 25)], "one column left");
+    // The border, at column 75, dragged to 70.
+    s.ok(&[
+        "send",
+        &tui,
+        "--no-enter",
+        "\x1b[<0;75;6M\x1b[<32;73;6M\x1b[<32;71;6M\x1b[<0;71;6m",
+    ]);
+    sizes([(22, 39), (22, 29)], "dragged");
+    // Detached and started again, the TUI has both panes back, as they were.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    // Left alone, the next TUI would show alpha alone, 69 columns wide.
+    let again = tui_on_inner(&s);
+    sizes([(22, 39), (22, 29)], "the panes back");
+    let header = || {
+        let text = s.ok(&["read", &again]);
+        right_of_sidebar(&text).first().cloned().unwrap_or_default()
+    };
+    s.eventually("both titles", Duration::from_secs(5), || {
+        let h = header();
+        (!(h.contains("alpha") && h.contains("beta"))).then_some(h)
+    });
+    s.ok(&["keys", &again, "ctrl-b"]);
+    s.ok(&["send", &again, "--no-enter", "d"]);
+}
+
+#[test]
 fn panes_split_like_tmux_and_each_shows_its_own_terminal_at_its_size() {
     let s = Server::start("");
     let inner = |args: &[&str]| {

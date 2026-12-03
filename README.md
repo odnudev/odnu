@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 13,500 lines of Rust plus about 6,100 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 14,600 lines of Rust plus about 7,000 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -75,6 +75,7 @@ In the TUI, press **Ctrl-b** then:
 | `b` | the board: every terminal by what it needs (below) |
 | `%` / `"` | split the pane left and right / top and bottom (below) |
 | `o`, arrows | the next pane, the pane on that side |
+| Alt or Ctrl with an arrow | move the pane's border 5 cells or 1 that way |
 | `z` | the pane fills the screen, or the panes come back |
 | `!` | close the pane (its terminal keeps running) |
 | `v` | the review queue (below) |
@@ -116,8 +117,14 @@ focused one marked. Keys, the mouse and scrollback go to the focused pane: Ctrl-
 sidebar, the board, `n`/`p` or `1`–`9`) shows it in the focused pane, or goes to the
 pane that already shows it. Ctrl-b `z` lets the focused pane fill the screen until
 you press it again. Ctrl-b `!` closes a pane and leaves its terminal running in the
-sidebar. A terminal that is removed takes its pane with it. Panes are halves; they
-can't be resized yet.
+sidebar. A terminal that is removed takes its pane with it. A new split halves its
+pane. Ctrl-b and Alt with an arrow moves the focused pane's border five cells that
+way, Ctrl and an arrow one cell, and more of those right after go on without Ctrl-b,
+as in tmux. A border can be dragged too: the column between panes side by side, or
+the title of the lower of two. No pane gets smaller than 20 columns by 4 rows.
+`odnu ui` remembers its panes: started again, it shows the same panes at the same
+sizes, each with its terminal (found by name after a reboot), and the same one
+focused. A pane whose terminal is gone closes.
 
 **Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
 of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
@@ -475,7 +482,8 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 99 unit tests and 52 end-to-end tests against a real server process.
+`cargo test` runs 118 unit tests and 57 end-to-end tests against a real server process.
+Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
 publishes. What they check:
@@ -582,6 +590,14 @@ publishes. What they check:
   half filling the space. A terminal removed while it is shown takes its pane with
   it. Unit tests cover halving, the smallest pane, closing, which pane an arrow
   reaches, and zooming.
+- **Resizing and remembered panes:** side by side, Ctrl-b Alt-Right twice (the second
+  without Ctrl-b) makes the panes 44 and 24 columns, Ctrl-b Ctrl-Left 43 and 25, and
+  dragging the border from column 75 to 71 makes them 39 and 29. Detached and
+  started again, the TUI shows both panes at 39 and 29. Unit tests cover moving a
+  border from either side, the innermost split along that way, the smallest panes
+  (also of a split inside a split), finding and dragging a border or a lower pane's
+  title, and saving and loading panes, including a layout saved before borders moved
+  and one that makes no sense.
 - **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1;
   `/line 42` finds it below and shows it in the middle, `?line 7` finds the nearest of
   eleven above, and `N` the next one down, the footer counting each. `q` goes back,
@@ -594,6 +610,13 @@ publishes. What they check:
   its colours, and mouse reports never ending up in a turn's prompt. Search has unit
   tests for lines as plain text (colours dropped, wide characters two cells), both
   ways round past either end, case, counting, and marking the matches on screen.
+- **Other users and long OSCs:** as root, with every folder and socket opened to
+  everyone, another user gets nothing from the server or from a terminal's holder,
+  and root refuses a server that another user runs. A title of 32 MB leaves the
+  server's memory flat, and the text and title after it are right. Unit tests cover
+  the peer check, a link or another user's folder refused, and the OSC guard: it
+  draws what a plain parser draws, at every split point, and cuts every OSC vte would
+  keep. A call made after the server hung up fails instead of waiting.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
   files. The index, HEAD and refs are verified unchanged.
@@ -801,9 +824,8 @@ repository, and Codex or Gemini CLI with a real model.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
-- **TUI:** panes split in halves and can't be resized, and the TUI doesn't remember
-  its panes when it starts again. A program that asks for every mouse move gets
-  moves only while a button is held.
+- **TUI:** a program that asks for every mouse move gets moves only while a button is
+  held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
