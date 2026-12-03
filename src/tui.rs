@@ -65,7 +65,7 @@ const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · c new · q back";
 const SCROLL_KEYS: &str =
@@ -351,6 +351,14 @@ struct Ui {
     side_top: usize,
     /// The selection the sidebar last scrolled to: a new one is scrolled to once.
     side_follows: Option<String>,
+    /// A border being dragged: the path to its split.
+    dragging: Option<Vec<bool>>,
+    /// When a border last moved by keys: more Alt or Ctrl arrows follow without Ctrl-b
+    /// for a moment, as in tmux.
+    resizing: Option<Instant>,
+    /// Where the panes are kept between runs, and what was last written there.
+    layout_file: Option<std::path::PathBuf>,
+    layout_saved: String,
     exit_with_program: bool,
     local: bool,
     flash: Option<(String, Instant, Duration)>,
@@ -695,6 +703,53 @@ fn review_list(w: u16, h: u16) -> (u16, usize) {
 /// to show the selected one.
 fn review_first(r: &ReviewView, visible: usize) -> usize {
     r.first.clamp(r.sel.saturating_sub(visible - 1), r.sel)
+}
+
+/// How long more Alt or Ctrl arrows go on moving a border without Ctrl-b.
+const RESIZE_REPEAT: Duration = Duration::from_millis(500);
+
+/// Alt and an arrow moves a border five cells, Ctrl and an arrow one: which way, and
+/// how far (right and down positive).
+fn resize_key(key: &[u8]) -> Option<(panes::Dir, i32)> {
+    let [0x1b, b'[', b'1', b';', m @ (b'3' | b'5'), arrow] = *key else {
+        return None;
+    };
+    let by = if m == b'3' { 5 } else { 1 };
+    match arrow {
+        b'A' => Some((panes::Dir::Down, -by)),
+        b'B' => Some((panes::Dir::Down, by)),
+        b'C' => Some((panes::Dir::Across, by)),
+        b'D' => Some((panes::Dir::Across, -by)),
+        _ => None,
+    }
+}
+
+/// Where the TUI keeps its panes for a session; one reached over `--via` has its
+/// own, named by a hash of the command (FNV-1a, which stays the same everywhere).
+fn layout_file(session: &str, via: Option<&str>) -> std::path::PathBuf {
+    let name = match via {
+        None => format!("panes-{session}.json"),
+        Some(via) => {
+            let hash = via.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            format!("panes-{session}-via-{hash:016x}.json")
+        }
+    };
+    crate::paths::state_dir().join(name)
+}
+
+/// Write the kept panes; false if that failed, so the next change tries again.
+fn paths_write(file: &std::path::Path, json: &str) -> bool {
+    crate::paths::write_private(file, json.as_bytes()).is_ok()
+}
+
+/// The panes as they are kept between runs: where they are, and which terminal each
+/// shows, by id and by name (ids start again after a reboot).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptLayout {
+    panes: panes::Saved,
+    shown: BTreeMap<u32, (String, String)>,
 }
 
 /// Rows the sidebar gives each terminal.
@@ -1305,6 +1360,17 @@ impl Ui {
         let mut i = 0;
         while i < bytes.len() {
             if !*prefix {
+                // Just after a border moved by keys, more of the same keys move it on.
+                let key = &bytes[i..(i + 6).min(bytes.len())];
+                if let Some((dir, by)) = resize_key(key)
+                    && self.resizing.is_some_and(|t| t.elapsed() < RESIZE_REPEAT)
+                {
+                    self.send_input(&mut pass).await;
+                    self.resize_pane(dir, by).await;
+                    i += 6;
+                    continue;
+                }
+                self.resizing = None;
                 if bytes[i] == PREFIX {
                     *prefix = true;
                 } else {
@@ -1330,6 +1396,12 @@ impl Ui {
                 b"\"" => self.split(panes::Dir::Down).await,
                 b"o" => self.next_pane().await,
                 b"z" => self.zoom().await,
+                key if resize_key(key).is_some() => {
+                    if let Some((dir, by)) = resize_key(key) {
+                        self.resize_pane(dir, by).await;
+                    }
+                    Ok(())
+                }
                 b"!" => self.close_pane().await,
                 key @ (b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1bOA" | b"\x1bOB"
                 | b"\x1bOC" | b"\x1bOD") => {
@@ -1651,6 +1723,24 @@ impl Ui {
             self.side_top = side_window(sb.height, self.terms.len(), self.side_top).top;
             return Ok(());
         }
+        // A border: the column between panes side by side, or the title of the lower of
+        // two, follows a drag.
+        if let Some(path) = self.dragging.clone() {
+            if m.release {
+                self.dragging = None;
+            } else if m.left_drag() && self.panes.drag(l.main, &path, m.x, m.y) {
+                self.resize_view().await;
+            }
+            return Ok(());
+        }
+        if m.left_press()
+            && let Some(path) = self.panes.border_at(l.main, m.x, m.y)
+        {
+            self.dragging = Some(path);
+            if self.panes.borders(l.main).iter().any(|b| m.within(*b)) {
+                return Ok(());
+            }
+        }
         // A press or the wheel on another pane goes there; its title row only focuses.
         let Some((p, _, body)) = self
             .placed()
@@ -1880,6 +1970,108 @@ impl Ui {
             .position(|p| *p == self.panes.focus)
             .unwrap_or(0);
         self.focus_pane(order[(at + 1) % order.len()]).await
+    }
+
+    /// The panes as they are now, kept for the next `odnu ui`: written when they
+    /// change, and only while a pane shows a terminal.
+    fn save_layout(&mut self) {
+        let Some(file) = &self.layout_file else {
+            return;
+        };
+        let shown: BTreeMap<u32, (String, String)> = self
+            .views
+            .iter()
+            .filter_map(|(p, v)| {
+                let t = self.terms.iter().find(|t| t.id == v.id)?;
+                Some((*p, (t.id.clone(), t.name.clone())))
+            })
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let kept = KeptLayout {
+            panes: self.panes.saved(),
+            shown,
+        };
+        let Ok(json) = serde_json::to_string(&kept) else {
+            return;
+        };
+        if json != self.layout_saved && paths_write(file, &json) {
+            self.layout_saved = json;
+        }
+    }
+
+    /// The panes as the last `odnu ui` left them, each showing its terminal again,
+    /// found by id or else by name. A pane whose terminal is gone closes. False when
+    /// there was nothing to bring back.
+    async fn restore_layout(&mut self) -> bool {
+        let Some(kept) = self
+            .layout_file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice::<KeptLayout>(&b).ok())
+        else {
+            return false;
+        };
+        let Some(saved) = panes::Panes::from_saved(kept.panes) else {
+            return false;
+        };
+        let live: Vec<&TerminalInfo> = self.terms.iter().filter(|t| !t.restored).collect();
+        let mut found: BTreeMap<u32, String> = BTreeMap::new();
+        for p in saved.order() {
+            let Some((id, name)) = kept.shown.get(&p) else {
+                continue;
+            };
+            let t = live
+                .iter()
+                .find(|t| &t.id == id)
+                .or_else(|| live.iter().find(|t| &t.name == name));
+            if let Some(t) = t
+                && !found.values().any(|v| v == &t.id)
+            {
+                found.insert(p, t.id.clone());
+            }
+        }
+        if found.is_empty() {
+            return false;
+        }
+        let focus = saved.focus;
+        self.panes = saved;
+        for p in self.panes.order() {
+            if !found.contains_key(&p) {
+                self.panes.close(p);
+            }
+        }
+        for (p, id) in &found {
+            self.panes.focus = *p;
+            if self.attach(id).await.is_err() {
+                self.panes.close(*p);
+            }
+        }
+        let Some((&p, id)) = found
+            .get_key_value(&focus)
+            .filter(|(p, _)| self.views.contains_key(p))
+            .or_else(|| found.iter().find(|(p, _)| self.views.contains_key(p)))
+        else {
+            self.panes = panes::Panes::new();
+            self.views.clear();
+            return false;
+        };
+        self.panes.focus = p;
+        let id = id.clone();
+        self.resize_view().await;
+        self.select(id).await.is_ok()
+    }
+
+    /// Move the focused pane's border along `dir` (Ctrl-b and Alt or Ctrl with an
+    /// arrow); for a moment more of those keys go on moving it without Ctrl-b.
+    async fn resize_pane(&mut self, dir: panes::Dir, by: i32) {
+        self.resizing = Some(Instant::now());
+        if self.panes.count() < 2 {
+            self.flash("one pane: Ctrl-b % or \" splits it");
+        } else if self.panes.resize(self.layout().main, dir, by) {
+            self.resize_view().await;
+        }
     }
 
     /// The focused pane fills the screen, or every pane shows again (Ctrl-b z).
@@ -2722,6 +2914,13 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         sidebar: opts.sidebar,
         side_top: 0,
         side_follows: None,
+        dragging: None,
+        resizing: None,
+        // `odnu ui` keeps its panes; `odnu run`, `odnu attach` and `odnu board` look at
+        // one terminal or none, and leave them be.
+        layout_file: (!opts.board && opts.focus.is_none() && !opts.exit_with_program)
+            .then(|| layout_file(&opts.session, opts.via.as_deref())),
+        layout_saved: String::new(),
         exit_with_program: opts.exit_with_program,
         local: opts.local,
         review: None,
@@ -2763,9 +2962,11 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
                 .or_else(|| ui.terms.first())
                 .map(|t| t.id.clone()),
         };
-        match first {
-            Some(id) => ui.select(id).await?,
-            None => ui.new_shell().await?,
+        if !ui.restore_layout().await {
+            match first {
+                Some(id) => ui.select(id).await?,
+                None => ui.new_shell().await?,
+            }
         }
         if opts.review {
             ui.open_review().await?;
@@ -2806,6 +3007,7 @@ async fn event_loop(
     loop {
         if dirty {
             ui.follow_selection();
+            ui.save_layout();
             terminal.draw(|f| ui.draw(f))?;
             dirty = false;
         }

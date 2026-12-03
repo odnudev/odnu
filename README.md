@@ -75,6 +75,7 @@ In the TUI, press **Ctrl-b** then:
 | `b` | the board: every terminal by what it needs (below) |
 | `%` / `"` | split the pane left and right / top and bottom (below) |
 | `o`, arrows | the next pane, the pane on that side |
+| Alt or Ctrl with an arrow | move the pane's border 5 cells or 1 that way |
 | `z` | the pane fills the screen, or the panes come back |
 | `!` | close the pane (its terminal keeps running) |
 | `v` | the review queue (below) |
@@ -116,8 +117,14 @@ focused one marked. Keys, the mouse and scrollback go to the focused pane: Ctrl-
 sidebar, the board, `n`/`p` or `1`–`9`) shows it in the focused pane, or goes to the
 pane that already shows it. Ctrl-b `z` lets the focused pane fill the screen until
 you press it again. Ctrl-b `!` closes a pane and leaves its terminal running in the
-sidebar. A terminal that is removed takes its pane with it. Panes are halves; they
-can't be resized yet.
+sidebar. A terminal that is removed takes its pane with it. A new split halves its
+pane. Ctrl-b and Alt with an arrow moves the focused pane's border five cells that
+way, Ctrl and an arrow one cell, and more of those right after go on without Ctrl-b,
+as in tmux. A border can be dragged too: the column between panes side by side, or
+the title of the lower of two. No pane gets smaller than 20 columns by 4 rows.
+`odnu ui` remembers its panes: started again, it shows the same panes at the same
+sizes, each with its terminal (found by name after a reboot), and the same one
+focused. A pane whose terminal is gone closes.
 
 **Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
 of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
@@ -582,6 +589,14 @@ publishes. What they check:
   half filling the space. A terminal removed while it is shown takes its pane with
   it. Unit tests cover halving, the smallest pane, closing, which pane an arrow
   reaches, and zooming.
+- **Resizing and remembered panes:** side by side, Ctrl-b Alt-Right twice (the second
+  without Ctrl-b) makes the panes 44 and 24 columns, Ctrl-b Ctrl-Left 43 and 25, and
+  dragging the border from column 75 to 71 makes them 39 and 29. Detached and
+  started again, the TUI shows both panes at 39 and 29. Unit tests cover moving a
+  border from either side, the innermost split along that way, the smallest panes
+  (also of a split inside a split), finding and dragging a border or a lower pane's
+  title, and saving and loading panes, including a layout saved before borders moved
+  and one that makes no sense.
 - **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1;
   `/line 42` finds it below and shows it in the middle, `?line 7` finds the nearest of
   eleven above, and `N` the next one down, the footer counting each. `q` goes back,
@@ -801,9 +816,8 @@ repository, and Codex or Gemini CLI with a real model.
 - **Platforms:** Linux is tested. macOS should work (it uses the process group where
   Linux uses the session) but is untested. Windows is not supported natively; the
   Docker image runs it there.
-- **TUI:** panes split in halves and can't be resized, and the TUI doesn't remember
-  its panes when it starts again. A program that asks for every mouse move gets
-  moves only while a button is held.
+- **TUI:** a program that asks for every mouse move gets moves only while a button is
+  held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface

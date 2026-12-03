@@ -44,6 +44,8 @@ and undo work, not to prove what happened.
   can read in Odnu's state folder (`~/.local/state/odnu`), so terminals come back after
   a reboot. With `restore_env = "saved"`, that file holds each terminal's environment
   too, API keys included; by default it doesn't.
+- **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
+  each shows, in a file only you can read in the same state folder.
 - **What programs print** goes through Odnu's terminal emulator. A status report that
   carries a control character is thrown away, and notification text is shown on one
   line with control characters, and characters that reorder text, removed. The

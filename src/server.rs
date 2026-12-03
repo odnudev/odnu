@@ -3928,23 +3928,6 @@ impl Kept {
     }
 }
 
-/// Write a file only its owner can read, all at once.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(dir) = path.parent() {
-        paths::ensure_private_dir(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?
-        .write_all(bytes)?;
-    std::fs::rename(&tmp, path)
-}
-
 fn read_layout(path: &Path) -> Vec<Placed> {
     std::fs::read(path)
         .ok()
@@ -3989,7 +3972,7 @@ impl Core {
             })
             .collect();
         let bytes = serde_json::to_vec_pretty(&json!({ "terminals": terms })).unwrap_or_default();
-        if let Err(e) = write_private(&self.layout_path, &bytes) {
+        if let Err(e) = paths::write_private(&self.layout_path, &bytes) {
             eprintln!("layout {}: {e}", self.layout_path.display());
         }
     }
@@ -4043,7 +4026,7 @@ async fn let_go(shared: &Shared) -> usize {
             restarts: t.restarts,
         };
         if let Ok(bytes) = serde_json::to_vec(&kept) {
-            let _ = write_private(&dir.join(format!("t{}.kept.json", t.id)), &bytes);
+            let _ = paths::write_private(&dir.join(format!("t{}.kept.json", t.id)), &bytes);
         }
         if let Some(link) = t.link.take() {
             let _ = link.shutdown(std::net::Shutdown::Both);
