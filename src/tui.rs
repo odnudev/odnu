@@ -328,9 +328,9 @@ struct ReviewView {
     /// The first turn in the list's window, so it stays put while the selection moves
     /// inside it.
     first: usize,
-    /// Which (terminal, turn) `lines` shows, and how many notes it had then: a new
-    /// note draws it again.
-    shown: Option<(String, u32, usize)>,
+    /// Which (terminal, turn) `lines` shows, how many notes it had then, and whether
+    /// it was being reviewed: a new note, or a review starting, draws it again.
+    shown: Option<(String, u32, usize, bool)>,
     lines: Vec<String>,
     scroll: usize,
 }
@@ -2320,7 +2320,7 @@ impl Ui {
             }
             return Ok(());
         };
-        let key = (t.terminal.clone(), t.turn, t.notes.len());
+        let key = (t.terminal.clone(), t.turn, t.notes.len(), t.reviewing);
         if r.shown.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -2348,6 +2348,9 @@ impl Ui {
                     lines.push(format!("  {line}"));
                 }
             }
+        }
+        if t.reviewing {
+            lines.push("⧗ being reviewed: its answer comes here".into());
         }
         for n in &t.notices {
             lines.push(format!("⚠ {}", n.text()));
@@ -2402,6 +2405,31 @@ impl Ui {
             r.scroll = 0;
         }
         Ok(())
+    }
+
+    /// Ask the review command for a second opinion on the selected turn (`a`).
+    async fn ask_review(&mut self) {
+        let Some(t) = self
+            .review
+            .as_ref()
+            .and_then(|r| r.items.get(r.sel))
+            .cloned()
+        else {
+            return;
+        };
+        let asked = self
+            .client
+            .call("turns.ask", json!({"id": t.terminal, "turn": t.turn}))
+            .await;
+        match asked {
+            Ok(v) => self.flash(format!(
+                "asked {} to review {} turn {}",
+                v["by"].as_str().unwrap_or("the review command"),
+                t.name,
+                t.turn
+            )),
+            Err(e) => self.flash(format!("{e:#}")),
+        }
     }
 
     async fn move_review(&mut self, delta: isize) -> Result<()> {
@@ -2512,6 +2540,7 @@ impl Ui {
                 b"u" => self.review_action("undo", false).await?,
                 b"U" => self.review_action("undo", true).await?,
                 b"r" => self.refresh_review().await?,
+                b"a" => self.ask_review().await,
                 b"o" | b"\r" => {
                     let target = self.review.as_ref().and_then(|r| r.items.get(r.sel)).map(|t| t.terminal.clone());
                     if let Some(id) = target {
@@ -2526,7 +2555,7 @@ impl Ui {
                         return Ok(Flow::Continue);
                     }
                 }
-                _ => self.flash("review: y keep · u undo · U undo anyway · j/k move · J/K scroll · o open · q back"),
+                _ => self.flash("review: y keep · u undo · U undo anyway · a ask for a review · j/k move · J/K scroll · o open · q back"),
             }
         }
         Ok(Flow::Continue)
@@ -2630,7 +2659,10 @@ impl Ui {
             let warn = if t.overlaps.is_empty() { "" } else { "⚠ " };
             // The latest review's verdict leads, in its colour.
             let mut x = 2;
-            if let Some(n) = t.notes.last() {
+            if t.reviewing {
+                buf.set_stringn(x, y + 1, "⧗", 1, base.fg(Color::Cyan));
+                x += 2;
+            } else if let Some(n) = t.notes.last() {
                 let style = base
                     .fg(verdict_color(n.verdict.as_deref()))
                     .add_modifier(Modifier::BOLD);
@@ -2680,6 +2712,8 @@ impl Ui {
                     .add_modifier(Modifier::BOLD)
             } else if line.starts_with('⚠') {
                 Style::default().fg(Color::Yellow)
+            } else if line.starts_with('⧗') {
+                Style::default().fg(Color::Cyan)
             } else {
                 Style::default()
             };
@@ -2837,7 +2871,7 @@ impl Ui {
                 return;
             }
             _ if self.review.is_some() => {
-                "y keep · u undo · U undo anyway · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
+                "y keep · u undo · U undo anyway · a ask for a review · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
             }
             _ if self.board.is_some() => BOARD_KEYS.to_string(),
             _ if self.reading().is_some() => {

@@ -78,6 +78,9 @@ pub struct Config {
     /// "saved" (its own, kept in a private file, API keys and tokens included).
     #[serde(default)]
     pub restore_env: Option<String>,
+    /// `[review]`: the command that gives a second opinion on a turn.
+    #[serde(default)]
+    pub review: crate::review::ReviewConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]

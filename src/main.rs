@@ -5,6 +5,7 @@ mod hold;
 mod ledger;
 mod paths;
 mod proto;
+mod review;
 mod server;
 mod status;
 mod supervise;
@@ -268,6 +269,15 @@ pub enum Cmd {
         /// The words; `-` reads them from stdin.
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
+    },
+    /// Ask the review command from the config for a second opinion on a turn
+    /// (default: the latest finished turn). Its answer comes back as a note.
+    Ask {
+        id: String,
+        turn: Option<u32>,
+        /// Wait for the answer, and print it.
+        #[arg(long)]
+        wait: bool,
     },
     /// Show the notes on a turn (default: the latest finished turn).
     Notes {

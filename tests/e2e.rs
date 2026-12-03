@@ -13,6 +13,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_odnu");
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
+const FAKE_REVIEWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-reviewer.sh");
 
 struct Server {
     dir: PathBuf,
@@ -1537,6 +1538,247 @@ fn notes_on_a_turn_say_who_wrote_them_show_with_it_and_outlive_a_restart() {
         .find(|t| t["input"] == "add the parser")
         .expect("the turn");
     assert_eq!(turn["notes"], notes);
+}
+
+/// A fake agent in a repository of its own, with one finished turn for `prompt`.
+fn agent_with_a_turn(s: &Server, prompt: &str) -> String {
+    let repo = s.repo(&format!("app{}", rand_suffix()));
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &id, prompt, "--wait", "--timeout", "10"]);
+    s.settled_turn(&id, 1);
+    id
+}
+
+#[test]
+fn a_review_command_gives_a_second_opinion_when_asked() {
+    let s = Server::start(&format!(
+        "[review]\ncommand = [\"sh\", \"{FAKE_REVIEWER}\"]\nname = \"fake reviewer\"\n"
+    ));
+    let id = agent_with_a_turn(&s, "add the parser");
+    // Asked, it reviews in the background; --wait prints its answer.
+    let out = s.ok(&["ask", &id, "1", "--wait"]);
+    assert_eq!(
+        out,
+        format!(
+            "{id} turn 1: asked fake reviewer\n✓ fine · fake reviewer\n  looks right for: add the parser\n"
+        )
+    );
+    let note = &s.turns(&[&id])[0]["notes"][0];
+    assert_eq!(
+        (&note["verdict"], &note["by"]),
+        (&json!("ok"), &json!("fake reviewer"))
+    );
+    assert_eq!(
+        s.turns(&[&id])[0]["reviewing"],
+        Value::Null,
+        "done reviewing"
+    );
+    // A TODO in the diff: a problem.
+    s.ok(&[
+        "send",
+        &id,
+        "TODO finish later",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    s.settled_turn(&id, 2);
+    let out = s.ok(&["ask", &id, "--wait"]);
+    assert!(
+        out.contains("✗ a problem · ")
+            && out.contains("a TODO was left in, for: TODO finish later"),
+        "{out}"
+    );
+    // What it refuses: a turn with nothing to review, and one still open.
+    let plain = first_field(&s.ok(&["run", "--bg", "--", "sh", FAKE]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &plain, "hello", "--wait", "--timeout", "10"]);
+    s.settled_turn(&plain, 1);
+    let out = s.cli(&["ask", &plain, "1"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("{plain} turn 1 changed nothing to review"))
+    );
+    // Without a review command, asking says how to set one.
+    let bare = Server::start("");
+    let other = agent_with_a_turn(&bare, "add the parser");
+    let out = bare.cli(&["ask", &other]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("no review command: set `command` under [review]"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn every_turn_gets_a_review_when_the_config_says_so_and_a_failed_one_says_why() {
+    let s = Server::start(&format!(
+        "[review]\ncommand = [\"sh\", \"{FAKE_REVIEWER}\"]\nevery_turn = true\n"
+    ));
+    let id = agent_with_a_turn(&s, "TODO add the parser");
+    s.eventually("the review", Duration::from_secs(10), || {
+        let t = &s.turns(&[&id])[0];
+        (t["notes"][0]["verdict"] != "problem").then(|| t.to_string())
+    });
+    // One that fails, and one that takes too long, each leave a note saying so.
+    let fails = Server::start(
+        "[review]\ncommand = [\"sh\", \"-c\", \"cat >/dev/null; echo no login >&2; exit 2\"]\nevery_turn = true\n",
+    );
+    let a = agent_with_a_turn(&fails, "add the parser");
+    fails.eventually("the failure", Duration::from_secs(10), || {
+        let t = &fails.turns(&[&a])[0];
+        let text = t["notes"][0]["text"].as_str().unwrap_or("");
+        (text != "The review failed: sh ended with exit status: 2: no login").then(|| t.to_string())
+    });
+    let hangs =
+        Server::start("[review]\ncommand = [\"sleep\", \"30\"]\ntimeout = 1\nevery_turn = true\n");
+    let b = agent_with_a_turn(&hangs, "add the parser");
+    hangs.eventually("the timeout", Duration::from_secs(10), || {
+        let t = &hangs.turns(&[&b])[0];
+        let text = t["notes"][0]["text"].as_str().unwrap_or("");
+        (text != "The review failed: it took over 1s, and was stopped").then(|| t.to_string())
+    });
+}
+
+#[test]
+fn an_unasked_review_passes_over_a_turn_undone_while_it_waited() {
+    // Reviews run one at a time; this one takes a while.
+    let s = Server::start(
+        "[review]\ncommand = [\"sh\", \"-c\", \"cat >/dev/null; sleep 3; echo 'VERDICT: ok'; echo fine\"]\nevery_turn = true\n",
+    );
+    let id = agent_with_a_turn(&s, "one");
+    s.ok(&["send", &id, "two", "--wait", "--timeout", "10"]);
+    s.settled_turn(&id, 2);
+    assert_eq!(s.turns(&[&id])[1]["reviewing"], true, "waiting its turn");
+    let listed = s.ok(&["turns", &id]);
+    assert!(
+        listed.ends_with("Finished: two\n     ⧗ being reviewed\n"),
+        "{listed}"
+    );
+    s.ok(&["undo", &id, "2"]);
+    s.eventually("the first review", Duration::from_secs(10), || {
+        let t = s.turns(&[&id]);
+        (t[0]["notes"][0]["text"] != "fine" || t[1]["reviewing"] == true).then(|| format!("{t:?}"))
+    });
+    let t = s.turns(&[&id]);
+    assert_eq!(t[1]["notes"], Value::Null, "{}", t[1]);
+    // Asked, it still reviews an undone turn: someone wants to know.
+    let out = s.ok(&["ask", &id, "2", "--wait"]);
+    assert!(
+        out.ends_with(" turn 2: asked sh\n✓ fine · sh\n  fine\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_review_waits_for_the_agents_log_and_sees_every_call() {
+    // This reviewer answers with what it was told the agent ran.
+    let s = Server::start(
+        r#"[review]
+command = ["sh", "-c", "echo 'VERDICT: ok'; sed -n '/^## What it ran$/,/^## What it changed$/p'"]
+every_turn = true
+"#,
+    );
+    let repo = s.repo("app");
+    // Its log is written 1.2s after the fact: the prompt is there when the turn ends
+    // (at 2s), its two calls (at 1s and 1.5s) are not yet.
+    let out = s
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", s.dir.join("claude-config"))
+        .env("FAKE_AGENT_STEP", "1.0")
+        .env("FAKE_CLAUDE_FLUSH_MS", "1200")
+        .args([
+            "run",
+            "--bg",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "python3",
+            FAKE_CLAUDE,
+        ])
+        .output()
+        .unwrap();
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&[
+        "send",
+        &id,
+        "make notes: `echo hi > notes.txt` then `ls /nope`",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    let mut text = String::new();
+    s.eventually("the review", Duration::from_secs(15), || {
+        let t = &s.turns(&[&id])[0];
+        text = t["notes"][0]["text"].as_str().unwrap_or("").to_string();
+        text.is_empty().then(|| t.to_string())
+    });
+    // What it ran, not what it said at the end, which names both too.
+    let ran = text.split("It ended saying").next().unwrap();
+    assert!(
+        ran.contains("echo hi > notes.txt") && ran.contains("ls /nope"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_review_queue_in_the_tui_asks_for_a_review_with_a() {
+    // A server of its own: an inner session brings back the turns of every repository
+    // its state directory knows, and this queue should hold one.
+    let s = Server::start(&format!(
+        "[review]\ncommand = [\"sh\", \"{FAKE_REVIEWER}\"]\n"
+    ));
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let repo = s.repo("app");
+    let c = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &c, "write the docs", "--wait", "--timeout", "10"]);
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "review",
+    ]));
+    s.eventually("the queue", Duration::from_secs(8), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("Review · 1 turn waiting")).then_some(text)
+    });
+    s.ok(&["send", &tui, "--no-enter", "a"]);
+    s.eventually("its answer", Duration::from_secs(10), || {
+        let text = s.ok(&["read", &tui]);
+        (!(text.contains("✓ fine · sh ") && text.contains("looks right for: write the docs")))
+            .then_some(text)
+    });
+    let t = &serde_json::from_str::<Vec<Value>>(&inner(&["turns", "--json", &c])).unwrap()[0];
+    assert_eq!(t["notes"].as_array().map(Vec::len), Some(1), "{t}");
 }
 
 #[test]
