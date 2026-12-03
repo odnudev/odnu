@@ -206,6 +206,7 @@ turn across all agents, each with its prompt, its result and a colored diff.
 | `j` / `k` | move |
 | `J` / `K` | scroll the diff |
 | `o` | open that agent's terminal |
+| `a` | ask the review command for a second opinion (below) |
 | `q` | back |
 
 **Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,
@@ -357,6 +358,55 @@ Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 22 ms with nothing changed, and 32–42 ms with five files changed. A cold first
 run took 175 ms. Snapshots run on a background thread, never under the server
 lock.
+
+### A second opinion
+
+A review command is any program that reads a turn on stdin and answers on stdout.
+Odnu asks it when you ask, and its answer comes back as a note on the turn. Set one
+in `~/.config/odnu/config.toml`, then run `odnu server stop` once so the next server
+reads it:
+
+```toml
+[review]
+command = ["claude", "-p", "--setting-sources", "user", "--strict-mcp-config",
+           "--tools", "Read,Grep,Glob", "Review the coding agent's turn on stdin."]
+# name = "claude"      # who its notes are by; the program's name by default
+# every_turn = false   # true: each turn that changed files gets a review, unasked
+# timeout = 300        # seconds; then it is stopped, and its note says so
+```
+
+Ask with `odnu ask alpha 1` (without the number, its latest finished turn), or `a`
+in the review queue. `--wait` waits for the answer and prints it:
+
+```console
+$ odnu ask alpha 1 --wait
+t1 turn 1: asked claude
+⚑ worth a look · claude
+  src/retry.rs:42 retries forever when the server is down
+```
+
+While it works, the turn shows ⧗ in the queue and in `odnu turns`, and the answer
+appears above the diff when it comes. Reviews run one at a time, in the turn's
+repository. A review that fails, says nothing or runs past `timeout` still leaves a
+note that says so. With `every_turn`, a turn undone before its review starts is
+passed over.
+
+- **What it reads.** Instructions first: answer `VERDICT: ok`, `VERDICT: look` or
+  `VERDICT: problem` on the first line, then a few short lines of what it found, and
+  change nothing. Then the turn: the repository, the agent and the turn's number,
+  what it was asked, what it ran (above), how it ended, and its diff, cut after
+  150 KB. It is read once the agent's log has caught up, so every call is there.
+- **What it answers.** The first line that starts with `VERDICT:` gives the verdict
+  (Markdown around it is fine, case doesn't matter); the rest are the note's words.
+  An answer with no such line is a note with no verdict.
+- **It runs your command, in a repository an agent just changed.** Pick one that
+  can only read. Run in a repository, `claude -p` uses that repository's own
+  `.claude/settings.json` hooks and connects its `.mcp.json` servers, and an agent
+  can write both. The flags above keep them out (`--setting-sources user`,
+  `--strict-mcp-config`) and leave Claude only tools that read. The answer is a
+  second opinion, not a guarantee: the agent wrote what the reviewer reads.
+- **Each review costs what the command costs.** With `every_turn`, that is one per
+  turn that changed files.
 
 ## Alongside herdr, tmux, or any terminal
 
@@ -633,6 +683,16 @@ publishes. What they check:
   words that clean to nothing and a turn that isn't there refused; and the notes
   still there after a restart. A note arriving while the TUI's review queue is open
   shows above the diff at once. Unit tests cover cleaning the words and the marks.
+- **The review command:** a stand-in reviewer (`examples/fake-reviewer.sh`) asked
+  with `odnu ask --wait`, its verdict read through Markdown and its note signed with
+  its name; a turn that changed nothing, and no command set, refused. With
+  `every_turn`: a turn reviewed unasked, a command that fails or runs past its
+  timeout leaving a note that says why, and a turn undone while it waited passed
+  over, though asking still reviews it. The review waits for Claude Code's log to
+  catch up and sees every call. In the TUI, `a` in the review queue asks, and the
+  answer shows above the diff. Unit tests cover the input and its cut, reading the
+  verdict, notes from a failure or an empty answer, and a command that hangs stopped
+  with everything it started.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the

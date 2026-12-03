@@ -29,6 +29,7 @@ pub const FEATURES: &[&str] = &[
     "history",
     "survive",
     "turns.note",
+    "turns.ask",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -152,6 +153,10 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "turns.note",
         "Attach a note to a turn: a review's verdict (ok, look or problem) and its words, kept with the turn.",
+    ),
+    (
+        "turns.ask",
+        "Ask the review command from the config for a second opinion on a turn; its answer comes back as a note.",
     ),
 ];
 
@@ -472,6 +477,9 @@ pub struct TurnInfo {
     /// What reviews found, oldest first (`turns.note`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<NoteInfo>,
+    /// The review command is reviewing it now (`turns.ask`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewing: bool,
 }
 
 /// A note on a turn: what a review found, by whoever wrote it.

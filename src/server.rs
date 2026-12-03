@@ -154,6 +154,11 @@ struct Turn {
     inferred: bool,
     /// What reviews found, oldest first.
     notes: Vec<NoteInfo>,
+    /// A review command is reviewing it now. Not saved.
+    reviewing: bool,
+    /// Its agent's log is read again once it has caught up (LOG_SETTLE); a review
+    /// waits for that, to see every call. Not saved.
+    rereading: bool,
 }
 
 impl Turn {
@@ -183,6 +188,8 @@ impl Turn {
             snapped_ms: None,
             inferred: false,
             notes: Vec::new(),
+            reviewing: false,
+            rereading: false,
         }
     }
 
@@ -220,6 +227,7 @@ impl Turn {
             log: self.log.as_ref().map(|l| l.display().to_string()),
             inferred: self.inferred,
             notes: self.notes.clone(),
+            reviewing: self.reviewing,
         }
     }
 }
@@ -260,6 +268,8 @@ pub enum Job {
         term: u64,
         turn: u32,
         note: NoteInfo,
+        /// A review command's answer: the turn is no longer being reviewed.
+        reviewed: bool,
         reply: tokio::sync::oneshot::Sender<Reply>,
     },
     /// Answered once every job sent before it is done, saves included.
@@ -1022,6 +1032,9 @@ pub struct Core {
     started_ms: u64,
     rt: tokio::runtime::Handle,
     jobs: std::sync::mpsc::Sender<Job>,
+    /// Turns for the review thread, one review at a time: terminal, turn, and
+    /// whether someone asked.
+    reviews: std::sync::mpsc::Sender<(u64, u32, bool)>,
 }
 
 type Shared = Arc<Mutex<Core>>;
@@ -2108,6 +2121,37 @@ async fn dispatch(
             }
             Ok(json!(out))
         }),
+        "turns.ask" => params::<TurnsParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let by = core.config.review.by();
+            if core.config.review.command.is_empty() {
+                return Err((
+                    code::PARAMS,
+                    "no review command: set `command` under [review] in the config, then `odnu server stop`".into(),
+                ));
+            }
+            let (term, n) = find_turn(&core, &q)?;
+            let t = &core.terms[&term];
+            let label = t.label();
+            let tr = &t.turns[n as usize - 1];
+            if tr.ended_ms.is_none() {
+                return Err((code::PARAMS, format!("{label} turn {n} is still open")));
+            }
+            if tr.reviewing {
+                return Err((code::PARAMS, format!("{label} turn {n} is being reviewed already")));
+            }
+            if tr.review == Review::Empty {
+                return Err((code::PARAMS, format!("{label} turn {n} changed nothing to review")));
+            }
+            // Handed over before it is marked: the review thread reads the turn only
+            // once this lock is let go.
+            if core.reviews.send((term, n, true)).is_err() {
+                return Err((code::STOPPING, "reviews have stopped".into()));
+            }
+            core.terms.get_mut(&term).unwrap().turns[n as usize - 1].reviewing = true;
+            core.emit(term, "updated", vec!["turns"]);
+            Ok(json!({"terminal": label, "turn": n, "by": by}))
+        }),
         "turns.diff" | "turns.review" | "turns.note" => {
             let q: TurnsParams = match params(p) {
                 Ok(q) => q,
@@ -2121,29 +2165,14 @@ async fn dispatch(
             } else {
                 None
             };
-            let target = {
-                let core = lock(shared);
-                let key = q.id.clone().unwrap_or_default();
-                match core.find(&key) {
-                    None => Err(not_found(&key)),
-                    Some(id) => {
-                        let t = &core.terms[&id];
-                        // Default: the latest finished turn.
-                        match q.turn.or_else(|| t.turns.iter().rev().find(|x| x.ended_ms.is_some()).map(|x| x.n)) {
-                            Some(n) if (1..=t.turns.len() as u32).contains(&n) => Ok((id, n)),
-                            Some(n) => Err((code::NOT_FOUND, format!("{} has no turn {n}", t.label()))),
-                            None => Err((code::NOT_FOUND, format!("{} has no finished turns", t.label()))),
-                        }
-                    }
-                }
-            };
+            let target = find_turn(&lock(shared), &q);
             let (term, turn) = match target {
                 Ok(x) => x,
                 Err(e) => return Some(Err(e)),
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
             let job = if let Some(note) = note {
-                Job::Note { term, turn, note, reply: tx }
+                Job::Note { term, turn, note, reviewed: false, reply: tx }
             } else if req.method == "turns.diff" {
                 Job::Diff { term, turn, path: q.path.clone(), reply: tx }
             } else {
@@ -2983,6 +3012,8 @@ impl TurnRecord {
             snapped_ms: None,
             inferred: self.inferred,
             notes: self.notes.clone(),
+            reviewing: false,
+            rereading: false,
         }
     }
 
@@ -3519,7 +3550,15 @@ fn ledger_worker(
                 repo
             }
             Job::Reread { term, turn } => {
-                reread(&shared, &mut logs, term, turn).and_then(|root| resolve(&root))
+                let root = reread(&shared, &mut logs, term, turn);
+                if let Some(tr) = lock(&shared)
+                    .terms
+                    .get_mut(&term)
+                    .and_then(|t| t.turns.get_mut((turn as usize).checked_sub(1)?))
+                {
+                    tr.rereading = false;
+                }
+                root.and_then(|root| resolve(&root))
             }
             Job::Close {
                 term,
@@ -3594,6 +3633,9 @@ fn ledger_worker(
                     _ => Vec::new(),
                 };
                 let mut core = lock(&shared);
+                let every_turn =
+                    core.config.review.every_turn && !core.config.review.command.is_empty();
+                let reviews = core.reviews.clone();
                 let overlaps =
                     overlapping(&core, term, turn, repo.as_ref().map(|r| r.root.as_path()));
                 let Some(t) = core.terms.get_mut(&term) else {
@@ -3651,6 +3693,15 @@ fn ledger_worker(
                         tr.review = Review::Empty;
                     }
                 }
+                tr.rereading = reread_later;
+                // `every_turn`: a turn waiting for review gets a review, unasked.
+                if every_turn
+                    && tr.review == Review::Unreviewed
+                    && !tr.reviewing
+                    && reviews.send((term, turn, false)).is_ok()
+                {
+                    tr.reviewing = true;
+                }
                 core.emit(term, "updated", vec!["turns"]);
                 if reread_later {
                     let jobs = core.jobs.clone();
@@ -3694,15 +3745,19 @@ fn ledger_worker(
                 term,
                 turn,
                 note,
+                reviewed,
                 reply,
             } => {
                 let result = {
                     let mut core = lock(&shared);
                     match core.terms.get_mut(&term) {
-                        Some(t) => {
+                        Some(t) if (1..=t.turns.len()).contains(&(turn as usize)) => {
                             let label = t.label();
                             let name = t.name.clone();
                             let tr = &mut t.turns[turn as usize - 1];
+                            if reviewed {
+                                tr.reviewing = false;
+                            }
                             tr.notes.push(note);
                             let past = tr.notes.len().saturating_sub(proto::MAX_NOTES);
                             tr.notes.drain(..past);
@@ -3710,7 +3765,7 @@ fn ledger_worker(
                             core.emit(term, "updated", vec!["turns"]);
                             Ok((json!(info), info.repo.clone()))
                         }
-                        None => Err((code::NOT_FOUND, format!("t{term} is gone"))),
+                        _ => Err((code::NOT_FOUND, format!("t{term} is gone"))),
                     }
                 };
                 // Saved before the answer, as a review is.
@@ -3810,6 +3865,93 @@ fn turn_diff(shared: &Shared, term: u64, turn: u32, path: Option<&str>) -> Reply
     let (diff, truncated) = ledger::diff_text(&repo, &base, &head, path)
         .map_err(|e| (code::SPAWN, format!("{e:#}")))?;
     Ok(json!({"terminal": format!("t{term}"), "turn": turn, "diff": diff, "truncated": truncated}))
+}
+
+/// The turn `q` names: its terminal, and its number, by default the latest finished.
+fn find_turn(core: &Core, q: &TurnsParams) -> Result<(u64, u32), (i64, String)> {
+    let key = q.id.clone().unwrap_or_default();
+    let id = core.find(&key).ok_or_else(|| not_found(&key))?;
+    let t = &core.terms[&id];
+    match q.turn.or_else(|| {
+        t.turns
+            .iter()
+            .rev()
+            .find(|x| x.ended_ms.is_some())
+            .map(|x| x.n)
+    }) {
+        Some(n) if (1..=t.turns.len() as u32).contains(&n) => Ok((id, n)),
+        Some(n) => Err((code::NOT_FOUND, format!("{} has no turn {n}", t.label()))),
+        None => Err((
+            code::NOT_FOUND,
+            format!("{} has no finished turns", t.label()),
+        )),
+    }
+}
+
+/// Reviews, one at a time: the turn as the review command reads it, run in its
+/// repository, and its answer handed to the ledger thread as a note.
+fn review_worker(shared: &Shared, turns: std::sync::mpsc::Receiver<(u64, u32, bool)>) {
+    let rereading = |term: u64, i: usize| {
+        lock(shared)
+            .terms
+            .get(&term)
+            .and_then(|t| t.turns.get(i))
+            .is_some_and(|tr| tr.rereading)
+    };
+    while let Ok((term, turn, asked)) = turns.recv() {
+        let Some(i) = (turn as usize).checked_sub(1) else {
+            continue;
+        };
+        // A turn that just ended: its calls are read again once the log catches up.
+        let until = Instant::now() + LOG_SETTLE * 3;
+        while rereading(term, i) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let found = {
+            let mut core = lock(shared);
+            let cfg = core.config.review.clone();
+            let jobs = core.jobs.clone();
+            let Some(t) = core.terms.get_mut(&term) else {
+                continue;
+            };
+            let (label, name, spec_cwd) = (t.label(), t.name.clone(), t.spec.cwd.clone());
+            let Some(tr) = t.turns.get_mut(i) else {
+                continue;
+            };
+            // Unasked, and undone while it waited: nothing is left to review.
+            if !asked && tr.review == Review::Undone {
+                tr.reviewing = false;
+                core.emit(term, "updated", vec!["turns"]);
+                continue;
+            }
+            let cwd = tr.repo.clone().unwrap_or(spec_cwd);
+            (cfg, tr.info(&label, &name), cwd, jobs)
+        };
+        let (cfg, info, cwd, jobs) = found;
+        // The diff from the ledger thread, where git runs, after what it has to do.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let asked_diff = jobs.send(Job::Diff {
+            term,
+            turn,
+            path: None,
+            reply: tx,
+        });
+        let diff = match asked_diff.ok().and_then(|_| rx.blocking_recv().ok()) {
+            Some(Ok(v)) => v["diff"].as_str().unwrap_or("").to_string(),
+            Some(Err((_, e))) => format!("(no diff: {e})"),
+            None => "(no diff: the ledger stopped)".to_string(),
+        };
+        let result = crate::review::run(&cfg, &cwd, crate::review::input(&info, &diff));
+        let note = crate::review::note(&cfg, result);
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let _ = jobs.send(Job::Note {
+            term,
+            turn,
+            note,
+            reviewed: true,
+            reply,
+        });
+    }
 }
 
 /// A note as `turns.note` asks for it, checked: a verdict that is one of
@@ -4408,6 +4550,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     paths::ensure_private_dir(&held_dir)?;
     let (events, _) = broadcast::channel(4096);
     let (jobs, jobs_rx) = std::sync::mpsc::channel::<Job>();
+    let (reviews, reviews_rx) = std::sync::mpsc::channel::<(u64, u32, bool)>();
     let shared: Shared = Arc::new(Mutex::new(Core {
         terms: BTreeMap::new(),
         next_id: 1,
@@ -4426,7 +4569,14 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         started_ms: now_ms(),
         rt: tokio::runtime::Handle::current(),
         jobs,
+        reviews,
     }));
+    {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("review".into())
+            .spawn(move || review_worker(&shared, reviews_rx))?;
+    }
     let worker = shared.clone();
     let scratch = dir.to_path_buf();
     // The last server's terminals come back first, then earlier runs' turns (into those

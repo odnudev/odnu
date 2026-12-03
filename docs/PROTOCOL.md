@@ -180,6 +180,7 @@ typed and what it prints instead, and are marked `inferred`:
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[]` |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
+| `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started (feature `turns.ask`) |
 
 - **undo** restores the turn's files to how they were before it, and **redo**
   re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
@@ -200,6 +201,17 @@ typed and what it prints instead, and are marked `inferred`:
   marked with `…`. Words that clean to nothing are refused, as is a verdict not in
   the list. A turn keeps its last 20 notes. A note is saved with the turn before
   the answer, and a turn event (`turns`) follows.
+- **A second opinion** (`turns.ask`) runs the review command set under `[review]`
+  in the server's config, in the turn's repository, with the turn on stdin. Its
+  answer comes back as a note by the command's `name` (by default the program's),
+  with the verdict from its first `VERDICT:` line. Reviews run one at a time; while
+  one is asked for or running, the turn has `reviewing: true`, and a turn event
+  (`turns`) follows each change. Refused with no command set, and for a turn that
+  is still open, already being reviewed, or `empty`. A review that fails, gives no
+  answer or runs past its `timeout` leaves a note saying so. With `every_turn`,
+  each turn that ends `unreviewed` is asked about with no call, and one undone
+  before its review starts is passed over. The README describes what the command
+  reads and how it answers.
 - In a shared checkout, undo and redo leave alone the files whose `by` names only
   other agents, and list them in `left`. A file whose `by` names this turn's agent and
   another is in `shared`: without `force`, nothing is touched and `applied` is
@@ -229,6 +241,7 @@ TurnInfo:
 | `log` | the session log they were read from |
 | `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
 | `notes[]` | `by, verdict?, text, at_ms`: what reviews found, oldest first (`turns.note`); absent when there are none |
+| `reviewing` | `true` while the review command is asked about it or reviewing it (`turns.ask`); absent otherwise |
 
 RanInfo:
 

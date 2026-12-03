@@ -433,6 +433,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         one_line(first, 120)
                     );
                 }
+                if t.reviewing {
+                    println!("     ⧗ being reviewed");
+                }
                 // Desktop notifications sent during the turn, e.g. Termaxa refusing a command.
                 for n in t.notices.iter().take(3) {
                     println!("     ⚠ {}", one_line(&n.text(), 200));
@@ -568,6 +571,42 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             }
             Ok(0)
+        }
+        Cmd::Ask { id, turn, wait } => {
+            let client = open().await?;
+            let r = client
+                .call("turns.ask", json!({"id": id, "turn": turn}))
+                .await?;
+            let label = r["terminal"].as_str().unwrap_or(&id).to_string();
+            let n = r["turn"].as_u64().unwrap_or(0);
+            println!(
+                "{label} turn {n}: asked {}",
+                r["by"].as_str().unwrap_or("the review command")
+            );
+            if !wait {
+                return Ok(0);
+            }
+            // The review always ends in a note, an answer or why there was none.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let list = client
+                    .call("turns.list", json!({"id": label, "turn": n}))
+                    .await?;
+                let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+                let Some(t) = turns.into_iter().next() else {
+                    return Err(anyhow!("{label} turn {n} is gone"));
+                };
+                if t.reviewing {
+                    continue;
+                }
+                if let Some(note) = t.notes.last() {
+                    println!("{} {} · {}", note.mark(), note.word(), note.by);
+                    for line in note.text.lines() {
+                        println!("  {line}");
+                    }
+                }
+                return Ok(0);
+            }
         }
         Cmd::Notes { id, turn, json } => {
             let client = open().await?;
