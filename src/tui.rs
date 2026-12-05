@@ -2721,7 +2721,7 @@ impl Ui {
             if t.reviewing {
                 buf.set_stringn(x, y + 1, "⧗", 1, base.fg(Color::Cyan));
                 x += 2;
-            } else if let Some(n) = t.notes.last() {
+            } else if let Some(n) = crate::proto::leading_note(&t.notes) {
                 let style = base
                     .fg(verdict_color(n.verdict.as_deref()))
                     .add_modifier(Modifier::BOLD);

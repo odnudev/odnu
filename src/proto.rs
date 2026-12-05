@@ -529,6 +529,16 @@ impl NoteInfo {
     }
 }
 
+/// The note that gives a turn its mark: the latest with a verdict, else the latest.
+/// A plain note (one from Odnu, say) doesn't hide an earlier verdict.
+pub fn leading_note(notes: &[NoteInfo]) -> Option<&NoteInfo> {
+    notes
+        .iter()
+        .rev()
+        .find(|n| n.verdict.is_some())
+        .or(notes.last())
+}
+
 pub fn verdict_mark(verdict: Option<&str>) -> &'static str {
     match verdict {
         Some("ok") => "✓",
@@ -855,6 +865,27 @@ pub fn key_bytes(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_turn_shows_its_latest_verdict_and_a_plain_note_does_not_hide_it() {
+        let note = |verdict: Option<&str>, text: &str| NoteInfo {
+            by: "x".into(),
+            verdict: verdict.map(String::from),
+            text: text.into(),
+            at_ms: 0,
+        };
+        let notes = [
+            note(Some("look"), "a"),
+            note(Some("ok"), "b"),
+            note(None, "c"),
+        ];
+        assert_eq!(leading_note(&notes).map(|n| n.text.as_str()), Some("b"));
+        assert_eq!(
+            leading_note(&notes[2..]).map(|n| n.text.as_str()),
+            Some("c")
+        );
+        assert!(leading_note(&[]).is_none());
+    }
+
     #[test]
     fn a_note_is_cleaned_to_be_shown_and_capped() {
         use super::{MAX_NOTE, note_text};

@@ -991,9 +991,7 @@ impl Term {
             input: proto::first_line(&t.input, proto::BRIEF_MAX),
             files: t.files.len() as u32,
             review: t.review.as_str().into(),
-            verdict: t
-                .notes
-                .last()
+            verdict: proto::leading_note(&t.notes)
                 .map(|n| n.verdict.clone().unwrap_or_else(|| "note".into())),
         })
     }
@@ -1045,6 +1043,9 @@ pub struct Core {
     review_queue: VecDeque<(u64, u32)>,
     /// What the reviewer agent was given and hasn't answered yet.
     review_task: Option<ReviewTask>,
+    /// Turns waiting for a second look: the agent's later turn that may answer the
+    /// reviewer's ⚑ or ✗ on them.
+    review_again: HashMap<(u64, u32), u32>,
 }
 
 /// One task for the reviewer agent: one agent's turns, typed into the reviewer's
@@ -3788,9 +3789,21 @@ fn ledger_worker(
                 // The reviewer's own turn: it should have changed nothing.
                 let own_changes = reviewer == Some(term) && tr.review == Review::Unreviewed;
                 let started_ms = tr.started_ms;
+                // The agent's last verdict was ⚑ or ✗: this turn may answer it (by
+                // running the checks again, say, or committing), so that turn goes back
+                // to the reviewer for a second look.
+                let again = match reviewer.is_some_and(|r| r != term) {
+                    true => second_look(&mut t.turns[..turn as usize - 1]),
+                    false => None,
+                };
                 core.emit(term, "updated", vec!["turns"]);
                 if to_reviewer {
                     core.review_queue.push_back((term, turn));
+                }
+                if let Some(n) = again {
+                    core.review_queue.push_back((term, n));
+                    core.review_again.insert((term, n), turn);
+                    core.emit(term, "updated", vec!["turns"]);
                 }
                 if reviewer == Some(term) {
                     if own_changes {
@@ -3830,7 +3843,7 @@ fn ledger_worker(
                 reply,
             } => {
                 let result = review_turn(&shared, &scratch, term, turn, &action, force);
-                let root = {
+                let (root, stale) = {
                     let mut core = lock(&shared);
                     let tr = core
                         .terms
@@ -3841,8 +3854,28 @@ fn ledger_worker(
                     if tr.is_some_and(|tr| tr.review == Review::Undone) {
                         unqueue_review(&mut core, term, turn);
                     }
-                    root
+                    // What it wrote on disk may leave other turns' diffs behind.
+                    let stale = match (&result, root.as_deref()) {
+                        (Ok(v), Some(root))
+                            if v["applied"] == true
+                                && matches!(action.as_str(), "undo" | "redo") =>
+                        {
+                            let paths: BTreeSet<String> = ["restored", "deleted"]
+                                .iter()
+                                .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
+                                .filter_map(|p| p.as_str().map(String::from))
+                                .collect();
+                            stale_candidates(&core, term, turn, root, &paths, &action)
+                        }
+                        _ => None,
+                    };
+                    (root, stale)
                 };
+                if let (Some(stale), Some(repo)) =
+                    (stale, root.as_deref().and_then(ledger::find_repo))
+                {
+                    stale_notes(&shared, &repo, stale);
+                }
                 // Saved before the answer, so a reviewed turn stays reviewed.
                 if let Some(repo) = root.and_then(|r| resolve(&r)) {
                     save_ledger(&shared, &repo, &mut known);
@@ -4094,6 +4127,7 @@ fn not_reviewing(core: &mut Core, term: u64, turn: u32) {
 /// Take a turn off the reviewer agent's hands: out of the queue and out of the task
 /// in hand, and no longer shown as being reviewed. True if it was there.
 fn unqueue_review(core: &mut Core, term: u64, turn: u32) -> bool {
+    core.review_again.remove(&(term, turn));
     let before = core.review_queue.len();
     core.review_queue.retain(|x| *x != (term, turn));
     let mut found = core.review_queue.len() != before;
@@ -4143,6 +4177,9 @@ fn set_reviewer(core: &mut Core, new: Option<u64>) {
     };
     for (term, turn) in dropped {
         unqueue_review(core, term, turn);
+    }
+    if new.is_none() {
+        core.review_again.clear();
     }
     for id in changed {
         core.emit(id, "updated", vec!["reviewer"]);
@@ -4204,7 +4241,13 @@ fn reviewer_free(t: &Term, now: u64) -> bool {
 /// What Odnu types into the reviewer agent's terminal for one task: one line, so it is
 /// one prompt. `me` is the reviewer, by name and label: it should know its own work
 /// when it shows up in another agent's turn.
-fn review_task_text(name: &str, label: &str, turns: &[u32], me: (&str, &str)) -> String {
+fn review_task_text(
+    name: &str,
+    label: &str,
+    turns: &[u32],
+    me: (&str, &str),
+    again: &[(u32, u32, String)],
+) -> String {
     let and = |items: Vec<String>| match items.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
@@ -4229,10 +4272,21 @@ fn review_task_text(name: &str, label: &str, turns: &[u32], me: (&str, &str)) ->
         ),
     };
     let (my_name, my_label) = me;
+    // A second look: what the reviewer said before, and the later turn to read first.
+    let again: String = again
+        .iter()
+        .map(|(n, later, said)| {
+            format!(
+                "Turn {n} again: its last verdict was {said}, and turn {later} came after it \
+                 and may answer that, so read turn {later} with `odnu show {label} {later}` \
+                 and note turn {n} again. "
+            )
+        })
+        .collect();
     format!(
         "You are {my_name} ({my_label}), the reviewer: a change credited to {my_label}, or \
          made in its turns, is your own. Odnu asks you to review {name} ({label}) {what}. \
-         {read}: what the agent was asked, \
+         {again}{read}: what the agent was asked, \
          what it ran and what it changed. Read other files if you need to, and change \
          nothing. Then answer with {answer}: ok if it does what was asked and you found \
          nothing wrong, look if something deserves a second look before it is kept, \
@@ -4298,7 +4352,19 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
         turns.dedup();
         let t = &core.terms[&term];
         let me = &core.terms[&r];
-        let text = review_task_text(&t.name, &t.label(), &turns, (&me.name, &me.label()));
+        let again: Vec<(u32, u32, String)> = turns
+            .iter()
+            .filter_map(|n| {
+                let later = core.review_again.get(&(term, *n))?;
+                let said = t
+                    .turns
+                    .get((*n as usize).checked_sub(1)?)
+                    .and_then(|tr| tr.notes.iter().rev().find(|x| x.verdict.is_some()))
+                    .map(|x| format!("{} {}", x.mark(), x.word()))?;
+                Some((*n, *later, said))
+            })
+            .collect();
+        let text = review_task_text(&t.name, &t.label(), &turns, (&me.name, &me.label()), &again);
         core.review_task = Some(ReviewTask {
             reviewer: r,
             term,
@@ -4308,6 +4374,99 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
         return Some((format!("t{r}"), text));
     }
     None
+}
+
+/// Of an agent's earlier turns, the one its last verdict is on, if that verdict was ⚑
+/// or ✗ and the turn isn't undone or being reviewed already: marked as being reviewed,
+/// for a second look.
+fn second_look(turns: &mut [Turn]) -> Option<u32> {
+    let tr = turns
+        .iter_mut()
+        .rev()
+        .find(|tr| tr.notes.iter().any(|n| n.verdict.is_some()))?;
+    let said = tr.notes.iter().rev().find_map(|n| n.verdict.as_deref());
+    if !matches!(said, Some("look" | "problem")) || tr.review == Review::Undone || tr.reviewing {
+        return None;
+    }
+    tr.reviewing = true;
+    Some(tr.n)
+}
+
+/// Turns an undo or redo may have left behind: what was undone or redone, the tree
+/// its files went back to, and each other turn still waiting for review whose diff
+/// touches them, with its head and those files.
+struct Stale {
+    what: String,
+    to: String,
+    turns: Vec<(u64, u32, String, Vec<String>)>,
+}
+
+/// After an undo or redo of `term`'s turn `turn` wrote `paths`, the turns waiting for
+/// review in the same checkout whose diffs touch them. A turn that ended before that
+/// one started is left out: its changes were already there when it began, and are
+/// there still.
+fn stale_candidates(
+    core: &Core,
+    term: u64,
+    turn: u32,
+    root: &Path,
+    paths: &BTreeSet<String>,
+    action: &str,
+) -> Option<Stale> {
+    let t = core.terms.get(&term)?;
+    let tr = t.turns.get((turn as usize).checked_sub(1)?)?;
+    let to = if action == "undo" {
+        tr.base.clone()?
+    } else {
+        tr.head.clone()?
+    };
+    let done = if action == "undo" { "undone" } else { "redone" };
+    let mut turns = Vec::new();
+    for o in core.terms.values() {
+        for x in &o.turns {
+            if (o.id, x.n) == (term, turn)
+                || x.review != Review::Unreviewed
+                || x.repo.as_deref() != Some(root)
+                || x.ended_ms.is_some_and(|end| end <= tr.started_ms)
+            {
+                continue;
+            }
+            let hit: Vec<String> = x
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| paths.contains(p))
+                .collect();
+            if let (false, Some(head)) = (hit.is_empty(), x.head.clone()) {
+                turns.push((o.id, x.n, head, hit));
+            }
+        }
+    }
+    let what = format!("{} turn {turn} was {done}", t.label());
+    (!turns.is_empty()).then_some(Stale { what, to, turns })
+}
+
+/// Each of those turns whose files on disk no longer match its diff gets a note from
+/// Odnu. Run where git runs, without the core lock.
+fn stale_notes(shared: &Shared, repo: &ledger::Repo, stale: Stale) {
+    for (term, n, head, hit) in stale.turns {
+        let gone = match ledger::differ(repo, &head, &stale.to, &hit) {
+            Ok(gone) if !gone.is_empty() => gone,
+            _ => continue,
+        };
+        odnu_note(
+            &lock(shared),
+            term,
+            n,
+            None,
+            format!(
+                "{} changed after this turn: {}. This turn's diff no longer matches what is \
+                 on disk there.",
+                gone.join(", "),
+                stale.what
+            ),
+        );
+    }
 }
 
 /// The reviewer agent's turn that started at `started_ms` ended: what it was given and
@@ -4957,6 +5116,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         reviews,
         review_queue: VecDeque::new(),
         review_task: None,
+        review_again: HashMap::new(),
     }));
     {
         let shared = shared.clone();
@@ -5156,7 +5316,7 @@ mod tests {
 
     #[test]
     fn a_review_task_is_one_line_that_names_each_turn() {
-        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"));
+        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"), &[]);
         assert!(one.starts_with(
             "You are rev (t2), the reviewer: a change credited to t2, or made in its turns, \
              is your own. Odnu asks you to review alpha (t1) turn 3. Read it with \
@@ -5165,7 +5325,7 @@ mod tests {
         assert!(one.contains(
             "answer with `odnu note t1 3 --verdict ok|look|problem \"what you found\"`: ok if"
         ));
-        let three = review_task_text("alpha", "t1", &[2, 3, 4], ("rev", "t2"));
+        let three = review_task_text("alpha", "t1", &[2, 3, 4], ("rev", "t2"), &[]);
         assert!(three.contains(
             "Odnu asks you to review alpha (t1) turns 2, 3 and 4. Read each with \
              `odnu show t1 2`, `odnu show t1 3` and `odnu show t1 4`: "
@@ -5173,7 +5333,20 @@ mod tests {
         assert!(three.contains(
             "`odnu note t1 TURN --verdict ok|look|problem \"what you found\"` for each turn"
         ));
-        for text in [one, three] {
+        // A second look names what it said and the later turn to read.
+        let again = review_task_text(
+            "alpha",
+            "t1",
+            &[2],
+            ("rev", "t2"),
+            &[(2, 3, "⚑ worth a look".into())],
+        );
+        assert!(again.contains(
+            "Odnu asks you to review alpha (t1) turn 2. Turn 2 again: its last verdict was ⚑ \
+             worth a look, and turn 3 came after it and may answer that, so read turn 3 with \
+             `odnu show t1 3` and note turn 2 again. Read it with `odnu show t1 2`: "
+        ));
+        for text in [one, three, again] {
             assert!(!text.contains('\n') && !text.contains("  "), "{text}");
         }
     }

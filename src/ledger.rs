@@ -302,6 +302,17 @@ fn ls_tree(
     Ok(found)
 }
 
+/// Which of `paths` differ between two trees: in content, in mode, or there in only
+/// one of them.
+pub fn differ(repo: &Repo, a: &str, b: &str, paths: &[String]) -> Result<Vec<String>> {
+    let (x, y) = (ls_tree(repo, a, paths)?, ls_tree(repo, b, paths)?);
+    Ok(paths
+        .iter()
+        .filter(|p| x.get(*p) != y.get(*p))
+        .cloned()
+        .collect())
+}
+
 fn write_blob(repo: &Repo, sha: &str, mode: &str, dest: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut c = git(&repo.root, None);
@@ -869,5 +880,23 @@ mod tests {
             listed.lines().collect::<Vec<_>>(),
             vec![base.tree.as_str(), "turns.jsonl"]
         );
+    }
+
+    #[test]
+    fn differ_names_the_paths_whose_content_differs_or_that_one_tree_lacks() {
+        let r = TempRepo::new(true);
+        let a = r.snap().tree;
+        fs::write(r.dir.join("a.txt"), "changed\n").unwrap();
+        fs::write(r.dir.join("b.txt"), "new\n").unwrap();
+        let b = r.snap().tree;
+        let paths: Vec<String> = ["a.txt", "b.txt", ".gitignore"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            differ(&r.repo(), &a, &b, &paths).unwrap(),
+            ["a.txt", "b.txt"]
+        );
+        assert!(differ(&r.repo(), &b, &b, &paths).unwrap().is_empty());
     }
 }
