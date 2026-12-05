@@ -227,12 +227,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 if !t.reported && t.life == "running" {
                     status.push('~'); // inferred
                 }
+                let what = match t.reviewer {
+                    true => format!("reviewer · {}", describe(&t)),
+                    false => describe(&t),
+                };
                 println!(
                     "{:<5} {:<16} {:<12} {}",
                     t.id,
                     t.name.chars().take(16).collect::<String>(),
                     status,
-                    describe(&t)
+                    what
                 );
             }
             Ok(0)
@@ -995,6 +999,20 @@ async fn review(
             })
             .unwrap_or_default()
     };
+    if r["applied"].as_bool() != Some(true) && !list("busy").is_empty() {
+        println!(
+            "{} turn {}: nothing changed. {} working in this checkout: what it writes \
+             now could be undone too, and its turn would show the {action} as its own change.",
+            t.terminal,
+            t.turn,
+            match list("busy").contains(", ") {
+                true => format!("{} are", list("busy")),
+                false => format!("{} is", list("busy")),
+            }
+        );
+        println!("Wait until its turn ends, or use --force to {action} anyway.");
+        return Ok(3);
+    }
     if r["applied"].as_bool() != Some(true) && !list("shared").is_empty() {
         println!(
             "{} turn {}: nothing changed. Another agent wrote these files too: {}",

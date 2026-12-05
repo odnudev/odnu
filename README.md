@@ -90,7 +90,10 @@ In the TUI, press **Ctrl-b** then:
 The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
 from output timing. `!` means it needs you: blocked, an unseen error or done, a
-failed exit, or the bell. Looking at a terminal clears done, error and the bell.
+failed exit, a notice, or the bell. `◉3` counts its turns waiting for you to keep
+or undo. Looking at a terminal clears done, error and the bell; typing into it clears
+a notice, once it has been up for a few seconds. The reviewer agent (below) says
+`reviewer` there, in its pane's title and in `odnu ls`.
 When there are more terminals than fit, the sidebar says how many more are above
 and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
 by itself to show the terminal you switch to.
@@ -236,7 +239,8 @@ How it stays safe and honest:
   left. If any was edited since, nothing is touched unless you force it.
   Forcing first snapshots the current state as a backup.
 - **Undo waits for working agents.** It refuses while an agent is working in
-  the same checkout, because you'd be editing files under it.
+  the same checkout, because you'd be editing files under it, and its turn would
+  count the undo as its own change. `--force` (`U` in the queue) undoes anyway.
 - **Shared checkouts are flagged, and each change is credited.** When two agents'
   turns overlap in time in the same checkout, each turn says so, because their
   changes can mix. For agents with a session log (Claude Code), each changed file is
@@ -395,8 +399,11 @@ passed over.
 - **What it reads.** Instructions first: answer `VERDICT: ok`, `VERDICT: look` or
   `VERDICT: problem` on the first line, then a few short lines of what it found, and
   change nothing. Then the turn: the repository, the agent and the turn's number,
-  what it was asked, what it ran (above), how it ended, and its diff, cut after
-  150 KB. It is read once the agent's log has caught up, so every call is there.
+  what it was asked, what it ran (above), how it ended, what Termaxa or another
+  program flagged meanwhile (its refusals), the files it changed and who wrote each,
+  any other agent at work in the checkout then, and its diff, cut after 150 KB. It is
+  read once the agent's log has caught up, so every call is there. `odnu show ID
+  TURN` prints the same.
 - **What it answers.** The first line that starts with `VERDICT:` gives the verdict
   (Markdown around it is fine, case doesn't matter); the rest are the note's words.
   An answer with no such line is a note with no verdict.
@@ -416,9 +423,10 @@ it keeps what it learns about the code from one review to the next. Start it in 
 Odnu terminal, in the folder the other agents work in, and mark it:
 
 ```sh
-odnu run --bg --name reviewer --cwd ~/code/app -- claude \
+odnu run --bg --name reviewer --cwd ~/code/app -- claude --permission-mode dontAsk \
   --disallowedTools Edit Write NotebookEdit \
   --allowedTools "Bash(odnu show *)" "Bash(odnu note *)"
+odnu attach reviewer      # once: past Claude Code's first questions, then Ctrl-b d
 odnu reviewer reviewer
 ```
 
@@ -438,17 +446,25 @@ waiting: t2 turn 1
 
 - **Free means:** running, no turn open, settled (idle, done or error), and nothing
   typed into it for 2 s, so a task never lands in the middle of yours.
+- **Its tasks come from Odnu.** It says `reviewer` in the sidebar, on the board, in
+  its pane's title and in `odnu ls`. An Enter typed into it waits for a second one,
+  so a task meant for another agent isn't sent to it by mistake (answering its own
+  menu isn't held). The task tells it its own name and id, so it knows its own work
+  when it shows up in another agent's turn.
 - **Its answer is a note.** A note from its terminal on a turn it was given takes that
   turn off its hands. A turn it ends without one gets a note from Odnu saying there
   was no review, and so does a task it hasn't started on after a minute.
 - **It changes nothing.** Its own turns are never reviewed, and one that changes files
   gets a note from Odnu, ⚑ worth a look.
 - **An undone turn leaves the queue.** Asking still reviews one.
-- **Start it narrow.** It needs to read files and run `odnu`, nothing more. The Claude
-  Code flags above take away the tools that edit and let it run `odnu show` and `odnu
-  note` without asking; anything else it tries waits for you in its terminal. What it
-  reads was written by other agents and can carry text aimed at it, so the worst a
-  fooled reviewer can do is write a wrong note.
+- **Start it narrow.** It needs to read files and run `odnu`, nothing more. Taking
+  away Claude Code's tools that edit isn't enough: it can still write through a shell
+  command (one ran `cargo update`). In `dontAsk` mode Claude Code refuses, without
+  asking, every call that would otherwise ask, so the flags above leave it reading
+  files, the shell's read-only commands, `odnu show` and `odnu note`. What it reads
+  was written by other agents and can carry text aimed at it, so the worst a fooled
+  reviewer can do is write a wrong note.
+- **A ✓ doesn't keep a turn.** Keeping or undoing stays yours, in the review queue.
 - **It stays the reviewer** through `odnu server stop`, as long as it runs.
   `odnu reviewer --off` ends that, and so does removing its terminal. What was
   waiting for it is forgotten when the server stops: ask again with `odnu ask`.
@@ -646,7 +662,8 @@ publishes. What they check:
   and `wait --until attention` returns on it. In the TUI it flashes without being
   acked, on the terminal you're on as well as on others, and it is acked once you
   switch to it (also when the TUI starts after it arrived), type into it, or pick
-  it again.
+  it again. A key typed as it arrives leaves it; one typed three seconds later acks
+  it.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,
@@ -746,7 +763,10 @@ publishes. What they check:
   undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
   `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
   one that writes a file gets its turn flagged and is never given that turn; marking
-  another moves the mark, and removing it lets go of what it had.
+  another moves the mark, and removing it lets go of what it had. Each task names the
+  reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
+  and in the TUI an Enter typed into it is held until a second one. `odnu show`
+  gives the turn's notices, who wrote each file and who else was in the checkout.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the
@@ -760,8 +780,9 @@ publishes. What they check:
 - **Turns end to end:** exact files per turn, edits between turns flagged and left
   out, no commits, refs or staged changes left behind. Undo, redo and the conflict
   guard (including the forced path and its backup) are covered, as are overlap flags
-  and the guard against editing under a working agent, turns outside git, the
-  ledger switched off, and keep/undo from the TUI's review queue.
+  and the guard against editing under a working agent (its exact refusal, which names
+  `--force` and what it risks), turns outside git, the ledger switched off, and
+  keep/undo from the TUI's review queue.
 - **What each turn ran:** a stand-in for Claude Code (`examples/fake-claude.py`)
   keeps a session log the way Claude Code does, written a moment late. Each turn
   lists only its own calls: commands that worked and failed, a prompt answered no,

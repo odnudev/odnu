@@ -4202,8 +4202,9 @@ fn reviewer_free(t: &Term, now: u64) -> bool {
 }
 
 /// What Odnu types into the reviewer agent's terminal for one task: one line, so it is
-/// one prompt.
-fn review_task_text(name: &str, label: &str, turns: &[u32]) -> String {
+/// one prompt. `me` is the reviewer, by name and label: it should know its own work
+/// when it shows up in another agent's turn.
+fn review_task_text(name: &str, label: &str, turns: &[u32], me: (&str, &str)) -> String {
     let and = |items: Vec<String>| match items.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
@@ -4227,8 +4228,11 @@ fn review_task_text(name: &str, label: &str, turns: &[u32]) -> String {
             ),
         ),
     };
+    let (my_name, my_label) = me;
     format!(
-        "Odnu asks you to review {name} ({label}) {what}. {read}: what the agent was asked, \
+        "You are {my_name} ({my_label}), the reviewer: a change credited to {my_label}, or \
+         made in its turns, is your own. Odnu asks you to review {name} ({label}) {what}. \
+         {read}: what the agent was asked, \
          what it ran and what it changed. Read other files if you need to, and change \
          nothing. Then answer with {answer}: ok if it does what was asked and you found \
          nothing wrong, look if something deserves a second look before it is kept, \
@@ -4293,7 +4297,8 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
         turns.sort_unstable();
         turns.dedup();
         let t = &core.terms[&term];
-        let text = review_task_text(&t.name, &t.label(), &turns);
+        let me = &core.terms[&r];
+        let text = review_task_text(&t.name, &t.label(), &turns, (&me.name, &me.label()));
         core.review_task = Some(ReviewTask {
             reviewer: r,
             term,
@@ -4432,14 +4437,13 @@ fn review_turn(
                     .map(|t| t.label())
                     .collect()
             };
+            // Another agent working in this checkout: its next snapshot would take the
+            // undo for its own change, and what it is writing could be undone too.
             if !busy.is_empty() && !force {
-                return Err((
-                    code::PARAMS,
-                    format!(
-                        "{} is working in this checkout; wait, or force",
-                        busy.join(", ")
-                    ),
-                ));
+                return Ok(json!({
+                    "applied": false, "restored": [], "deleted": [], "conflicts": [], "skipped": [],
+                    "busy": busy, "turn": info(&lock(shared)),
+                }));
             }
             let repo = ledger::find_repo(&root).ok_or((
                 code::PARAMS,
@@ -5152,15 +5156,17 @@ mod tests {
 
     #[test]
     fn a_review_task_is_one_line_that_names_each_turn() {
-        let one = review_task_text("alpha", "t1", &[3]);
+        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"));
         assert!(one.starts_with(
-            "Odnu asks you to review alpha (t1) turn 3. Read it with `odnu show t1 3`: "
+            "You are rev (t2), the reviewer: a change credited to t2, or made in its turns, \
+             is your own. Odnu asks you to review alpha (t1) turn 3. Read it with \
+             `odnu show t1 3`: "
         ));
         assert!(one.contains(
             "answer with `odnu note t1 3 --verdict ok|look|problem \"what you found\"`: ok if"
         ));
-        let three = review_task_text("alpha", "t1", &[2, 3, 4]);
-        assert!(three.starts_with(
+        let three = review_task_text("alpha", "t1", &[2, 3, 4], ("rev", "t2"));
+        assert!(three.contains(
             "Odnu asks you to review alpha (t1) turns 2, 3 and 4. Read each with \
              `odnu show t1 2`, `odnu show t1 3` and `odnu show t1 4`: "
         ));

@@ -115,7 +115,43 @@ pub fn turn_text(t: &TurnInfo, diff: &str) -> String {
     if let Some(m) = &t.end_msg {
         out.push_str(&format!("\nIt ended saying: {m}\n"));
     }
+    // What Termaxa or another program flagged while it worked: refusals above all.
+    if !t.notices.is_empty() {
+        out.push_str("\n## What was flagged while it worked\n");
+        for n in &t.notices {
+            out.push_str(&format!("- {}\n", n.text()));
+        }
+    }
     out.push_str("\n## What it changed\n");
+    if !t.files.is_empty() {
+        for f in &t.files {
+            let lines = match (f.added, f.removed) {
+                (Some(a), Some(r)) => format!(" +{a} -{r}"),
+                _ => " (binary)".into(),
+            };
+            let by = match f.by.as_slice() {
+                [] => String::new(),
+                by => format!(", written by {}", by.join(" and ")),
+            };
+            out.push_str(&format!("{} {}{lines}{by}\n", f.status, f.path));
+        }
+    }
+    if !t.overlaps.is_empty() {
+        out.push_str(&format!(
+            "Other agents worked in this checkout at the same time ({}): some of these \
+             changes may be theirs.\n",
+            t.overlaps.join(", ")
+        ));
+    }
+    if t.gap {
+        out.push_str(
+            "Files changed between the previous turn and this one too; those changes are \
+             not in this diff.\n",
+        );
+    }
+    if !t.files.is_empty() || !t.overlaps.is_empty() || t.gap {
+        out.push('\n');
+    }
     if diff.len() > MAX_DIFF {
         let mut end = MAX_DIFF;
         while !diff.is_char_boundary(end) {
@@ -365,6 +401,47 @@ mod tests {
         assert!(text.contains("(nothing: the agent started this turn on its own)"));
         assert!(text.ends_with("(the diff goes on: cut here; `odnu diff t1 3` shows all of it)\n"));
         assert!(text.len() < ASK.len() + MAX_DIFF + 400);
+    }
+
+    #[test]
+    fn the_turn_says_what_was_flagged_who_wrote_each_file_and_who_else_was_there() {
+        let t: TurnInfo = serde_json::from_value(serde_json::json!({
+            "terminal": "t2", "name": "worker", "turn": 5, "state": "finished",
+            "input": "fix the tests", "review": "unreviewed", "gap": true,
+            "overlaps": ["t1 turn 1"],
+            "notices": [
+                {"title": "Termaxa", "body": "refused: not here (rm -rf target)", "at_ms": 1},
+                {"title": "", "body": "tests passed", "at_ms": 2},
+            ],
+            "files": [
+                {"path": "src/a.rs", "status": "M", "added": 3, "removed": 1, "by": ["worker"]},
+                {"path": "Cargo.lock", "status": "M", "added": 2, "removed": 2},
+                {"path": "logo.png", "status": "A"},
+            ],
+        }))
+        .unwrap();
+        let text = turn_text(&t, "diff --git a/src/a.rs b/src/a.rs\n");
+        assert!(
+            text.contains(
+                "\n## What was flagged while it worked\n- Termaxa: refused: not here (rm -rf target)\n- tests passed\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "## What it changed\n\
+                 M src/a.rs +3 -1, written by worker\n\
+                 M Cargo.lock +2 -2\n\
+                 A logo.png (binary)\n\
+                 Other agents worked in this checkout at the same time (t1 turn 1): some of \
+                 these changes may be theirs.\n\
+                 Files changed between the previous turn and this one too; those changes are \
+                 not in this diff.\n\
+                 \n\
+                 diff --git a/src/a.rs b/src/a.rs\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

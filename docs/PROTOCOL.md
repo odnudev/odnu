@@ -178,7 +178,7 @@ typed and what it prints instead, and are marked `inferred`:
 |---|---|---|
 | `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
-| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[]` |
+| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[], busy[]` |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
 | `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started, by the reviewer agent if one is marked, else the review command (feature `turns.ask`) |
 | `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer) or `off?` (none); with neither, nothing changes | `reviewer` (`id, name`, or null), `task` (`terminal, turns[], sent_ms`: what it was given and hasn't answered, or null), `waiting[]` (`terminal, turn`, in order) (feature `turns.reviewer`) |
@@ -234,6 +234,12 @@ typed and what it prints instead, and are marked `inferred`:
   other agents, and list them in `left`. A file whose `by` names this turn's agent and
   another is in `shared`: without `force`, nothing is touched and `applied` is
   `false`.
+- While an agent has a turn open in the same checkout, undo and redo touch nothing
+  without `force`: `applied` is `false` and `busy` names those terminals. Its next
+  snapshot would take the undo for its own change, and what it is writing could be
+  undone with the rest. (Before 0.15.0 this was an error.)
+- The reviewer agent's task starts by naming the reviewer itself (`You are NAME
+  (ID), the reviewer`), so it knows its own changes in another agent's turn.
 
 TurnInfo:
 
