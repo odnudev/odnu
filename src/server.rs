@@ -10,11 +10,12 @@ use crate::ledger;
 use crate::paths;
 use crate::proto::{
     self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo,
-    TurnBrief, TurnInfo, code, now_ms,
+    TurnBrief, TurnInfo, WorktreeInfo, code, now_ms,
 };
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
 use crate::term::{Effect, Emulator};
+use crate::worktree;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde::de::DeserializeOwned;
@@ -53,6 +54,23 @@ const STREAK_GAP_MS: u64 = 500;
 /// CLI 0.71 sends no OSC 7501. Matched against the program's name, or a launcher's
 /// first argument (`npx @google/gemini-cli`).
 const INFERRED_AGENTS: &[&str] = &["gemini", "gemini-cli"];
+/// Coding agents by their program's name: one started where another works hears so.
+const AGENTS: &[&str] = &[
+    "claude",
+    "claude-code",
+    "codex",
+    "gemini",
+    "gemini-cli",
+    "aider",
+    "opencode",
+    "amp",
+    "goose",
+    "cursor-agent",
+    "qwen",
+    "crush",
+    "copilot",
+    "pi",
+];
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -673,6 +691,11 @@ struct Term {
     resumable: Option<usize>,
     /// The agent here is the reviewer: other agents' turns go to it (`turns.reviewer`).
     reviewer: bool,
+    /// The worktree Odnu started it in (`terminal.run` with `worktree`).
+    worktree: Option<WorktreeInfo>,
+    /// The root of the checkout it was started in, when known: found as it starts, so
+    /// an agent started beside it hears it works there too. Not saved.
+    checkout: Option<PathBuf>,
 }
 
 impl Term {
@@ -745,6 +768,8 @@ impl Term {
             streak_ms: 0,
             resumable: None,
             reviewer: false,
+            worktree: None,
+            checkout: None,
         }
     }
 
@@ -962,8 +987,18 @@ impl Term {
             restored: self.restored,
             infer_turns: self.infers(),
             reviewer: self.reviewer,
+            worktree: self.worktree.clone(),
             brief: self.brief(),
         }
+    }
+
+    /// It works in the checkout whose root is `root`: started there, or its turns were.
+    fn in_checkout(&self, root: &Path) -> bool {
+        let started = match &self.checkout {
+            Some(c) => c == root,
+            None => self.spec.cwd.starts_with(root),
+        };
+        started || self.turns.iter().any(|t| t.repo.as_deref() == Some(root))
     }
 
     /// The turn a board shows: the open one, else the latest waiting for review, else
@@ -1699,6 +1734,9 @@ struct RunParams {
     rows: Option<u16>,
     cols: Option<u16>,
     parent: Option<String>,
+    /// Start it in a git worktree of its own, beside its repository: this name, or
+    /// the terminal's when empty.
+    worktree: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1913,7 +1951,7 @@ async fn dispatch(
             shutdown.notify_one();
             return None;
         }
-        "terminal.run" => run(shared, p),
+        "terminal.run" => run(shared, p).await,
         "wrap.open" => wrap_open(shared, conn, p),
         "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit"
         | "wrap.pause" => {
@@ -2306,10 +2344,20 @@ async fn dispatch(
 }
 
 /// Whether a program is an agent known to report nothing, so its turns are inferred
-/// unless told otherwise. Looks at its name, past a launcher (`env`, `npx`, `node`
-/// and the like) with its options and variables, and drops an npm scope, a version
-/// and a `.js`: `npx -y @google/gemini-cli@latest` is `gemini-cli`.
+/// unless told otherwise.
 fn infers_by_default(argv: &[String]) -> bool {
+    program_name(argv).is_some_and(|name| INFERRED_AGENTS.contains(&name))
+}
+
+/// Whether a program is a coding agent Odnu knows by name.
+fn is_agent(argv: &[String]) -> bool {
+    program_name(argv).is_some_and(|name| AGENTS.contains(&name))
+}
+
+/// A program's name, past a launcher (`env`, `npx`, `node` and the like) with its
+/// options and variables, without an npm scope, a version and a `.js`:
+/// `npx -y @google/gemini-cli@latest` is `gemini-cli`.
+fn program_name(argv: &[String]) -> Option<&str> {
     const LAUNCHERS: &[&str] = &["env", "npx", "bunx", "pnpx", "node", "bun"];
     let mut launcher: Option<&str> = None;
     for arg in argv {
@@ -2329,13 +2377,72 @@ fn infers_by_default(argv: &[String]) -> bool {
             launcher = Some(l);
             continue;
         }
-        return INFERRED_AGENTS.contains(&name);
+        return Some(name);
     }
-    false
+    None
 }
 
-fn run(shared: &Shared, p: Value) -> Reply {
-    let q: RunParams = params(p)?;
+/// A new terminal's name before it has one: the one asked for, else its program's.
+fn base_name(name: Option<&str>, argv: &[String]) -> String {
+    name.map(str::to_string).unwrap_or_else(|| {
+        argv.first()
+            .and_then(|a| Path::new(a).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "term".into())
+    })
+}
+
+/// Start a program in a new terminal. Its worktree, when it asks for one, is made (or
+/// found) first, and the checkout it starts in is found, both without the lock: git
+/// can take its time.
+async fn run(shared: &Shared, p: Value) -> Reply {
+    let mut q: RunParams = params(p)?;
+    let asked = q.worktree.take();
+    let cwd = q
+        .cwd
+        .as_deref()
+        .map(paths::expand)
+        .unwrap_or_else(paths::home);
+    if !cwd.is_dir() {
+        return Err((
+            code::PARAMS,
+            format!("cwd {} is not a directory", cwd.display()),
+        ));
+    }
+    let name = match asked.as_deref().map(str::trim) {
+        None => None,
+        Some("") => {
+            // The name the terminal is about to get.
+            let core = lock(shared);
+            let argv = match q.argv.is_empty() {
+                true => match &q.env {
+                    Some(m) => core.default_shell(&m.clone().into_iter().collect::<Vec<_>>()),
+                    None => core.default_shell(&core.login_env),
+                },
+                false => q.argv.clone(),
+            };
+            Some(core.unique_name(&base_name(q.name.as_deref(), &argv)))
+        }
+        Some(n) => Some(n.to_string()),
+    };
+    // Only an agent's checkout is looked for: a shell needs no word about who else is there.
+    let agent = is_agent(&q.argv);
+    let found = tokio::task::spawn_blocking(move || match name {
+        Some(n) => worktree::ensure(&cwd, &worktree::name_for(&n)).map(|m| (Some(m), None)),
+        None => Ok((None, agent.then(|| worktree::checkout_of(&cwd)).flatten())),
+    })
+    .await
+    .map_err(|e| (code::SPAWN, e.to_string()))?;
+    let (made, checkout) = found.map_err(|e| (code::PARAMS, format!("worktree: {e}")))?;
+    start(shared, q, made, checkout)
+}
+
+fn start(
+    shared: &Shared,
+    q: RunParams,
+    made: Option<worktree::Made>,
+    checkout: Option<PathBuf>,
+) -> Reply {
     let mut core = lock(shared);
     if core.stopping {
         return Err((code::STOPPING, "the server is stopping".into()));
@@ -2349,11 +2456,14 @@ fn run(shared: &Shared, p: Value) -> Reply {
     } else {
         q.argv
     };
-    let cwd = q
-        .cwd
-        .as_deref()
-        .map(paths::expand)
-        .unwrap_or_else(paths::home);
+    let cwd = match &made {
+        Some(m) => m.cwd.clone(),
+        None => q
+            .cwd
+            .as_deref()
+            .map(paths::expand)
+            .unwrap_or_else(paths::home),
+    };
     if !cwd.is_dir() {
         return Err((
             code::PARAMS,
@@ -2371,14 +2481,25 @@ fn run(shared: &Shared, p: Value) -> Reply {
     let cols = q.cols.unwrap_or(80).clamp(2, 1000);
     let id = core.next_id;
     core.next_id += 1;
-    let base = q.name.clone().unwrap_or_else(|| {
-        std::path::Path::new(&argv[0])
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "term".into())
-    });
-    let name = core.unique_name(&base);
+    let name = core.unique_name(&base_name(q.name.as_deref(), &argv));
     let infer_turns = q.infer_turns.unwrap_or_else(|| infers_by_default(&argv));
+    let checkout = made.as_ref().map(|m| m.root.clone()).or(checkout);
+    // Other agents working where an agent starts: what one changes shows in the
+    // other's turns. A shell, a dev server or an editor beside it doesn't count.
+    let shared_with: Vec<String> = match (&checkout, is_agent(&argv)) {
+        (Some(root), true) => core
+            .terms
+            .values()
+            .filter(|o| {
+                !o.restored
+                    && matches!(o.life, Life::Running { .. } | Life::Waiting { .. })
+                    && (o.status.reported || !o.turns.is_empty() || is_agent(&o.spec.argv))
+                    && o.in_checkout(root)
+            })
+            .map(|o| format!("{} {}", o.name, o.label()))
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut t = Term::new(
         id,
         name,
@@ -2390,11 +2511,29 @@ fn run(shared: &Shared, p: Value) -> Reply {
         q.ledger.unwrap_or(true),
     );
     t.infer_turns = infer_turns;
+    t.worktree = made.as_ref().map(|m| WorktreeInfo {
+        path: m.root.display().to_string(),
+        branch: m.branch.clone(),
+    });
+    t.checkout = checkout;
     core.terms.insert(id, t);
     match spawn_term(shared, &mut core, id) {
         Ok(()) => {
             core.emit(id, "created", vec![]);
-            Ok(json!(core.terms[&id].info()))
+            let mut v = json!(core.terms[&id].info());
+            if let Some(m) = &made {
+                let w = &mut v["worktree"];
+                w["repo"] = json!(m.repo.display().to_string());
+                w["created"] = json!(m.created);
+                if m.created {
+                    w["from"] = json!(m.from);
+                    w["dirty"] = json!(m.dirty);
+                }
+            }
+            if !shared_with.is_empty() {
+                v["shares_checkout_with"] = json!(shared_with);
+            }
+            Ok(v)
         }
         Err(e) => {
             core.terms.remove(&id);
@@ -4680,6 +4819,8 @@ struct Placed {
     env: Option<Vec<(String, String)>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reviewer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<WorktreeInfo>,
 }
 
 /// What a terminal takes to the next server besides its program: its screen, status
@@ -4761,6 +4902,7 @@ impl Core {
                     holder: t.holder.clone(),
                     env: (saved_env && !t.wrapped).then(|| t.spec.env.clone()),
                     reviewer: t.reviewer,
+                    worktree: t.worktree.clone(),
                 }
             })
             .collect();
@@ -4860,6 +5002,8 @@ fn adopt(shared: &Shared) -> Vec<(u64, hold::Held)> {
         );
         t.infer_turns = p.infer_turns;
         t.reviewer = p.reviewer;
+        t.worktree = p.worktree.clone();
+        t.checkout = p.worktree.as_ref().map(|w| PathBuf::from(&w.path));
         t.session = p.session.clone();
         t.created_ms = p.created_ms;
         t.wrapped = p.wrapped;
@@ -5013,11 +5157,11 @@ fn start_services(shared: &Shared) {
         env.extend(svc.env.clone());
         let mut labels = svc.labels.clone();
         labels.insert("role".into(), "service".into());
-        let params = json!({
+        let p = json!({
             "argv": svc.argv, "cwd": svc.cwd.clone().unwrap_or_else(|| "~".into()), "env": env,
             "name": svc.name, "labels": labels, "restart": svc.restart.as_str(),
         });
-        match run(shared, params) {
+        match params::<RunParams>(p).and_then(|q| start(shared, q, None, None)) {
             Ok(_) => eprintln!("service {:?} started", svc.name),
             Err((_, e)) => eprintln!("service {:?} failed to start: {e}", svc.name),
         }
@@ -5309,8 +5453,8 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 mod tests {
     use super::{
         INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord, capture_input,
-        clean_input, credit, infers_by_default, merged, own_output, quiet_close, review_task_text,
-        typed,
+        clean_input, credit, infers_by_default, is_agent, merged, own_output, quiet_close,
+        review_task_text, typed,
     };
     use crate::ledger::FileChange;
 
@@ -5606,6 +5750,33 @@ mod tests {
             &["vim", "gemini"],
         ] {
             assert!(!infers_by_default(&argv(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_is_known_by_its_name_and_a_shell_or_a_dev_server_is_not() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for yes in [
+            &["claude"][..],
+            &["/home/me/.local/bin/claude", "--resume"],
+            &["npx", "-y", "@anthropic-ai/claude-code@latest"],
+            &["codex"],
+            &["env", "OPENAI_API_KEY=x", "codex"],
+            &["gemini"],
+            &["aider", "--model", "x"],
+        ] {
+            assert!(is_agent(&argv(yes)), "{yes:?}");
+        }
+        for no in [
+            &[][..],
+            &["bash", "-l"],
+            &["-zsh"],
+            &["npm", "run", "dev"],
+            &["cargo", "watch"],
+            &["vim", "claude"],
+            &["sh", "fake-agent.sh"],
+        ] {
+            assert!(!is_agent(&argv(no)), "{no:?}");
         }
     }
 

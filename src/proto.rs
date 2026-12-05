@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "turns.note",
     "turns.ask",
     "turns.reviewer",
+    "worktrees",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -50,7 +51,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "terminal.run",
-        "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols).",
+        "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols, worktree).",
     ),
     (
         "terminal.list",
@@ -358,10 +359,21 @@ pub struct TerminalInfo {
     /// The agent here is the reviewer (`turns.reviewer`): other agents' turns go to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewer: bool,
+    /// It was started in a git worktree of its own (`terminal.run` with `worktree`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeInfo>,
     /// The turn a board shows for this terminal: the open one, else the latest that
     /// waits for review, else the latest. None before its first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<TurnBrief>,
+}
+
+/// A worktree Odnu made for a terminal, or found from an earlier run: beside its
+/// repository, as `REPO.worktrees/NAME`, on the branch `odnu/NAME`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub branch: String,
 }
 
 /// A turn in a few words, for a board: its prompt's first line and how far it got.

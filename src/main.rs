@@ -11,6 +11,7 @@ mod status;
 mod supervise;
 mod term;
 mod tui;
+mod worktree;
 mod wrap;
 
 use clap::{Parser, Subcommand};
@@ -61,6 +62,12 @@ pub enum Cmd {
         /// Gemini CLI.
         #[arg(long)]
         infer_turns: bool,
+        /// Start it in a git worktree of its own, beside the repository:
+        /// REPO.worktrees/NAME, on the branch odnu/NAME, made from the commit checked
+        /// out, or found from an earlier run. NAME is the terminal's name unless given
+        /// as --worktree=NAME.
+        #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        worktree: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
