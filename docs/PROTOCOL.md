@@ -329,6 +329,7 @@ TurnInfo:
 | `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
 | `notes[]` | `by, verdict?, text, at_ms`: what reviews found, oldest first (`turns.note`); absent when there are none |
 | `reviewing` | `true` while the review command or the reviewer agent is asked about it or reviewing it (`turns.ask`, `turns.reviewer`); absent otherwise |
+| `termaxa` | what Termaxa did with the agent's commands and writes, as TermaxaInfo (below); absent unless Termaxa judged some (feature `turns.termaxa`) |
 
 RanInfo:
 
@@ -351,6 +352,25 @@ are read when it ends, and again 2 s later, since Claude Code writes its log a m
 after the fact. A turn event (`turns`) follows when they change. The log's format is
 Claude Code's own and undocumented: if it changes, `ran` is empty and nothing else is
 affected.
+
+TermaxaInfo:
+
+| field | meaning |
+|---|---|
+| `mode` | how Termaxa judged them: `watch` (a project with no policy, by its built-in starter), `observe` or `enforce` |
+| `judged` | the agent's commands and writes it judged in the turn |
+| `calls[]` | each verdict that wasn't a plain allow, in order, at most 50: `at_ms, command, decision` (`deny`, `ask`, or `allow` for an allowed command it copied files for first), `enforced` (`false`: what enforcement would have done; the command ran), `floor` (held by its floor), `reason?`, `copied?` (what it copied aside first, `PATH — N files`), `backup?` (that copy's name), `ran?` (for an ask put to the person: whether the command then ran). Text on one line, at most 1,000 characters for a command and 300 for the rest |
+| `more` | verdicts past the 50: counted, not listed; absent when none |
+
+Termaxa's verdicts come from its own record. For a Claude Code turn whose calls
+include a command or a write, once the turn has ended, the server runs
+`termaxa log --json -n 2000` from the program's PATH, with the program's environment,
+in the turn's repository, and keeps the lines of the terminal's Claude Code session
+(the session its log is named for) from after the turn before ended to the turn's
+end: `hook` lines are verdicts, and `post` lines say what then ran. It reads them with
+the session log, so again 2 s later; a later read that sees less keeps what was read
+before. Without `termaxa` on that PATH, or when it doesn't answer within 3 s, a turn
+has no `termaxa`.
 
 `terminal.run` takes `ledger: false` to switch turns off for a terminal.
 

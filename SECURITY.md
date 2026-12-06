@@ -41,7 +41,11 @@ Termaxa, and from then on Odnu runs `termaxa --version` from the session's PATH 
 each Claude Code session it starts, and passes it Termaxa's hooks with `--settings`.
 Those hooks refuse every shell command and file write when they can't run, which is
 why Odnu adds them only with a `termaxa` it has just found new enough. Whatever is
-first on that PATH named `termaxa` is what the hooks run.
+first on that PATH named `termaxa` is what the hooks run. Watched by Odnu's hooks or
+not, when a Claude Code turn that ran a command or wrote a file ends, Odnu runs
+`termaxa log --json` from that program's PATH, with its environment, in the turn's
+repository, to show Termaxa's verdicts on the turn: the same `termaxa` it would find,
+and only reading Termaxa's record.
 
 **The ledger is a record, not an audit log.** It is an ordinary git ref,
 `refs/odnu/ledger`, that anything with access to the repository can change, and
@@ -68,7 +72,8 @@ and undo work, not to prove what happened.
 - **Termaxa.** The answer to Odnu's question is kept in `termaxa.json` in the state
   folder, and the hooks Odnu passes Claude Code in `termaxa/claude-settings.json`
   there, written again before each session that gets them. Termaxa keeps its own
-  record under `~/.termaxa`.
+  record under `~/.termaxa`; the verdicts Odnu shows on a turn are saved with it in
+  the ledger, commands and reasons as Termaxa wrote them.
 - **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
   each shows, in a file only you can read in the same state folder.
 - **What programs print** goes through Odnu's terminal emulator. A status report that

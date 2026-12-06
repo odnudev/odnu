@@ -14,6 +14,11 @@ In a task that mentions "deny" it asks before each command, and logs the refusal
 unless the answer is y. A task that mentions "subagent" also hands `ls` to a
 subagent, which keeps a log of its own.
 
+With FAKE_TERMAXA_RECORD set, a stand-in for Termaxa's hook, watching, judges each
+call first and writes its verdict to that file, as `termaxa log --json` prints them:
+it refuses a command that writes .claude/settings (its floor), would refuse `rm -rf`
+(copied first) and `--force`, would ask about `chmod 777`, and allows the rest.
+
 Try:  CLAUDE_CONFIG_DIR=/tmp/cc odnu run -- python3 examples/fake-claude.py
 """
 
@@ -42,8 +47,59 @@ DENIED = (
     "you are doing and wait for the user to tell you how to proceed."
 )
 
+RECORD = os.environ.get("FAKE_TERMAXA_RECORD")
+
 pending = []  # (due, path, line), written in order once due
 lock = threading.Lock()
+
+
+def record(entry):
+    """A line of the stand-in Termaxa's record, written at once, as its hook writes."""
+    if not RECORD:
+        return
+    entry = dict({"ts_ms": int(time.time() * 1000), "session": SESSION, "cwd": CWD,
+                  "actor": "claude-code"}, **entry)
+    with open(RECORD, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def judge(command, tid):
+    """The stand-in Termaxa's verdict on a call, watching. Returns its refusal, if any."""
+    if not RECORD:
+        return None
+    entry = {"source": "hook", "command": command, "mode": "watch", "floor": False}
+    if tid:
+        entry["call_id"] = tid
+    refusal = None
+    if ".claude/settings" in command:
+        reason = "Agent hook configuration is off limits — editing it unhooks the gate."
+        entry.update(decision="deny", reason=reason, enforced=True, floor=True, coverage="floor")
+        refusal = f"PreToolUse:Bash hook error: [termaxa] {reason}"
+    elif "rm -rf " in command:
+        target = command.split("rm -rf ", 1)[1].split()[0]
+        full = os.path.join(CWD, target)
+        files = sum(len(fs) for _, _, fs in os.walk(full))
+        entry.update(decision="deny", reason="matched rule `*rm -rf*`", enforced=False,
+                     coverage="insured", backup=f"b-{int(time.time() * 1000)}",
+                     preview=f"{full} — {files} files")
+    elif "--force" in command:
+        entry.update(decision="deny", reason="matched rule `git push*--force*`",
+                     enforced=False, coverage="known-uninsured")
+    elif "chmod 777" in command:
+        entry.update(decision="ask", reason="matched rule `chmod 777*`", enforced=False,
+                     coverage="known-uninsured")
+    else:
+        entry.update(decision="allow", reason="matched rule `*`", enforced=True)
+    record(entry)
+    return refusal
+
+
+def receipt(command, tid):
+    entry = {"source": "post", "command": command, "decision": "executed", "approved": True,
+             "reason": "post-execution receipt"}
+    if tid:
+        entry["call_id"] = tid
+    record(entry)
 
 
 def flush(now):
@@ -94,6 +150,11 @@ def result(path, tid, text, error=False, sidechain=False):
 
 def bash(path, command, ask=False, sidechain=False):
     tid = use(path, "Bash", {"command": command, "description": "Run it"}, sidechain)
+    refusal = judge(command, tid)
+    if refusal:
+        result(path, tid, refusal, error=True, sidechain=sidechain)
+        print("Refused.")
+        return
     if ask:
         status("blocked", f"Bash: {command}", "permission")
         sys.stdout.write(f"Run `{command}`? [y/N] ")
@@ -105,6 +166,7 @@ def bash(path, command, ask=False, sidechain=False):
             return
         status("working", f"Running {command}")
     p = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+    receipt(command, tid)
     if p.returncode == 0:
         result(path, tid, p.stdout.strip() or "(Bash completed with no output)", sidechain=sidechain)
     else:
@@ -114,11 +176,14 @@ def bash(path, command, ask=False, sidechain=False):
 def write(path, file, text):
     full = os.path.join(CWD, file)
     tid = use(path, "Write", {"file_path": full, "content": text + "\n"})
+    # Termaxa's record has no call id for a write.
+    judge(f"Write {full}", None)
     existed = os.path.exists(full)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w") as f:
         f.write(text + "\n")
     done = "The file %s has been updated successfully." if existed else "File created successfully at: %s"
+    receipt(f"Write {full}", None)
     result(path, tid, done % full)
 
 
@@ -146,6 +211,9 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
     threading.Thread(target=writer, daemon=True).start()
+    # Another session's verdict in the same project: not this one's.
+    record({"source": "hook", "command": "rm -rf elsewhere", "decision": "deny",
+            "enforced": True, "session": "another-session", "reason": "theirs"})
     try:
         print("fake-claude ready. Type a task.")
         status("idle", "Ready")

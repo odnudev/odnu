@@ -328,9 +328,10 @@ struct ReviewView {
     /// The first turn in the list's window, so it stays put while the selection moves
     /// inside it.
     first: usize,
-    /// Which (terminal, turn) `lines` shows, how many notes it had then, and whether
-    /// it was being reviewed: a new note, or a review starting, draws it again.
-    shown: Option<(String, u32, usize, bool)>,
+    /// Which (terminal, turn) `lines` shows, how many notes it had then, whether it
+    /// was being reviewed, how many calls it listed and how many Termaxa had judged:
+    /// a new note, a review starting, or calls and verdicts read later draw it again.
+    shown: Option<(String, u32, usize, bool, usize, Option<u32>)>,
     lines: Vec<String>,
     scroll: usize,
 }
@@ -2366,7 +2367,15 @@ impl Ui {
             }
             return Ok(());
         };
-        let key = (t.terminal.clone(), t.turn, t.notes.len(), t.reviewing);
+        // Drawn again when what it ran, or Termaxa's verdicts, come in later.
+        let key = (
+            t.terminal.clone(),
+            t.turn,
+            t.notes.len(),
+            t.reviewing,
+            t.ran.len(),
+            t.termaxa.as_ref().map(|g| g.judged),
+        );
         if r.shown.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -2421,6 +2430,10 @@ impl Ui {
                     lines.push(format!("    → {e}"));
                 }
             }
+        }
+        // What Termaxa did with those calls, and what enforcement would have done.
+        if let Some(g) = &t.termaxa {
+            lines.extend(g.lines());
         }
         for line in t.shared_lines() {
             lines.push(format!("⚠ {line}"));

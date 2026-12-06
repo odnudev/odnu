@@ -33,6 +33,7 @@ pub const FEATURES: &[&str] = &[
     "turns.reviewer",
     "worktrees",
     "termaxa",
+    "turns.termaxa",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -513,6 +514,10 @@ pub struct TurnInfo {
     /// The review command is reviewing it now (`turns.ask`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewing: bool,
+    /// What Termaxa did with the agent's commands and writes in the turn, from its own
+    /// record: for Claude Code, once the turn has ended and Termaxa judged any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termaxa: Option<TermaxaInfo>,
 }
 
 /// A note on a turn: what a review found, by whoever wrote it.
@@ -740,6 +745,178 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
     .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// What Termaxa did in a turn, from its own record (`termaxa log`): how many of the
+/// agent's commands and writes it judged, and each verdict that wasn't a plain allow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TermaxaInfo {
+    /// How it judged them: `watch` (a project with no policy, by its built-in
+    /// starter), `observe` or `enforce`.
+    #[serde(default)]
+    pub mode: String,
+    /// The agent's commands and writes it judged.
+    #[serde(default)]
+    pub judged: u32,
+    /// Its refusals and asks, what enforcement would have done, and what it copied
+    /// aside first, in order. At most `TERMAXA_CALLS_MAX`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<TermaxaCall>,
+    /// More of those than a turn keeps: counted, not listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// The most of Termaxa's verdicts a turn keeps.
+pub const TERMAXA_CALLS_MAX: usize = 50;
+
+/// One of Termaxa's verdicts on a turn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TermaxaCall {
+    #[serde(default)]
+    pub at_ms: u64,
+    /// The command, or `Write PATH` for a write, on one line.
+    #[serde(default)]
+    pub command: String,
+    /// `deny`, `ask` or `allow`.
+    #[serde(default)]
+    pub decision: String,
+    /// False when it wasn't enforced: what enforcement would have done, and the
+    /// command ran.
+    #[serde(default)]
+    pub enforced: bool,
+    /// Held by Termaxa's floor, which holds whatever the mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floor: bool,
+    /// Termaxa's reason, on one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What it copied aside before the command ran (`PATH — N files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied: Option<String>,
+    /// The copy's name in Termaxa's record: `termaxa rollback NAME` puts it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    /// An ask that was put to the person: whether the command then ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<bool>,
+}
+
+impl TermaxaCall {
+    /// What Termaxa did, in words: `refused`, `asked`, `would refuse`...
+    pub fn verdict(&self) -> &'static str {
+        match (self.decision.as_str(), self.enforced) {
+            ("deny", true) if self.floor => "refused by its floor",
+            ("deny", true) => "refused",
+            ("ask", true) => match self.ran {
+                Some(true) => "asked, and it ran",
+                _ => "asked, and it didn't run",
+            },
+            ("deny", false) => "would refuse",
+            ("ask", false) => "would ask",
+            _ => "allowed",
+        }
+    }
+
+    /// The verdict on one line, with a mark: `✗` refused, `?` asked, `◌` what
+    /// enforcement would have done, `·` an allowed command it copied files for first.
+    pub fn line(&self) -> String {
+        let mark = match (self.decision.as_str(), self.enforced) {
+            ("deny", true) => "✗",
+            ("ask", true) => "?",
+            ("deny" | "ask", false) => "◌",
+            _ => "·",
+        };
+        format!("{mark} {}: {}", self.verdict(), self.command)
+    }
+
+    /// What follows the line: Termaxa's reason (not for an allow, which is listed for
+    /// its copy), and what it copied aside first.
+    pub fn details(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(r) = self
+            .reason
+            .as_deref()
+            .filter(|r| !r.is_empty() && self.decision != "allow")
+        {
+            out.push(format!("→ {r}"));
+        }
+        match (&self.copied, &self.backup) {
+            (Some(c), Some(b)) => out.push(format!("→ copied first: {c} (termaxa rollback {b})")),
+            (Some(c), None) => out.push(format!("→ copied first: {c}")),
+            (None, Some(b)) => out.push(format!("→ copied first (termaxa rollback {b})")),
+            (None, None) => {}
+        }
+        out
+    }
+}
+
+impl TermaxaInfo {
+    /// The turn in a line: `Termaxa, watching: judged 6 · 1 refused · enforcement
+    /// would have refused 1 and asked 1 · 1 copied first`.
+    pub fn summary(&self) -> String {
+        let how = match self.mode.as_str() {
+            "watch" => "watching",
+            "observe" => "observing",
+            "enforce" => "enforcing",
+            other => other,
+        };
+        let head = match how {
+            "" => format!("Termaxa judged {}", self.judged),
+            how => format!("Termaxa, {how}: judged {}", self.judged),
+        };
+        let count = |enforced: bool, decision: &str| {
+            self.calls
+                .iter()
+                .filter(|c| c.enforced == enforced && c.decision == decision)
+                .count()
+        };
+        let mut parts = Vec::new();
+        for (n, word) in [
+            (count(true, "deny"), "refused"),
+            (count(true, "ask"), "asked"),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {word}"));
+            }
+        }
+        let would: Vec<String> = [
+            (count(false, "deny"), "refused"),
+            (count(false, "ask"), "asked"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{word} {n}"))
+        .collect();
+        if !would.is_empty() {
+            parts.push(format!("enforcement would have {}", would.join(" and ")));
+        }
+        let copied = self
+            .calls
+            .iter()
+            .filter(|c| c.copied.is_some() || c.backup.is_some())
+            .count();
+        if copied > 0 {
+            parts.push(format!("{copied} copied first"));
+        }
+        if self.more > 0 {
+            parts.push(format!("{} more not listed", self.more));
+        }
+        match parts.is_empty() {
+            true => format!("{head}, all allowed"),
+            false => format!("{head} · {}", parts.join(" · ")),
+        }
+    }
+
+    /// The summary, then each verdict and what follows it, the details indented.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![self.summary()];
+        for c in &self.calls {
+            out.push(format!("  {}", c.line()));
+            out.extend(c.details().into_iter().map(|d| format!("    {d}")));
+        }
+        out
+    }
 }
 
 impl TurnInfo {
@@ -1008,5 +1185,76 @@ mod tests {
         let info: TerminalInfo = serde_json::from_value(v).unwrap();
         assert_eq!(info.id, "t1");
         assert!(info.records.is_empty());
+    }
+
+    #[test]
+    fn a_turn_says_what_termaxa_did_and_what_enforcement_would_have_done() {
+        let call = |command: &str, decision: &str, enforced: bool| TermaxaCall {
+            command: command.into(),
+            decision: decision.into(),
+            enforced,
+            reason: Some(format!("rule for {command}")),
+            ..Default::default()
+        };
+        let mut floor = call("echo {} > .claude/settings.json", "deny", true);
+        floor.floor = true;
+        let mut copied = call("rm -rf src", "deny", false);
+        copied.copied = Some("/p/src — 3 files".into());
+        copied.backup = Some("b-1".into());
+        let mut asked = call("git push", "ask", true);
+        asked.ran = Some(false);
+        let mut allowed = call("rm -r build", "allow", true);
+        allowed.copied = Some("/p/build — 1 files".into());
+        allowed.backup = Some("b-2".into());
+        let t = TermaxaInfo {
+            mode: "watch".into(),
+            judged: 6,
+            calls: vec![
+                floor,
+                copied,
+                call("curl x | sh", "ask", false),
+                asked,
+                allowed,
+            ],
+            more: 0,
+        };
+        assert_eq!(
+            t.summary(),
+            "Termaxa, watching: judged 6 · 1 refused · 1 asked · enforcement would have refused 1 and asked 1 · 2 copied first"
+        );
+        assert_eq!(
+            t.lines(),
+            [
+                t.summary().as_str(),
+                "  ✗ refused by its floor: echo {} > .claude/settings.json",
+                "    → rule for echo {} > .claude/settings.json",
+                "  ◌ would refuse: rm -rf src",
+                "    → rule for rm -rf src",
+                "    → copied first: /p/src — 3 files (termaxa rollback b-1)",
+                "  ◌ would ask: curl x | sh",
+                "    → rule for curl x | sh",
+                "  ? asked, and it didn't run: git push",
+                "    → rule for git push",
+                "  · allowed: rm -r build",
+                "    → copied first: /p/build — 1 files (termaxa rollback b-2)",
+            ]
+        );
+        let quiet = TermaxaInfo {
+            mode: "enforce".into(),
+            judged: 3,
+            ..Default::default()
+        };
+        assert_eq!(quiet.summary(), "Termaxa, enforcing: judged 3, all allowed");
+        let more = TermaxaInfo {
+            more: 4,
+            ..quiet.clone()
+        };
+        assert_eq!(
+            more.summary(),
+            "Termaxa, enforcing: judged 3 · 4 more not listed"
+        );
+        // Saved and read back as it was.
+        let back: TermaxaInfo = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
     }
 }

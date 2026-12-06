@@ -9,8 +9,8 @@ use crate::hold;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
-    self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TerminalInfo,
-    TurnBrief, TurnInfo, WorktreeInfo, code, now_ms,
+    self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TermaxaInfo,
+    TerminalInfo, TurnBrief, TurnInfo, WorktreeInfo, code, now_ms,
 };
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
@@ -178,6 +178,9 @@ struct Turn {
     /// Its agent's log is read again once it has caught up (LOG_SETTLE); a review
     /// waits for that, to see every call. Not saved.
     rereading: bool,
+    /// What Termaxa did with the agent's commands and writes, from its record, read
+    /// with the agent's log.
+    termaxa: Option<TermaxaInfo>,
 }
 
 impl Turn {
@@ -209,6 +212,7 @@ impl Turn {
             notes: Vec::new(),
             reviewing: false,
             rereading: false,
+            termaxa: None,
         }
     }
 
@@ -247,6 +251,7 @@ impl Turn {
             inferred: self.inferred,
             notes: self.notes.clone(),
             reviewing: self.reviewing,
+            termaxa: self.termaxa.clone(),
         }
     }
 }
@@ -3352,6 +3357,8 @@ struct TurnRecord {
     inferred: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<NoteInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    termaxa: Option<TermaxaInfo>,
     /// Fields this version doesn't know, written by a newer one: kept as they are
     /// when another run's records are saved again.
     #[serde(flatten)]
@@ -3393,6 +3400,7 @@ impl TurnRecord {
             log: tr.log.clone(),
             inferred: tr.inferred,
             notes: tr.notes.clone(),
+            termaxa: tr.termaxa.clone(),
             extra: serde_json::Map::new(),
         }
     }
@@ -3431,6 +3439,7 @@ impl TurnRecord {
             notes: self.notes.clone(),
             reviewing: false,
             rereading: false,
+            termaxa: self.termaxa.clone(),
         }
     }
 
@@ -3845,11 +3854,12 @@ fn who_wrote(
     who
 }
 
-/// Read a finished turn's calls again, and who wrote its files. Returns its repository
-/// when either changed, so its saved ledger can be saved again.
+/// Read a finished turn's calls again, who wrote its files, and what Termaxa did with
+/// them. Returns its repository when any of it changed, so its saved ledger can be
+/// saved again.
 fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> Option<PathBuf> {
     let i = (turn as usize).checked_sub(1)?;
-    let (log, (from, start, end), root, name, others, snapped) = {
+    let (log, (from, start, end), root, name, others, snapped, env, cwd) = {
         let core = lock(shared);
         let t = core.terms.get(&term)?;
         let tr = t.turns.get(i).filter(|tr| tr.ended_ms.is_some())?;
@@ -3859,6 +3869,12 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
             None => Vec::new(),
         };
         let snapped = tr.snapped_ms.unwrap_or(window.2);
+        // The program's environment says where its `termaxa` and Termaxa's record are;
+        // a wrapped program's isn't kept, and the login one stands in.
+        let env = match t.spec.env.is_empty() {
+            true => core.login_env.clone(),
+            false => t.spec.env.clone(),
+        };
         (
             tr.log.clone(),
             window,
@@ -3866,6 +3882,8 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
             t.name.clone(),
             others,
             snapped,
+            env,
+            t.spec.cwd.clone(),
         )
     };
     if log.is_none() && others.is_empty() {
@@ -3874,6 +3892,12 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
     let mine = log
         .as_ref()
         .map(|l| logs.ran(l, from, start, end, root.as_deref()));
+    let gate = match (&log, &mine) {
+        (Some(l), Some((calls, _))) => {
+            termaxa_for(l, calls, &env, root.as_deref().unwrap_or(&cwd), (from, end))
+        }
+        _ => None,
+    };
     let who = match &root {
         Some(r) => who_wrote(
             logs,
@@ -3893,15 +3917,43 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
             credit(&mut files, &who);
         }
         let (calls, more) = mine.unwrap_or_else(|| (tr.ran.clone(), tr.ran_more));
-        if tr.ran == calls && tr.ran_more == more && tr.files == files {
+        // Termaxa's record only grows for a turn that has ended: a read that saw less
+        // of it (or nothing: termaxa gone, too slow) keeps what was read before.
+        let gate = match (gate, tr.termaxa.clone()) {
+            (Some(new), Some(old)) if new.judged < old.judged => Some(old),
+            (Some(new), _) => Some(new),
+            (None, old) => old,
+        };
+        if tr.ran == calls && tr.ran_more == more && tr.files == files && tr.termaxa == gate {
             return None;
         }
         tr.ran = calls;
         tr.ran_more = more;
         tr.files = files;
+        tr.termaxa = gate;
     }
     core.emit(term, "updated", vec!["turns"]);
     root
+}
+
+/// What Termaxa did with a turn's calls between `from` and `to`, from its record: for
+/// a Claude Code session (its log is named for it) that made calls Termaxa judges,
+/// when `termaxa` is on the program's PATH. Termaxa is asked in `dir`, the project.
+fn termaxa_for(
+    log: &Path,
+    calls: &[RanInfo],
+    env: &[(String, String)],
+    dir: &Path,
+    (from, to): (u64, u64),
+) -> Option<TermaxaInfo> {
+    let judged = |tool: &str| matches!(tool, "Bash" | "PowerShell") || EDIT_TOOLS.contains(&tool);
+    if !calls.iter().any(|c| judged(&c.tool)) {
+        return None;
+    }
+    let session = log.file_stem()?.to_str()?;
+    let bin = termaxa::which("termaxa", env)?;
+    let text = termaxa::record_lines(&bin, env, dir, Duration::from_secs(3))?;
+    termaxa::turn_from_record(&text, session, from, to)
 }
 
 fn ledger_worker(
