@@ -236,7 +236,9 @@ How it stays safe and honest:
   and that is tested byte for byte. Odnu adds one ref of its own,
   `refs/odnu/ledger`, which keeps the ledger (see below).
 - **Undo checks first.** It only restores files that still match what the turn
-  left. If any was edited since, nothing is touched unless you force it.
+  left. If any was edited since, nothing is touched unless you force it. An undo or
+  redo that changes files under another turn still waiting for review leaves a note
+  from Odnu on it: that turn's diff no longer matches what is on disk.
   Forcing first snapshots the current state as a backup.
 - **Undo waits for working agents.** It refuses while an agent is working in
   the same checkout, because you'd be editing files under it, and its turn would
@@ -457,6 +459,12 @@ waiting: t2 turn 1
 - **It changes nothing.** Its own turns are never reviewed, and one that changes files
   gets a note from Odnu, ⚑ worth a look.
 - **An undone turn leaves the queue.** Asking still reviews one.
+- **A later turn can answer a ⚑.** When an agent's last verdict was ⚑ or ✗, its next
+  turn sends that turn back to the reviewer for a second look, naming the later
+  turn to read first, even when the later turn changed nothing (it reran the checks,
+  say, or committed). The review command doesn't do this: ask it again with `a`.
+- **A plain note doesn't hide a verdict.** The mark a turn shows is its latest
+  verdict; a note without one (from Odnu, say) only adds words.
 - **Start it narrow.** It needs to read files and run `odnu`, nothing more. Taking
   away Claude Code's tools that edit isn't enough: it can still write through a shell
   command (one ran `cargo update`). In `dontAsk` mode Claude Code refuses, without
@@ -766,7 +774,10 @@ publishes. What they check:
   another moves the mark, and removing it lets go of what it had. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
-  gives the turn's notices, who wrote each file and who else was in the checkout.
+  gives the turn's notices, who wrote each file and who else was in the checkout. A
+  turn that changes nothing after a ⚑ sends the flagged turn back for a second look,
+  naming the later turn; a worker's turn that held a file the reviewer wrote gets a
+  note once the reviewer's turn is undone, and a turn without that file doesn't.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the

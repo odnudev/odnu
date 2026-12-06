@@ -240,6 +240,16 @@ typed and what it prints instead, and are marked `inferred`:
   undone with the rest. (Before 0.15.0 this was an error.)
 - The reviewer agent's task starts by naming the reviewer itself (`You are NAME
   (ID), the reviewer`), so it knows its own changes in another agent's turn.
+- **A second look:** when a terminal's turn ends while a reviewer is marked, and the
+  latest verdict among that terminal's earlier turns is `look` or `problem` (on a
+  turn not undone and not being reviewed), that earlier turn is queued again, and
+  the task names the later turn to read first. Its answer is a note on the earlier
+  turn, as for any task.
+- **Notes from Odnu** (`by: "odnu"`): a review that got no answer; the reviewer's
+  own turn that changed files (verdict `look`); and, after an undo or redo, each turn
+  still `unreviewed` in that checkout that didn't end before the undone turn began,
+  whose diff names a file the undo or redo wrote, and whose version of that file
+  differs from what is on disk now.
 
 TurnInfo:
 
@@ -347,7 +357,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
-| `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest note's (`ok`, `look`, `problem`, or `note` for one without); absent when the turn has no notes. |
+| `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest verdict among its notes (`ok`, `look`, `problem`), else `note` when none has one; absent when the turn has no notes. |
 
 ## OSC 7501 inside terminals
 

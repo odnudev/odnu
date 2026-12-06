@@ -1891,6 +1891,131 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
 }
 
 #[test]
+fn an_undo_tells_the_turns_it_left_behind() {
+    // A worker and a reviewer that writes a file, in one checkout, as in real use.
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let rev = reviewer_agent(&s, "rev", &repo, &[("FAKE_REVIEWER_MODE", "edit")]);
+    let worker = first_field(&String::from_utf8_lossy(
+        &s.cmd()
+            .env("FAKE_AGENT_STEP", "1.0")
+            .args([
+                "run",
+                "--bg",
+                "--name",
+                "worker",
+                "--cwd",
+                repo.to_str().unwrap(),
+                "--",
+                "sh",
+                FAKE,
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    ));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &worker, "one", "--wait", "--timeout", "10"]);
+    // Turn 2 is open while the reviewer reviews turn 1 and writes its file.
+    s.ok(&["send", &worker, "two"]);
+    s.eventually("the review of turn 1", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &worker);
+        notes[0].is_empty().then(|| format!("{notes:?}"))
+    });
+    s.ok(&["reviewer", "--off"]);
+    s.ok(&["wait", &worker, "--timeout", "10"]);
+    let t2 = s.settled_turn(&worker, 2);
+    let files: Vec<&str> = t2["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(files.contains(&"REVIEWED.fake.md"), "{files:?}");
+    // Undoing the reviewer's turn takes its file away: turn 2's diff says otherwise.
+    s.settled_turn(&rev, 1);
+    let out = s.ok(&["undo", &rev, "1"]);
+    assert!(out.contains("deleted [REVIEWED.fake.md]"), "{out}");
+    s.eventually("the note on turn 2", Duration::from_secs(5), || {
+        let notes = notes_of(&s, &worker);
+        notes[1].is_empty().then(|| format!("{notes:?}"))
+    });
+    assert_eq!(
+        notes_of(&s, &worker)[1],
+        [(
+            "odnu".to_string(),
+            String::new(),
+            format!(
+                "REVIEWED.fake.md changed after this turn: {rev} turn 1 was undone. This turn's diff no longer matches what is on disk there."
+            )
+        )]
+    );
+    // Turn 1 never had that file: only the reviewer's note.
+    assert_eq!(notes_of(&s, &worker)[0].len(), 1);
+}
+
+#[test]
+fn an_undo_leaves_alone_a_turn_whose_files_it_put_back() {
+    // Two agents, one after the other, writing the same files in one checkout.
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let cwd = repo.to_str().unwrap();
+    let first = first_field(&s.ok(&["run", "--bg", "--cwd", cwd, "--", "sh", FAKE]));
+    let second = first_field(&s.ok(&["run", "--bg", "--cwd", cwd, "--", "sh", FAKE]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &first, "one", "--wait", "--timeout", "10"]);
+    s.settled_turn(&first, 1);
+    s.ok(&["send", &second, "uno", "--wait", "--timeout", "10"]);
+    s.settled_turn(&second, 1);
+    // Undoing the second puts back what the first left: its diff still holds.
+    let out = s.ok(&["undo", &second, "1"]);
+    assert!(out.contains("restored ["), "{out}");
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(s.turns(&[&first])[0]["notes"], Value::Null);
+}
+
+#[test]
+fn a_later_turn_sends_a_flagged_one_back_for_a_second_look() {
+    let s = Server::start("");
+    let rev = reviewer_agent(
+        &s,
+        "rev",
+        &s.repo("rev-home"),
+        &[("FAKE_REVIEWER_VERDICT", "look")],
+    );
+    let worker = agent_with_a_turn(&s, "one");
+    s.eventually("the ⚑ on turn 1", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &worker);
+        notes[0].is_empty().then(|| format!("{notes:?}"))
+    });
+    assert_eq!(notes_of(&s, &worker)[0][0].1, "look");
+    // A turn that changes nothing (a delete it then skips) may answer it.
+    s.ok(&["send", &worker, "delete build"]);
+    s.eventually("the prompt", Duration::from_secs(5), || {
+        (s.get(&worker)["summary"] != "blocked").then(|| "not yet".into())
+    });
+    s.ok(&["send", &worker, "n"]);
+    let t2 = s.settled_turn(&worker, 2);
+    assert_eq!(t2["review"], "empty");
+    s.eventually("a second look at turn 1", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &worker);
+        (notes[0].len() < 2).then(|| format!("{notes:?}"))
+    });
+    let tasks: Vec<String> = s
+        .turns(&[&rev])
+        .iter()
+        .map(|t| t["input"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        tasks[1].contains(&format!(
+            "Odnu asks you to review sh ({worker}) turn 1. Turn 1 again: its last verdict was ⚑ worth a look, and turn 2 came after it and may answer that, so read turn 2 with `odnu show {worker} 2` and note turn 1 again."
+        )),
+        "{tasks:?}"
+    );
+    assert_eq!(s.turns(&[&worker])[0]["reviewing"], Value::Null);
+}
+
+#[test]
 fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
     let s = Server::start("");
     let quiet = reviewer_agent(
