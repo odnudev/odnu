@@ -179,6 +179,82 @@ pub fn ensure(cwd: &Path, name: &str) -> Result<Made, String> {
     })
 }
 
+/// The first words of a commit Odnu makes for a copy (`refresh`).
+const COPY: &str = "odnu: copy of";
+
+/// Put a snapshot's files (`tree`, taken in the checkout `from`) in the worktree `into`,
+/// as a copy to run checks in: checked out at a commit Odnu makes of it, detached, with
+/// `base` as its parent when there is one (so `git diff HEAD~1` is the change), and
+/// what isn't in it removed. Ignored files (build output) stay, so builds stay warm.
+/// Refused when `into` isn't a worktree of the same repository, is `from` itself, or
+/// holds changes not committed that aren't those of a copy Odnu made.
+pub fn refresh(
+    into: &Path,
+    from: &Path,
+    tree: &str,
+    base: Option<&str>,
+    what: &str,
+) -> Result<(), String> {
+    let (root, common) = repo_of(into)?;
+    let (from_root, from_common) = repo_of(from)?;
+    if common != from_common {
+        return Err(format!(
+            "{} isn't a worktree of {}",
+            root.display(),
+            from_root.display()
+        ));
+    }
+    if root == from_root {
+        return Err(format!("{} is where the turn was made", root.display()));
+    }
+    let mut status = git(&root);
+    status.args(["status", "--porcelain", "--untracked-files=normal"]);
+    if !out(status)?.is_empty() && !is_copy(&root) {
+        return Err(format!("{} has changes not committed", root.display()));
+    }
+    let commit = |tree: &str, parent: Option<&str>, message: &str| {
+        let mut c = git(&root);
+        c.args(["commit-tree", "--no-gpg-sign"]);
+        if let Some(p) = parent {
+            c.args(["-p", p]);
+        }
+        c.args(["-m", message, tree]);
+        for (k, v) in [
+            ("GIT_AUTHOR_NAME", "Odnu"),
+            ("GIT_AUTHOR_EMAIL", "odnu@localhost"),
+            ("GIT_COMMITTER_NAME", "Odnu"),
+            ("GIT_COMMITTER_EMAIL", "odnu@localhost"),
+        ] {
+            c.env(k, v);
+        }
+        out(c)
+    };
+    let parent = match base {
+        Some(b) => Some(commit(b, None, &format!("odnu: before {what}"))?),
+        None => None,
+    };
+    let head = commit(tree, parent.as_deref(), &format!("{COPY} {what}"))?;
+    let mut checkout = git(&root);
+    checkout.args(["checkout", "--quiet", "--force", "--detach", &head]);
+    out(checkout)?;
+    let mut clean = git(&root);
+    clean.args(["clean", "-fdq"]);
+    out(clean)?;
+    Ok(())
+}
+
+/// The worktree is at a copy Odnu made: its HEAD detached, at a commit of `refresh`.
+fn is_copy(dir: &Path) -> bool {
+    let mut branch = git(dir);
+    branch.args(["symbolic-ref", "-q", "HEAD"]);
+    if out(branch).is_ok() {
+        return false;
+    }
+    let mut subject = git(dir);
+    subject.args(["log", "-1", "--format=%s", "HEAD"]);
+    out(subject).is_ok_and(|s| s.starts_with(COPY))
+}
+
 /// `rel` inside `dir`, or the nearest folder above it that is there.
 fn inside(dir: &Path, rel: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() {
@@ -206,6 +282,116 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "{args:?}");
+    }
+
+    /// A tree of what is in `dir` now, as a snapshot would be (not ignored files).
+    fn tree_of(dir: &Path) -> String {
+        let index = dir.join(".git/odnu-test-index");
+        let run = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run(&["add", "-A"]);
+        let tree = run(&["write-tree"]);
+        let _ = fs::remove_file(&index);
+        tree
+    }
+
+    #[test]
+    fn a_copy_gets_a_turns_files_and_loses_what_its_checks_wrote_but_not_build_output() {
+        let base = std::env::temp_dir().join(format!("odnu-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("app");
+        fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["git", "init", "-q"]);
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        sh(&repo, &["git", "add", "-A"]);
+        sh(
+            &repo,
+            &[
+                "git",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let before = tree_of(&repo);
+        // The turn: a.txt changed, new.txt added, neither committed.
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let after = tree_of(&repo);
+        let rev = ensure(&repo, "rev").unwrap().root;
+        refresh(&rev, &repo, &after, Some(&before), "alpha t1 turn 1").unwrap();
+        assert_eq!(fs::read_to_string(rev.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(fs::read_to_string(rev.join("new.txt")).unwrap(), "new\n");
+        let git_out = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(git_out(&rev, &["status", "--porcelain"]), "");
+        assert_eq!(
+            git_out(&rev, &["diff", "--name-only", "HEAD~1"]),
+            "a.txt\nnew.txt",
+            "HEAD~1 is the turn's start"
+        );
+        assert_eq!(
+            git_out(&rev, &["log", "-1", "--format=%an %s"]),
+            "Odnu odnu: copy of alpha t1 turn 1"
+        );
+        // Its checks wrote a log and some build output; the next copy keeps only the
+        // build output.
+        fs::write(rev.join("check.log"), "ran\n").unwrap();
+        fs::create_dir_all(rev.join("target")).unwrap();
+        fs::write(rev.join("target/built"), "x\n").unwrap();
+        fs::write(rev.join("a.txt"), "edited by the reviewer\n").unwrap();
+        fs::write(repo.join("a.txt"), "three\n").unwrap();
+        let later = tree_of(&repo);
+        refresh(&rev, &repo, &later, None, "alpha t1 turn 2").unwrap();
+        assert_eq!(fs::read_to_string(rev.join("a.txt")).unwrap(), "three\n");
+        assert!(!rev.join("check.log").exists());
+        assert!(rev.join("target/built").exists());
+        // The repository's own branches and the checkout are untouched.
+        assert_eq!(
+            git_out(&repo, &["status", "--porcelain"]),
+            "M a.txt\n?? new.txt"
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["branch", "--list", "odnu/rev", "--format=%(objectname)"]
+            ),
+            git_out(&repo, &["rev-parse", "HEAD"])
+        );
+        // A worktree with someone's work not committed: refused, and left as it was.
+        let work = ensure(&repo, "work").unwrap().root;
+        fs::write(work.join("mine.txt"), "not committed\n").unwrap();
+        let err = refresh(&work, &repo, &later, None, "x").unwrap_err();
+        assert!(err.ends_with("has changes not committed"), "{err}");
+        assert!(work.join("mine.txt").exists());
+        // The checkout the turn was made in, and another repository's checkout: refused.
+        let err = refresh(&repo, &repo, &later, None, "x").unwrap_err();
+        assert!(err.ends_with("is where the turn was made"), "{err}");
+        let other = base.join("other");
+        fs::create_dir_all(&other).unwrap();
+        sh(&other, &["git", "init", "-q"]);
+        let err = refresh(&other, &repo, &later, None, "x").unwrap_err();
+        assert!(err.contains("isn't a worktree of"), "{err}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

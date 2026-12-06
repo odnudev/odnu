@@ -3,7 +3,9 @@
 # task Odnu types in names the turns to review as `odnu show tN M`: it reads each
 # with that command and answers with `odnu note`, as a real agent would.
 # FAKE_REVIEWER_MODE=silent answers nothing; =edit also writes a file, which a
-# reviewer shouldn't. FAKE_REVIEWER_VERDICT=look answers ⚑ instead of ✓.
+# reviewer shouldn't; =check "reruns the checks" in its own folder (a copy, when it
+# was started with --worktree): its note says what it found there, and it leaves a
+# log and some build output behind. FAKE_REVIEWER_VERDICT=look answers ⚑ instead of ✓.
 # Try:  odnu run -- sh examples/fake-reviewer-agent.sh   then  odnu reviewer <its id>
 odnu=${ODNU_BIN:-odnu}
 status() { # status STATE [MSG]
@@ -21,6 +23,15 @@ while printf '> ' && IFS= read -r task; do
     changed=$("$odnu" show "$id" "$n" | sed -n 's|^+++ b/||p' | head -n 1)
     case "${FAKE_REVIEWER_MODE:-}" in
       silent) printf 'read %s turn %s, and said nothing\n' "$id" "$n" ;;
+      check)
+        notes=$(wc -l < NOTES.fake.md 2>/dev/null | tr -d ' ')
+        outs=$(ls fake-out 2>/dev/null | tr '\n' ' ')
+        log=gone; [ -f check.log ] && log=there
+        built=gone; [ -f target/built ] && built=there
+        "$odnu" note "$id" "$n" --verdict ok \
+          "checked in my folder: ${notes:-0} notes, fake-out: ${outs% }, check.log $log, target/built $built"
+        printf 'checked\n' > check.log
+        mkdir -p target && printf 'built\n' > target/built ;;
       *) case "${FAKE_REVIEWER_VERDICT:-ok}" in
            look) "$odnu" note "$id" "$n" --verdict look "read it: $changed needs a second look" ;;
            *) "$odnu" note "$id" "$n" --verdict ok "read it: $changed looks right" ;;

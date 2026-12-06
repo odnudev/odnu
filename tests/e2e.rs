@@ -1695,6 +1695,17 @@ fn an_unasked_review_passes_over_a_turn_undone_while_it_waited() {
 
 /// A fake reviewer agent, started in `cwd` with `env` and marked as the reviewer.
 fn reviewer_agent(s: &Server, name: &str, cwd: &Path, env: &[(&str, &str)]) -> String {
+    reviewer_agent_with(s, name, cwd, env, &[])
+}
+
+/// The same, with more of `odnu run`'s options.
+fn reviewer_agent_with(
+    s: &Server,
+    name: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    options: &[&str],
+) -> String {
     let mut cmd = s.cmd();
     cmd.env("ODNU_BIN", BIN);
     for (k, v) in env {
@@ -1708,10 +1719,9 @@ fn reviewer_agent(s: &Server, name: &str, cwd: &Path, env: &[(&str, &str)]) -> S
             name,
             "--cwd",
             cwd.to_str().unwrap(),
-            "--",
-            "sh",
-            FAKE_REVIEWER_AGENT,
         ])
+        .args(options)
+        .args(["--", "sh", FAKE_REVIEWER_AGENT])
         .output()
         .unwrap();
     let id = first_field(&String::from_utf8_lossy(&out.stdout));
@@ -4884,4 +4894,132 @@ fn a_worktree_shows_in_its_panes_title() {
         .then_some(text)
     });
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
+fn a_reviewer_in_a_worktree_checks_each_turn_in_a_copy_of_its_own() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "ignore target",
+        ],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+    let copy = std::fs::canonicalize(&s.dir)
+        .unwrap()
+        .join("app.worktrees/rev");
+    let rev = reviewer_agent_with(
+        &s,
+        "rev",
+        &repo,
+        &[("FAKE_REVIEWER_MODE", "check")],
+        &["--worktree"],
+    );
+    let alpha = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let noted = |n: usize| {
+        s.eventually("the reviewer's note", Duration::from_secs(15), || {
+            let notes = notes_of(&s, &alpha);
+            (notes.get(n - 1).is_none_or(|x| x.is_empty())).then(|| format!("{notes:?}"))
+        });
+        notes_of(&s, &alpha)[n - 1].clone()
+    };
+    let rev_said = |text: &str| vec![(format!("rev {rev}"), "ok".to_string(), text.to_string())];
+    // Each turn is checked in its copy, with the files as that turn left them: what
+    // its checks wrote last time is gone, its build output stays.
+    s.ok(&["send", &alpha, "add the parser"]);
+    assert_eq!(
+        noted(1),
+        rev_said(
+            "checked in my folder: 1 notes, fake-out: 1.txt, check.log gone, target/built gone"
+        )
+    );
+    s.ok(&["send", &alpha, "write the docs"]);
+    assert_eq!(
+        noted(2),
+        rev_said(
+            "checked in my folder: 2 notes, fake-out: 1.txt 2.txt, check.log gone, target/built there"
+        )
+    );
+    s.settled_turn(&rev, 2);
+    let mine = s.turns(&[&rev]);
+    let input = mine[1]["input"].as_str().unwrap();
+    assert!(
+        input.contains(&format!(
+            "Your own folder, {}, holds the files as turn 2 left them: read them there, and rerun there the checks that matter",
+            copy.display()
+        )),
+        "{input}"
+    );
+    // What its checks wrote there is kept, with a word why, not flagged; and the copy
+    // isn't counted as a change between its turns.
+    assert_eq!(mine[0]["review"], "kept");
+    assert_eq!(mine[0]["files"][0]["path"], "check.log");
+    assert_eq!(
+        notes_of(&s, &rev)[0],
+        vec![(
+            "odnu".to_string(),
+            String::new(),
+            "Files changed in the reviewer's own copy, which Odnu refreshes for each task: kept, as nothing there is anyone else's work.".to_string()
+        )]
+    );
+    assert_eq!(mine[1]["gap"], json!(false), "{}", mine[1]);
+    // The worker's checkout has none of it.
+    assert!(!repo.join("check.log").exists() && !repo.join("target").exists());
+    // Another agent working in its folder: no copy then, and the task says so.
+    let beta = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "beta",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree=rev",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    s.eventually("beta ready", Duration::from_secs(5), || {
+        let t = s.get(&beta);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    s.ok(&["send", &alpha, "add the tests"]);
+    assert_eq!(
+        noted(3),
+        rev_said(
+            "checked in my folder: 2 notes, fake-out: 1.txt 2.txt, check.log there, target/built there"
+        )
+    );
+    s.settled_turn(&rev, 3);
+    let input = s.turns(&[&rev])[2]["input"].as_str().unwrap().to_string();
+    assert!(
+        input.contains(&format!(
+            "Odnu couldn't put turn 3's files in your own folder (beta {beta} works there too), so don't trust checks run there."
+        )),
+        "{input}"
+    );
 }

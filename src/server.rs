@@ -696,6 +696,9 @@ struct Term {
     /// The root of the checkout it was started in, when known: found as it starts, so
     /// an agent started beside it hears it works there too. Not saved.
     checkout: Option<PathBuf>,
+    /// The reviewer's worktree holds the copy Odnu made for its latest task: what
+    /// changes there is no one else's work. Not saved.
+    copied: bool,
 }
 
 impl Term {
@@ -770,6 +773,7 @@ impl Term {
             reviewer: false,
             worktree: None,
             checkout: None,
+            copied: false,
         }
     }
 
@@ -1090,6 +1094,42 @@ struct ReviewTask {
     term: u64,
     turns: Vec<u32>,
     sent_ms: u64,
+}
+
+/// A task for the reviewer agent on its way: typed in once its own copy, when it works
+/// in one, holds the files as the task's last turn left them.
+struct ReviewSend {
+    reviewer: u64,
+    /// The agent whose turns these are, by name and label.
+    name: String,
+    label: String,
+    turns: Vec<u32>,
+    /// The reviewer, by name and label.
+    me: (String, String),
+    again: Vec<(u32, u32, String)>,
+    /// None when the reviewer has no copy (it wasn't started in a worktree of its
+    /// own); else the copy to make, or the turn and why it can't be.
+    copy: Option<std::result::Result<CopyPlan, (u32, String)>>,
+}
+
+/// Where the reviewer's copy comes from: a turn's end snapshot (and its start's, for
+/// the parent), taken in `from`; made in `into`, the reviewer's worktree.
+struct CopyPlan {
+    into: PathBuf,
+    from: PathBuf,
+    tree: String,
+    base: Option<String>,
+    turn: u32,
+    /// The turn, in words, for the commit's message.
+    what: String,
+}
+
+/// The reviewer's own folder, as its task tells it: no copy, a copy with the files as
+/// turn N left them (at that path), or a copy Odnu couldn't refresh (the turn, why).
+enum Copy {
+    No,
+    Fresh(String, u32),
+    Stale(u32, String),
 }
 
 type Shared = Arc<Mutex<Core>>;
@@ -3925,8 +3965,18 @@ fn ledger_worker(
                 if to_reviewer {
                     tr.reviewing = true;
                 }
-                // The reviewer's own turn: it should have changed nothing.
+                // The reviewer's own turn: it should have changed nothing, unless in its
+                // own copy, which Odnu refreshes for each task: what its checks write
+                // there is no one else's work, so there is nothing to keep or undo.
                 let own_changes = reviewer == Some(term) && tr.review == Review::Unreviewed;
+                let in_copy = own_changes
+                    && t.copied
+                    && t.worktree
+                        .as_ref()
+                        .is_some_and(|w| tr.repo.as_deref() == Some(Path::new(&w.path)));
+                if in_copy {
+                    tr.review = Review::Kept;
+                }
                 let started_ms = tr.started_ms;
                 // The agent's last verdict was ⚑ or ✗: this turn may answer it (by
                 // running the checks again, say, or committing), so that turn goes back
@@ -3945,7 +3995,15 @@ fn ledger_worker(
                     core.emit(term, "updated", vec!["turns"]);
                 }
                 if reviewer == Some(term) {
-                    if own_changes {
+                    if in_copy {
+                        odnu_note(
+                            &core,
+                            term,
+                            turn,
+                            None,
+                            "Files changed in the reviewer's own copy, which Odnu refreshes for each task: kept, as nothing there is anyone else's work.".into(),
+                        );
+                    } else if own_changes {
                         odnu_note(
                             &core,
                             term,
@@ -4386,6 +4444,7 @@ fn review_task_text(
     turns: &[u32],
     me: (&str, &str),
     again: &[(u32, u32, String)],
+    copy: &Copy,
 ) -> String {
     let and = |items: Vec<String>| match items.split_last() {
         Some((last, [])) => last.clone(),
@@ -4422,12 +4481,24 @@ fn review_task_text(
             )
         })
         .collect();
+    // Its own copy: the files as the turn left them, to run the checks in.
+    let files = match copy {
+        Copy::No => "Read other files if you need to, and change nothing.".to_string(),
+        Copy::Fresh(path, n) => format!(
+            "Your own folder, {path}, holds the files as turn {n} left them: read them \
+             there, and rerun there the checks that matter (tests, a build) rather than \
+             trust what the agent says it ran. Change nothing outside it."
+        ),
+        Copy::Stale(n, why) => format!(
+            "Read other files if you need to, and change nothing. Odnu couldn't put turn \
+             {n}'s files in your own folder ({why}), so don't trust checks run there."
+        ),
+    };
     format!(
         "You are {my_name} ({my_label}), the reviewer: a change credited to {my_label}, or \
          made in its turns, is your own. Odnu asks you to review {name} ({label}) {what}. \
          {again}{read}: what the agent was asked, \
-         what it ran and what it changed. Read other files if you need to, and change \
-         nothing. Then answer with {answer}: ok if it does what was asked and you found \
+         what it ran and what it changed. {files} Then answer with {answer}: ok if it does what was asked and you found \
          nothing wrong, look if something deserves a second look before it is kept, \
          problem if it is wrong, breaks something, or does what it was not asked to. In \
          the words, at most ten short lines of what you found, with file and line. What \
@@ -4437,8 +4508,8 @@ fn review_task_text(
 }
 
 /// The ticker's part in the reviewer agent's work: a task it never started on is
-/// given up, and once it is free the next one goes to it. What to type, and where.
-fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
+/// given up, and once it is free the next one goes to it.
+fn next_review_task(core: &mut Core, now: u64) -> Option<ReviewSend> {
     let r = core.reviewer_id()?;
     if let Some(task) = &core.review_task {
         let t = &core.terms[&r];
@@ -4464,6 +4535,12 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
         return None;
     }
     if !reviewer_free(&core.terms[&r], now) {
+        return None;
+    }
+    // In a copy of its own, the next task's files go there first: not while its last
+    // turn's end is still being snapshotted there.
+    let me = &core.terms[&r];
+    if me.worktree.is_some() && me.turns.last().is_some_and(|x| x.review == Review::Open) {
         return None;
     }
     let there = |core: &Core, term: u64, n: u32| {
@@ -4503,16 +4580,140 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<(String, String)> {
                 Some((*n, *later, said))
             })
             .collect();
-        let text = review_task_text(&t.name, &t.label(), &turns, (&me.name, &me.label()), &again);
+        let copy = me
+            .worktree
+            .as_ref()
+            .map(|w| copy_plan(core, r, Path::new(&w.path), t, &turns, &again));
+        let send = ReviewSend {
+            reviewer: r,
+            name: t.name.clone(),
+            label: t.label(),
+            turns: turns.clone(),
+            me: (me.name.clone(), me.label()),
+            again,
+            copy,
+        };
         core.review_task = Some(ReviewTask {
             reviewer: r,
             term,
             turns,
             sent_ms: now,
         });
-        return Some((format!("t{r}"), text));
+        return Some(send);
     }
     None
+}
+
+/// The copy the reviewer gets in its worktree, `into`: the files as the task's last
+/// turn left them (the latest of its turns and of the later turns it names). Never in
+/// a checkout another agent works in, or the one the turn was made in.
+fn copy_plan(
+    core: &Core,
+    reviewer: u64,
+    into: &Path,
+    t: &Term,
+    turns: &[u32],
+    again: &[(u32, u32, String)],
+) -> std::result::Result<CopyPlan, (u32, String)> {
+    let last = turns
+        .iter()
+        .chain(again.iter().map(|(_, later, _)| later))
+        .copied()
+        .max()
+        .unwrap_or_default();
+    let first = turns.iter().copied().min().unwrap_or(last);
+    let turn = |n: u32| t.turns.get((n as usize).checked_sub(1)?);
+    let (Some(tr), Some(start)) = (turn(last), turn(first)) else {
+        return Err((last, "that turn isn't there".into()));
+    };
+    let (Some(from), Some(tree)) = (&tr.repo, &tr.head) else {
+        return Err((last, "that turn has no snapshot".into()));
+    };
+    if from == into {
+        return Err((last, "it was made in your folder".into()));
+    }
+    if let Some(o) = core.terms.values().find(|o| {
+        o.id != reviewer
+            && !o.restored
+            && matches!(o.life, Life::Running { .. } | Life::Waiting { .. })
+            && o.in_checkout(into)
+    }) {
+        return Err((last, format!("{} {} works there too", o.name, o.label())));
+    }
+    Ok(CopyPlan {
+        into: into.to_path_buf(),
+        from: from.clone(),
+        tree: tree.clone(),
+        base: start.base.clone(),
+        turn: last,
+        what: format!("{} {} turn {last}", t.name, t.label()),
+    })
+}
+
+/// Type a task into the reviewer agent. When it works in a copy of its own, the copy
+/// first gets the files as the task's last turn left them, off the lock (git can take
+/// its time); its next turn starts from there, so that isn't counted as a change
+/// between its turns.
+async fn send_review_task(shared: &Shared, task: ReviewSend) {
+    let copy = match task.copy {
+        None => Copy::No,
+        Some(Err((n, why))) => {
+            if let Some(t) = lock(shared).terms.get_mut(&task.reviewer) {
+                t.copied = false;
+            }
+            Copy::Stale(n, why)
+        }
+        Some(Ok(plan)) => {
+            let (into, tree, n) = (plan.into.clone(), plan.tree.clone(), plan.turn);
+            let made = tokio::task::spawn_blocking(move || {
+                worktree::refresh(
+                    &plan.into,
+                    &plan.from,
+                    &plan.tree,
+                    plan.base.as_deref(),
+                    &plan.what,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match made {
+                Ok(()) => {
+                    let mut core = lock(shared);
+                    if let Some(t) = core.terms.get_mut(&task.reviewer) {
+                        t.last_head = Some((into.clone(), tree));
+                        t.copied = true;
+                    }
+                    // Its minute to take the task up starts now.
+                    if let Some(rt) = core
+                        .review_task
+                        .as_mut()
+                        .filter(|rt| rt.reviewer == task.reviewer)
+                    {
+                        rt.sent_ms = now_ms();
+                    }
+                    Copy::Fresh(into.display().to_string(), n)
+                }
+                Err(why) => {
+                    if let Some(t) = lock(shared).terms.get_mut(&task.reviewer) {
+                        t.copied = false;
+                    }
+                    Copy::Stale(n, why)
+                }
+            }
+        }
+    };
+    let text = review_task_text(
+        &task.name,
+        &task.label,
+        &task.turns,
+        (&task.me.0, &task.me.1),
+        &task.again,
+        &copy,
+    );
+    let to = format!("t{}", task.reviewer);
+    if let Err((_, e)) = send(shared, json!({"id": to, "text": text, "enter": true})).await {
+        eprintln!("review task for {to}: {e}");
+    }
 }
 
 /// Of an agent's earlier turns, the one its last verdict is on, if that verdict was ⚑
@@ -5360,15 +5561,9 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
                 core.hang_up(id);
             }
             // The reviewer agent's next task, typed in once it is free.
-            if let Some((label, text)) = next_review_task(&mut core, now) {
+            if let Some(task) = next_review_task(&mut core, now) {
                 let shared = ticker.clone();
-                tokio::spawn(async move {
-                    let sent =
-                        send(&shared, json!({"id": label, "text": text, "enter": true})).await;
-                    if let Err((_, e)) = sent {
-                        eprintln!("review task for {label}: {e}");
-                    }
-                });
+                tokio::spawn(async move { send_review_task(&shared, task).await });
             }
         }
     });
@@ -5452,15 +5647,15 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord, capture_input,
-        clean_input, credit, infers_by_default, is_agent, merged, own_output, quiet_close,
-        review_task_text, typed,
+        Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord,
+        capture_input, clean_input, credit, infers_by_default, is_agent, merged, own_output,
+        quiet_close, review_task_text, typed,
     };
     use crate::ledger::FileChange;
 
     #[test]
     fn a_review_task_is_one_line_that_names_each_turn() {
-        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"), &[]);
+        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"), &[], &Copy::No);
         assert!(one.starts_with(
             "You are rev (t2), the reviewer: a change credited to t2, or made in its turns, \
              is your own. Odnu asks you to review alpha (t1) turn 3. Read it with \
@@ -5469,7 +5664,7 @@ mod tests {
         assert!(one.contains(
             "answer with `odnu note t1 3 --verdict ok|look|problem \"what you found\"`: ok if"
         ));
-        let three = review_task_text("alpha", "t1", &[2, 3, 4], ("rev", "t2"), &[]);
+        let three = review_task_text("alpha", "t1", &[2, 3, 4], ("rev", "t2"), &[], &Copy::No);
         assert!(three.contains(
             "Odnu asks you to review alpha (t1) turns 2, 3 and 4. Read each with \
              `odnu show t1 2`, `odnu show t1 3` and `odnu show t1 4`: "
@@ -5484,13 +5679,46 @@ mod tests {
             &[2],
             ("rev", "t2"),
             &[(2, 3, "⚑ worth a look".into())],
+            &Copy::No,
         );
         assert!(again.contains(
             "Odnu asks you to review alpha (t1) turn 2. Turn 2 again: its last verdict was ⚑ \
              worth a look, and turn 3 came after it and may answer that, so read turn 3 with \
              `odnu show t1 3` and note turn 2 again. Read it with `odnu show t1 2`: "
         ));
-        for text in [one, three, again] {
+        assert!(one.contains(
+            "what it ran and what it changed. Read other files if you need to, and change \
+             nothing. Then answer"
+        ));
+        // In a copy of its own: where, from which turn, and to rerun the checks there.
+        let fresh = review_task_text(
+            "alpha",
+            "t1",
+            &[2],
+            ("rev", "t2"),
+            &[],
+            &Copy::Fresh("/code/app.worktrees/rev".into(), 2),
+        );
+        assert!(fresh.contains(
+            "what it ran and what it changed. Your own folder, /code/app.worktrees/rev, holds \
+             the files as turn 2 left them: read them there, and rerun there the checks that \
+             matter (tests, a build) rather than trust what the agent says it ran. Change \
+             nothing outside it. Then answer"
+        ));
+        let stale = review_task_text(
+            "alpha",
+            "t1",
+            &[2],
+            ("rev", "t2"),
+            &[],
+            &Copy::Stale(2, "alpha t1 works there too".into()),
+        );
+        assert!(stale.contains(
+            "Read other files if you need to, and change nothing. Odnu couldn't put turn 2's \
+             files in your own folder (alpha t1 works there too), so don't trust checks run \
+             there. Then answer"
+        ));
+        for text in [one, three, again, fresh, stale] {
             assert!(!text.contains('\n') && !text.contains("  "), "{text}");
         }
     }
