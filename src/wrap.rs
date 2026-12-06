@@ -289,6 +289,9 @@ pub async fn run(opts: Options) -> Result<i32> {
         }
     };
     let cwd = std::env::current_dir()?;
+    let here = cwd.display().to_string();
+    let just_on = crate::cli::offer_termaxa(&client, &opts.argv, Some(&here)).await;
+    let argv = termaxa_argv(&client, &opts.argv, &cwd, just_on).await;
     let (rows, cols) = outer_size();
     let line = Arc::new(Line::default());
     let notes = match line.open(client, &opts, &cwd, 0).await {
@@ -307,8 +310,8 @@ pub async fn run(opts: Options) -> Result<i32> {
             pixel_height: 0,
         })
         .map_err(|e| anyhow!("openpty: {e}"))?;
-    let mut cmd = CommandBuilder::new(&opts.argv[0]);
-    cmd.args(&opts.argv[1..]);
+    let mut cmd = CommandBuilder::new(&argv[0]);
+    cmd.args(&argv[1..]);
     cmd.cwd(&cwd);
     cmd.env("ODNU", "1");
     cmd.env("ODNU_SOCKET", &socket);
@@ -558,6 +561,44 @@ pub async fn run(opts: Options) -> Result<i32> {
     let _ = tokio::time::timeout(Duration::from_secs(3), report).await;
     drop(raw);
     Ok(code.unwrap_or_else(|| 128 + signal_number(signame.as_deref())))
+}
+
+/// The command to run: Claude Code with Termaxa's hooks while Odnu has Termaxa watch
+/// the sessions it starts, else `argv` as it is.
+async fn termaxa_argv(
+    client: &Client,
+    argv: &[String],
+    cwd: &std::path::Path,
+    just_on: bool,
+) -> Vec<String> {
+    if !crate::termaxa::is_claude(argv) {
+        return argv.to_vec();
+    }
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let Ok(reply) = client
+        .call(
+            "termaxa.argv",
+            json!({"argv": argv, "cwd": cwd, "env": env}),
+        )
+        .await
+    else {
+        return argv.to_vec();
+    };
+    if let Some(line) = crate::cli::termaxa_said(&reply["termaxa"], just_on) {
+        eprintln!("odnu: {line}");
+    }
+    let got: Vec<String> = reply["argv"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|w| w.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    match got.is_empty() {
+        true => argv.to_vec(),
+        false => got,
+    }
 }
 
 /// Run the program in place of this process, as if Odnu weren't there.

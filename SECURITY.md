@@ -32,6 +32,17 @@ README says how to keep `claude -p` away from the hooks and MCP servers an agent
 write there. The reviewer agent gets its tasks typed into its terminal, so start it
 with the fewest permissions that still let it read files and run `odnu`.
 
+**Termaxa is offered, never on by itself.** Odnu asks once before it starts Claude
+Code where someone can answer: at a terminal, not for `odnu run --bg`, and never inside
+the terminal of an agent Odnu runs, which could answer for the person. An agent
+elsewhere that runs `odnu run` at a terminal of its own could still answer, so the
+question is no proof that a person said yes. Yes runs Homebrew or cargo to install
+Termaxa, and from then on Odnu runs `termaxa --version` from the session's PATH before
+each Claude Code session it starts, and passes it Termaxa's hooks with `--settings`.
+Those hooks refuse every shell command and file write when they can't run, which is
+why Odnu adds them only with a `termaxa` it has just found new enough. Whatever is
+first on that PATH named `termaxa` is what the hooks run.
+
 **The ledger is a record, not an audit log.** It is an ordinary git ref,
 `refs/odnu/ledger`, that anything with access to the repository can change, and
 `odnu wrap` runs its program unrecorded when it can't reach a server. Use it to review
@@ -54,6 +65,10 @@ and undo work, not to prove what happened.
   can read in Odnu's state folder (`~/.local/state/odnu`), so terminals come back after
   a reboot. With `restore_env = "saved"`, that file holds each terminal's environment
   too, API keys included; by default it doesn't.
+- **Termaxa.** The answer to Odnu's question is kept in `termaxa.json` in the state
+  folder, and the hooks Odnu passes Claude Code in `termaxa/claude-settings.json`
+  there, written again before each session that gets them. Termaxa keeps its own
+  record under `~/.termaxa`.
 - **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
   each shows, in a file only you can read in the same state folder.
 - **What programs print** goes through Odnu's terminal emulator. A status report that

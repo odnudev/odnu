@@ -51,7 +51,7 @@ Terminals are addressed by id (`t3`) or by name.
 
 | method | params | result |
 |---|---|---|
-| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name), `worktree?` (start it in a git worktree of its own; see below) | TerminalInfo, and with `worktree` its `repo`, `created`, `from` and `dirty` (below); `shares_checkout_with[]` when other agents work where it starts (below) |
+| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name), `worktree?` (start it in a git worktree of its own; see below) | TerminalInfo, and with `worktree` its `repo`, `created`, `from` and `dirty` (below); `shares_checkout_with[]` when other agents work where it starts (below); `termaxa` for Claude Code while Termaxa is to watch (below) |
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
@@ -92,6 +92,17 @@ Notes:
   it was made from) and `created`, and when it was made now, `from` (the commit,
   short) and `dirty` (the checkout had changes not committed, which aren't in it).
   `terminal.rm` leaves the worktree and its branch where they are.
+- **`run` and Termaxa** (feature `termaxa`): while Termaxa is to watch the Claude Code
+  sessions Odnu starts (`termaxa.answer`, or `[termaxa] watch` in the config, which
+  decides over it), a `run` of Claude Code (`claude`, or its npm package, past a
+  launcher) gets `--settings FILE` just after the program, `FILE` holding the hooks
+  Termaxa's Claude Code plugin registers, with the `termaxa` found on the program's
+  PATH. Not where the plugin is on (an `enabledPlugins` entry `termaxa@…` in the
+  settings that decide it), nor for one of Claude Code's commands (`claude update`),
+  nor without `termaxa` 0.23.0 or later on that PATH, nor when the command has
+  `--settings` of its own. The result's `termaxa` is `{watching, plugin, version,
+  why}`: `why` when it should watch and doesn't. A terminal started again loses
+  `--settings FILE` once watching is off or `termaxa` isn't on its PATH.
 - **`run`'s `shares_checkout_with[]`**, `"NAME ID"` each: other running terminals
   with an agent working in the checkout (or worktree) the new one starts in. Only for
   a program that is an agent Odnu knows by its command name (`claude`, `codex`,
@@ -112,6 +123,18 @@ Notes:
 These records use the OSC 7501 record model and the same text rules (no control
 characters, `msg` at most 2048 bytes, `title` at most 192). They follow the same
 lifetime rules: `working`, `blocked` and `idle` drop when the program exits.
+
+### Termaxa
+
+Termaxa is offered, never bundled: a client asks the person once, before it starts
+Claude Code, and the server keeps the answer (feature `termaxa`). While it is yes,
+the Claude Code sessions the server starts get Termaxa's hooks (see `terminal.run`).
+
+| method | params | result |
+|---|---|---|
+| `termaxa.status` | `cwd?`, `env?` (where a program would start, and its environment; default: the login environment), `parent?` (the terminal the client runs in) | `installed` (`path, version, error`, or null: the `termaxa` on that PATH), `min` (`"0.23.0"`), `plugin` (Termaxa's Claude Code plugin is on there), `watch` (true, false, or null before any answer), `set_by` (`"config"` or `"answer"`), `offer` (ask now: no answer, no config, no plugin, and `parent` isn't an agent's terminal, where the agent could answer for the person) |
+| `termaxa.answer` | `watch` (true or false), `cwd?`, `env?` | as `termaxa.status`; the answer is kept in the state folder (`termaxa.json`), and `[termaxa] watch` in the config still decides over it |
+| `termaxa.argv` | `argv`, `cwd?`, `env?` | `argv`: the command as the server would start it, and `termaxa` (as in `terminal.run`'s result) when it is Claude Code and the answer is yes; for a client that starts the program itself (`odnu wrap`) |
 
 ### Wrapping a program that runs elsewhere
 

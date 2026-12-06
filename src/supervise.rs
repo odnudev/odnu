@@ -81,6 +81,9 @@ pub struct Config {
     /// `[review]`: the command that gives a second opinion on a turn.
     #[serde(default)]
     pub review: crate::review::ReviewConfig,
+    /// `[termaxa]`: whether Termaxa watches the Claude Code sessions Odnu starts.
+    #[serde(default)]
+    pub termaxa: crate::termaxa::Config,
 }
 
 #[derive(Clone, Debug, Deserialize)]
