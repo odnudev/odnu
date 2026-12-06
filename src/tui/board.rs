@@ -120,6 +120,14 @@ fn program(t: &TerminalInfo) -> String {
 
 /// What a card says about a terminal, and since when (ms, the server's clock).
 pub(super) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
+    let (text, since) = plain_words(t);
+    match t.reviewer {
+        true => (format!("reviewer · {text}"), since),
+        false => (text, since),
+    }
+}
+
+fn plain_words(t: &TerminalInfo) -> (String, Option<u64>) {
     let rec = t.top_record();
     let since = rec.map(|r| r.at_ms);
     let rec_msg = || rec.and_then(|r| r.msg.clone());

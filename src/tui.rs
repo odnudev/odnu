@@ -357,6 +357,9 @@ struct Ui {
     /// When a border last moved by keys: more Alt or Ctrl arrows follow without Ctrl-b
     /// for a moment, as in tmux.
     resizing: Option<Instant>,
+    /// An Enter typed into the reviewer, held until a second one sends it: its tasks
+    /// come from Odnu. Which terminal, and since when.
+    enter_held: Option<(String, Instant)>,
     /// Where the panes are kept between runs, and what was last written there.
     layout_file: Option<std::path::PathBuf>,
     layout_saved: String,
@@ -731,6 +734,11 @@ fn review_first(r: &ReviewView, visible: usize) -> usize {
     r.first.clamp(r.sel.saturating_sub(visible - 1), r.sel)
 }
 
+/// How long an Enter held back from the reviewer waits for the second one.
+const ENTER_HOLD: Duration = Duration::from_secs(10);
+/// A notice younger than this isn't acknowledged by typing: the key was already on
+/// its way when it arrived.
+const NOTICE_FRESH_MS: u64 = 3_000;
 /// How long more Alt or Ctrl arrows go on moving a border without Ctrl-b.
 const RESIZE_REPEAT: Duration = Duration::from_millis(500);
 
@@ -930,7 +938,13 @@ fn draw_side(
         } else {
             Color::DarkGray
         });
-        buf.set_stringn(area.x + 3, y + 1, detail(t), w.saturating_sub(4), dim);
+        let mut x = area.x + 3;
+        if t.reviewer {
+            let room = w.saturating_sub(4);
+            (x, _) = buf.set_stringn(x, y + 1, "reviewer · ", room, base.fg(Color::Cyan));
+        }
+        let room = (area.x + area.width).saturating_sub(x + 1) as usize;
+        buf.set_stringn(x, y + 1, detail(t), room, dim);
     }
     if terms.is_empty() {
         buf.set_stringn(
@@ -1299,15 +1313,46 @@ impl Ui {
             self.flash("the server is restarting: one moment");
             return;
         }
-        let data = b64().encode(&*bytes);
-        bytes.clear();
-        let Some(t) = self.current() else { return };
+        let Some(t) = self.current() else {
+            bytes.clear();
+            return;
+        };
         if t.life != "running" {
+            bytes.clear();
             self.flash("not running: Ctrl-b r restarts, Ctrl-b x removes");
             return;
         }
+        // The reviewer's tasks come from Odnu: an Enter typed into it (a prompt, not an
+        // answer to its menu) waits for a second one.
+        let (reviewer, blocked) = (t.reviewer, t.summary == "blocked");
+        let label = format!("{} {}", t.name, t.id);
         let id = t.id.clone();
-        let notice = t.attention.as_ref().is_some_and(|a| a.reason == "notice");
+        let held = self
+            .enter_held
+            .take()
+            .filter(|(h, at)| *h == id && at.elapsed() < ENTER_HOLD);
+        if held.is_some() && bytes.first() == Some(&b'\r') {
+            // Sent anyway: the second Enter is the first one.
+        } else if reviewer
+            && !blocked
+            && let Some(at) = bytes.iter().position(|b| *b == b'\r')
+        {
+            bytes.truncate(at);
+            self.enter_held = Some((id.clone(), Instant::now()));
+            self.flash(format!(
+                "{label} is the reviewer: Odnu types its tasks in · Enter again sends this to it anyway"
+            ));
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        let data = b64().encode(&*bytes);
+        bytes.clear();
+        let Some(t) = self.current() else { return };
+        let notice = t.attention.as_ref().is_some_and(|a| a.reason == "notice")
+            && t.notice
+                .as_ref()
+                .is_some_and(|n| now_ms().saturating_sub(n.at_ms) >= NOTICE_FRESH_MS);
         if let Err(e) = self
             .client
             .call("terminal.send", json!({"id": id, "data": data}))
@@ -1315,7 +1360,8 @@ impl Ui {
         {
             self.flash(format!("{e}"));
         }
-        // A notice on the terminal you're on waits until you look: typing into it is looking.
+        // A notice on the terminal you're on waits until you look: typing into it is
+        // looking, once the notice has been up long enough to be seen.
         if notice {
             let _ = self.client.call("terminal.ack", json!({"id": id})).await;
         }
@@ -2493,6 +2539,12 @@ impl Ui {
                 }
                 self.load_diff().await?;
             }
+            Ok(v) if !strings(&v["busy"]).is_empty() => {
+                self.flash(format!(
+                    "{} working in this checkout: wait for its turn to end · U undoes anyway (its turn would count the undo as its own change)",
+                    strings(&v["busy"]).join(", ")
+                ));
+            }
             Ok(v) if !strings(&v["shared"]).is_empty() => {
                 self.flash(format!(
                     "another agent wrote these too: {} · U undoes anyway (what it wrote goes to a backup)",
@@ -2834,6 +2886,13 @@ impl Ui {
         };
         put(buf, &t.name, style.add_modifier(Modifier::BOLD));
         put(buf, &format!(" {} · ", t.id), style.fg(Color::DarkGray));
+        if t.reviewer {
+            put(
+                buf,
+                "reviewer · ",
+                style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            );
+        }
         put(
             buf,
             &t.summary,
@@ -2903,6 +2962,7 @@ impl Ui {
                 format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · x kill · r restart · s sidebar · d detach")
             }
             _ => match self.current() {
+                Some(t) if t.reviewer => format!("{} {} · the reviewer: Odnu types its tasks in · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
                 Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
                 None => "^b d detach".to_string(),
             },
@@ -3008,6 +3068,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         side_follows: None,
         dragging: None,
         resizing: None,
+        enter_held: None,
         // `odnu ui` keeps its panes; `odnu run`, `odnu attach` and `odnu board` look at
         // one terminal or none, and leave them be.
         layout_file: (!opts.board && opts.focus.is_none() && !opts.exit_with_program)

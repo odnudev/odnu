@@ -1338,8 +1338,16 @@ fn concurrent_turns_in_one_checkout_are_flagged_and_undo_waits_for_the_other_age
     s.ok(&["send", &fast, "quick fix", "--wait", "--timeout", "10"]);
     s.settled_turn(&fast, 1);
     let refused = s.cli(&["undo", &fast, "1"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("is working in this checkout"));
+    assert_eq!(refused.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&refused.stdout);
+    assert_eq!(
+        said,
+        format!(
+            "{fast} turn 1: nothing changed. {slow} is working in this checkout: what it \
+             writes now could be undone too, and its turn would show the undo as its own \
+             change.\nWait until its turn ends, or use --force to undo anyway.\n"
+        )
+    );
     s.ok(&["wait", &slow, "--timeout", "10"]);
     let a = s.settled_turn(&fast, 1);
     let b = s.settled_turn(&slow, 1);
@@ -1782,16 +1790,19 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
         .map(|t| t["input"].as_str().unwrap_or("").to_string())
         .collect();
     assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let me = format!(
+        "You are rev ({rev}), the reviewer: a change credited to {rev}, or made in its turns, is your own. "
+    );
     assert!(
         tasks[0].starts_with(&format!(
-            "Odnu asks you to review alpha ({alpha}) turn 1. Read it with `odnu show {alpha} 1`:"
+            "{me}Odnu asks you to review alpha ({alpha}) turn 1. Read it with `odnu show {alpha} 1`:"
         )),
         "{}",
         tasks[0]
     );
     assert!(
         tasks[1].starts_with(&format!(
-            "Odnu asks you to review alpha ({alpha}) turns 2 and 3. Read each with `odnu show {alpha} 2` and `odnu show {alpha} 3`:"
+            "{me}Odnu asks you to review alpha ({alpha}) turns 2 and 3. Read each with `odnu show {alpha} 2` and `odnu show {alpha} 3`:"
         )),
         "{}",
         tasks[1]
@@ -1813,9 +1824,18 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
         "{shown}"
     );
     assert!(
-        shown.contains("\n## What it changed\ndiff --git "),
+        shown.contains(
+            "\n## What it changed\nM NOTES.fake.md +1 -0\nA fake-out/2.txt +1 -0\n\ndiff --git "
+        ),
         "{shown}"
     );
+    // `odnu ls` says which one reviews.
+    let ls = s.ok(&["ls"]);
+    let row = ls
+        .lines()
+        .find(|l| l.starts_with(&format!("{rev} ")))
+        .unwrap();
+    assert!(row.contains(" reviewer · "), "{ls}");
     // The reviewer's own turns are never reviewed, and asking goes to it.
     assert_eq!(s.turns(&[&rev])[0]["review"], "empty");
     let out = s.cli(&["ask", &rev, "1"]);
@@ -2372,6 +2392,123 @@ fn the_tui_flashes_a_notice_and_acks_it_only_once_you_look() {
 }
 
 #[test]
+fn a_notice_is_not_acknowledged_by_a_key_typed_as_it_arrives() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let sh = first_field(&inner(&["run", "--bg", "--name", "sh1", "--", "sh"]));
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("sh1")).then_some(text)
+    });
+    inner(&[
+        "send",
+        &sh,
+        r"printf '\033]777;notify;Termaxa;refused: not here (x)\007'",
+    ]);
+    s.eventually("the flash", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("refused: not here")).then_some(text)
+    });
+    // Typed as it arrived: the key was on its way, the notice stays.
+    s.ok(&["send", &tui, "--no-enter", "x"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(in_get(&sh)["attention"]["reason"], "notice");
+    // Typed once it has been up a while: that is looking at it.
+    std::thread::sleep(Duration::from_millis(3000));
+    s.ok(&["send", &tui, "--no-enter", "y"]);
+    s.eventually("acked", Duration::from_secs(5), || {
+        let t = in_get(&sh);
+        (!t["attention"].is_null()).then(|| t.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
+fn the_reviewer_is_marked_and_an_enter_typed_into_it_waits_for_a_second() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_turns = |id: &str| -> Vec<Value> {
+        serde_json::from_str(&inner(&["turns", "--json", id])).unwrap()
+    };
+    let home = s.repo("rev-home");
+    let rev = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "rev",
+        "--cwd",
+        home.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE_REVIEWER_AGENT,
+    ]));
+    std::thread::sleep(Duration::from_millis(500));
+    inner(&["reviewer", &rev]);
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    // The sidebar's second line for it, and its pane's title.
+    s.eventually(
+        "marked in the sidebar and the title",
+        Duration::from_secs(6),
+        || {
+            let text = s.ok(&["read", &tui]);
+            (!(text.lines().any(|l| l.starts_with("   reviewer · Ready "))
+                && text.contains(&format!("│ rev {rev} · reviewer · idle"))))
+            .then_some(text)
+        },
+    );
+    // Typed by hand: the Enter waits.
+    s.ok(&["send", &tui, "--no-enter", "check this"]);
+    s.ok(&["keys", &tui, "enter"]);
+    s.eventually("the warning", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains(&format!(
+            "rev {rev} is the reviewer: Odnu types its tasks in · Enter again sends this to it anyway"
+        )))
+        .then_some(text)
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(in_turns(&rev).is_empty(), "nothing sent yet");
+    // A second Enter sends it.
+    s.ok(&["keys", &tui, "enter"]);
+    s.eventually("sent", Duration::from_secs(5), || {
+        let turns = in_turns(&rev);
+        (turns.first().map(|t| t["input"].as_str().unwrap_or("")) != Some("check this"))
+            .then(|| format!("{turns:?}"))
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
 fn a_tui_started_after_a_refusal_shows_it_and_acks_it() {
     let s = Server::start("");
     let inner = |args: &[&str]| {
@@ -2466,14 +2603,14 @@ done"#;
         let text = s.ok(&["read", &tui]);
         (!text.contains("Termaxa: refused: not here. (git push)")).then_some(text)
     });
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(3200));
     assert_eq!(
         in_get(&a)["attention"]["reason"],
         "notice",
         "on screen is not seen"
     );
 
-    // Typing into it is looking at it.
+    // Typing into it, once it has been up a few seconds, is looking at it.
     s.ok(&["send", &tui, "--no-enter", "x"]);
     s.eventually("acked by typing", Duration::from_secs(5), || {
         let t = in_get(&a);
