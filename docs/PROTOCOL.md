@@ -257,13 +257,26 @@ typed and what it prints instead, and are marked `inferred`:
   undone with the rest. (Before 0.15.0 this was an error.)
 - The reviewer agent's task starts by naming the reviewer itself (`You are NAME
   (ID), the reviewer`), so it knows its own changes in another agent's turn.
+- **The reviewer's own copy:** when the reviewer's terminal was started with
+  `worktree` (`terminal.run`), the server first puts the task's last turn (the latest
+  of its turns and of the later turns it names) in that worktree: a commit of the
+  turn's end snapshot, with its start snapshot as the parent, by `Odnu
+  <odnu@localhost>` and unsigned, checked out detached, then `git clean -fd`
+  (ignored files stay). Not when another running terminal works in that worktree,
+  when the turn was made there or has no snapshot, or when the worktree holds changes
+  not committed and isn't at such a commit already. The task then says where the
+  copy is and to rerun the checks there, or that the folder wasn't refreshed and why.
+  The reviewer's turns in its copy that change files are kept by the server, with a
+  note by `odnu` and no verdict; its next turn's start isn't counted as a change
+  between turns.
 - **A second look:** when a terminal's turn ends while a reviewer is marked, and the
   latest verdict among that terminal's earlier turns is `look` or `problem` (on a
   turn not undone and not being reviewed), that earlier turn is queued again, and
   the task names the later turn to read first. Its answer is a note on the earlier
   turn, as for any task.
 - **Notes from Odnu** (`by: "odnu"`): a review that got no answer; the reviewer's
-  own turn that changed files (verdict `look`); and, after an undo or redo, each turn
+  own turn that changed files (verdict `look`, or none, kept, in its own copy); and,
+  after an undo or redo, each turn
   still `unreviewed` in that checkout that didn't end before the undone turn began,
   whose diff names a file the undo or redo wrote, and whose version of that file
   differs from what is on disk now.

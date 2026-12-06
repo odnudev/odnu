@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 16,000 lines of Rust plus about 7,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 17,000 lines of Rust plus about 8,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -454,12 +454,14 @@ passed over.
 
 One agent can review the work of all the others: one model can check another's, and
 it keeps what it learns about the code from one review to the next. Start it in an
-Odnu terminal, in the folder the other agents work in, and mark it:
+Odnu terminal, in a worktree of its own beside the repository the other agents work
+in, and mark it:
 
 ```sh
-odnu run --bg --name reviewer --cwd ~/code/app -- claude --permission-mode dontAsk \
+odnu run --bg --name reviewer --cwd ~/code/app --worktree -- claude \
+  --setting-sources user --strict-mcp-config --permission-mode dontAsk \
   --disallowedTools Edit Write NotebookEdit \
-  --allowedTools "Bash(odnu show *)" "Bash(odnu note *)"
+  --allowedTools "Bash(odnu show *)" "Bash(odnu note *)" "Bash(cargo test *)"
 odnu attach reviewer      # once: past Claude Code's first questions, then Ctrl-b d
 odnu reviewer reviewer
 ```
@@ -488,8 +490,18 @@ waiting: t2 turn 1
 - **Its answer is a note.** A note from its terminal on a turn it was given takes that
   turn off its hands. A turn it ends without one gets a note from Odnu saying there
   was no review, and so does a task it hasn't started on after a minute.
+- **In a worktree of its own, it checks.** Started with `--worktree`, it works in a
+  copy: before each task Odnu puts there the files as the task's last turn left them,
+  so it can rerun the tests and the build instead of trusting what the agent says it
+  ran, and the task tells it so. Allow the commands those take (`Bash(cargo test *)`
+  above). The copy is made afresh for every task: what isn't in the turn goes, but
+  ignored files (`target/`, `node_modules/`) stay, so builds stay warm, and
+  `git diff HEAD~1` there shows the change. Odnu doesn't make the copy where another
+  agent works, or over changes that aren't committed and aren't its own earlier copy;
+  the task then says the folder wasn't refreshed, and why.
 - **It changes nothing.** Its own turns are never reviewed, and one that changes files
-  gets a note from Odnu, ⚑ worth a look.
+  gets a note from Odnu, ⚑ worth a look. In its own copy, what its checks write is
+  kept instead, with a note saying so: it is no one else's work.
 - **An undone turn leaves the queue.** Asking still reviews one.
 - **A later turn can answer a ⚑.** When an agent's last verdict was ⚑ or ✗, its next
   turn sends that turn back to the reviewer for a second look, naming the later
@@ -497,13 +509,16 @@ waiting: t2 turn 1
   say, or committed). The review command doesn't do this: ask it again with `a`.
 - **A plain note doesn't hide a verdict.** The mark a turn shows is its latest
   verdict; a note without one (from Odnu, say) only adds words.
-- **Start it narrow.** It needs to read files and run `odnu`, nothing more. Taking
-  away Claude Code's tools that edit isn't enough: it can still write through a shell
-  command (one ran `cargo update`). In `dontAsk` mode Claude Code refuses, without
-  asking, every call that would otherwise ask, so the flags above leave it reading
-  files, the shell's read-only commands, `odnu show` and `odnu note`. What it reads
-  was written by other agents and can carry text aimed at it, so the worst a fooled
-  reviewer can do is write a wrong note.
+- **Start it narrow.** It needs to read files, run `odnu` and, in its copy, the
+  checks, nothing more. Taking away Claude Code's tools that edit isn't enough: it can
+  still write through a shell command (one ran `cargo update`). In `dontAsk` mode
+  Claude Code refuses, without asking, every call that would otherwise ask, so the
+  flags above leave it reading files, the shell's read-only commands, `odnu show`,
+  `odnu note` and `cargo test`. Its folder holds what the agents wrote, `.claude/`
+  and `.mcp.json` included: `--setting-sources user` and `--strict-mcp-config` keep
+  Claude Code from taking hooks and servers from there. What it reads can carry text
+  aimed at it, so the worst a fooled reviewer can do is write a wrong note, or run the
+  tests (which run the agents' code, as you would to check it).
 - **A ✓ doesn't keep a turn.** Keeping or undoing stays yours, in the review queue.
 - **It stays the reviewer** through `odnu server stop`, as long as it runs.
   `odnu reviewer --off` ends that, and so does removing its terminal. What was
@@ -650,7 +665,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 118 unit tests and 57 end-to-end tests against a real server process.
+`cargo test` runs 132 unit tests and 73 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -810,6 +825,14 @@ publishes. What they check:
   turn that changes nothing after a ⚑ sends the flagged turn back for a second look,
   naming the later turn; a worker's turn that held a file the reviewer wrote gets a
   note once the reviewer's turn is undone, and a turn without that file doesn't.
+  Started with `--worktree`, it checks each turn in a copy of its own, with the files
+  as that turn left them: what its checks wrote the time before is gone and its build
+  output is still there; what they write is kept with a note instead of flagged, and
+  the copy isn't counted as a change between its turns. With another agent working in
+  its folder there is no copy, and the task says why. Unit tests cover making the
+  copy (`git diff HEAD~1` is the change, and the checkout and its branches are
+  untouched), and refusing a worktree holding work not committed, the checkout the
+  turn was made in, and another repository's.
 - **Other users and long OSCs:** as root, with every folder and socket opened to
   everyone, another user gets nothing from the server or from a terminal's holder,
   and root refuses a server that another user runs. A title of 32 MB leaves the
