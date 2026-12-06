@@ -4684,3 +4684,204 @@ fn a_huge_osc_cannot_make_the_server_hold_it() {
     let grew = server_rss_kib(&s).saturating_sub(before);
     assert!(grew < 16 * 1024, "the server grew by {grew} KiB");
 }
+
+#[test]
+fn an_agent_started_with_a_worktree_works_in_a_checkout_of_its_own() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let base = std::fs::canonicalize(&s.dir).unwrap();
+    let checkout = base.join("app");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let head = git(&repo, &["rev-parse", "--short", "HEAD"]);
+    std::fs::write(repo.join("README.md"), "hello, not committed\n").unwrap();
+    let run = |args: &[&str]| -> (String, String) {
+        let mut all = vec!["run", "--bg", "--cwd", repo.to_str().unwrap()];
+        all.extend_from_slice(args);
+        let out = s.cli(&all);
+        assert!(
+            out.status.success(),
+            "odnu {all:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            first_field(&String::from_utf8_lossy(&out.stdout)),
+            String::from_utf8_lossy(&out.stderr).trim_end().to_string(),
+        )
+    };
+    let alpha_wt = base.join("app.worktrees/alpha");
+    let (alpha, said) = run(&["--name", "alpha", "--worktree", "--", "sh", FAKE]);
+    assert_eq!(
+        said,
+        format!(
+            "alpha {alpha} works in a worktree of its own: {}, on the new branch odnu/alpha from {head}. What isn't committed in {} isn't in it.",
+            alpha_wt.display(),
+            checkout.display()
+        )
+    );
+    let t = s.get(&alpha);
+    assert_eq!(t["cwd"], json!(alpha_wt.display().to_string()));
+    assert_eq!(
+        t["worktree"],
+        json!({"path": alpha_wt.display().to_string(), "branch": "odnu/alpha"})
+    );
+    assert_eq!(
+        std::fs::read_to_string(alpha_wt.join("README.md")).unwrap(),
+        "hello\n",
+        "the commit, not what wasn't committed"
+    );
+    // Its turn is its own, recorded in its worktree; the checkout is left as it was.
+    s.ok(&["send", &alpha, "add the parser"]);
+    let turn = s.settled_turn(&alpha, 1);
+    let files: Vec<&str> = turn["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["NOTES.fake.md", "fake-out/1.txt"]);
+    assert!(alpha_wt.join("NOTES.fake.md").exists());
+    assert!(!repo.join("NOTES.fake.md").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "M README.md");
+    // Agents by name in the checkout: the second hears of the first. The agents in
+    // worktrees and a shell there don't count.
+    let bin = s.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::copy(FAKE, &claude).unwrap();
+    let mut perms = std::fs::metadata(&claude).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&claude, perms).unwrap();
+    let claude = claude.to_str().unwrap();
+    let (beta, said) = run(&["--name", "beta", "--worktree", "--", "sh", FAKE]);
+    assert!(
+        said.starts_with(&format!("beta {beta} works in a worktree of its own: ")),
+        "{said}"
+    );
+    let (shell, said) = run(&["--", "sh"]);
+    assert_eq!(said, "");
+    let (first, said) = run(&["--", "sh", "-c", &format!("exec {claude}")]);
+    assert_eq!(
+        said, "",
+        "sh -c isn't an agent by name, so nothing was looked for"
+    );
+    s.ok(&["kill", &first]);
+    let (first, said) = run(&["--", claude]);
+    assert_eq!(said, "");
+    let (second, said) = run(&["--", claude]);
+    assert_eq!(
+        said,
+        format!(
+            "claude {first} works in this checkout too: what one changes shows in the other's turns, and an undo can take back the other's work. odnu run --worktree gives each agent a checkout of its own."
+        )
+    );
+    // alpha's worktree again, by name: found as it is, with alpha working there.
+    let (third, said) = run(&["--worktree=alpha", "--", claude]);
+    assert_eq!(
+        said,
+        format!(
+            "claude-3 {third} works in a worktree made before: {}, on the branch odnu/alpha.\nalpha {alpha} works in this worktree too: what one changes shows in the other's turns, and an undo can take back the other's work. --worktree=NAME with a name of its own gives it a checkout of its own.",
+            alpha_wt.display()
+        )
+    );
+    assert!(alpha_wt.join("NOTES.fake.md").exists(), "used as it is");
+    for id in [&second, &third, &shell] {
+        s.ok(&["rm", "--force", id]);
+    }
+    // Refused: outside a repository, and a folder of that name that is something else.
+    let out = s.cli(&["run", "--bg", "--worktree", "--", "sh", FAKE]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        format!(
+            "odnu: worktree: {} is not in a git repository",
+            base.display()
+        )
+    );
+    std::fs::create_dir_all(base.join("app.worktrees/stray")).unwrap();
+    let out = s.cli(&[
+        "run",
+        "--bg",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree=stray",
+        "--",
+        "sh",
+        FAKE,
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        format!(
+            "odnu: worktree: {} is there already, and isn't a worktree of {}",
+            base.join("app.worktrees/stray").display(),
+            checkout.display()
+        )
+    );
+    // Kept through a server restart.
+    s.ok(&["server", "stop"]);
+    s.ok(&["server", "start"]);
+    assert_eq!(s.get(&beta)["worktree"]["branch"], "odnu/beta");
+    // Removing its terminal leaves it, and says how to remove it.
+    let out = s.ok(&["rm", "--force", &alpha]);
+    assert_eq!(
+        out.lines().skip(1).collect::<Vec<_>>(),
+        [
+            format!(
+                "Its worktree stays, with all it changed, on the branch odnu/alpha: {}",
+                alpha_wt.display()
+            ),
+            format!(
+                "Once you have what you want from it: git -C {} worktree remove .",
+                alpha_wt.display()
+            ),
+        ]
+    );
+    assert!(alpha_wt.join("NOTES.fake.md").exists());
+}
+
+#[test]
+fn a_worktree_shows_in_its_panes_title() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let id = first_field(&s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "gamma",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    s.eventually("the branch in the title", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text
+            .lines()
+            .any(|l| l.contains(&format!("│ gamma {id} · ")) && l.contains(" · odnu/gamma")))
+        .then_some(text)
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}

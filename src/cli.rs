@@ -144,6 +144,7 @@ async fn run(cli: Cli) -> Result<i32> {
             size,
             no_ledger,
             infer_turns,
+            worktree,
             argv,
         } => {
             let client = open().await?;
@@ -169,9 +170,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
                 "name": name, "labels": pairs(&labels)?, "restart": restart, "parent": parent(),
                 "rows": rows, "cols": cols, "ledger": !no_ledger,
-                "infer_turns": infer_turns.then_some(true),
+                "infer_turns": infer_turns.then_some(true), "worktree": worktree,
             });
-            let t = info(client.call("terminal.run", params).await?)?;
+            let reply = client.call("terminal.run", params).await?;
+            let t = info(reply.clone())?;
+            for line in started_where(&t, &reply) {
+                eprintln!("{line}");
+            }
             if bg {
                 println!("{}\t{}", t.id, t.name);
                 return Ok(0);
@@ -319,12 +324,24 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Kill { id } => simple(open().await?, "terminal.kill", json!({"id": id})).await,
         Cmd::Restart { id } => simple(open().await?, "terminal.restart", json!({"id": id})).await,
         Cmd::Rm { id, force } => {
-            simple(
-                open().await?,
-                "terminal.rm",
-                json!({"id": id, "force": force}),
-            )
-            .await
+            let client = open().await?;
+            let t = info(
+                client
+                    .call("terminal.rm", json!({"id": id, "force": force}))
+                    .await?,
+            )?;
+            println!("{} {} {}", t.id, t.name, t.summary);
+            if let Some(w) = &t.worktree {
+                println!(
+                    "Its worktree stays, with all it changed, on the branch {}: {}",
+                    w.branch, w.path
+                );
+                println!(
+                    "Once you have what you want from it: git -C {} worktree remove .",
+                    sh_word(&w.path)
+                );
+            }
+            Ok(0)
         }
         Cmd::Ack { id } => simple(open().await?, "terminal.ack", json!({"id": id})).await,
         Cmd::Rename { id, name } => {
@@ -1059,6 +1076,70 @@ async fn review(
         }
     }
     Ok(0)
+}
+
+/// What `odnu run` says about where it started the program: in a worktree of its own,
+/// or in a checkout where other agents work too.
+fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(w) = &t.worktree {
+        let more = &reply["worktree"];
+        if more["created"].as_bool() == Some(true) {
+            let from = more["from"].as_str().filter(|f| !f.is_empty());
+            let mut line = format!(
+                "{} {} works in a worktree of its own: {}, on the new branch {}{}.",
+                t.name,
+                t.id,
+                w.path,
+                w.branch,
+                from.map(|f| format!(" from {f}")).unwrap_or_default()
+            );
+            if more["dirty"].as_bool() == Some(true) {
+                let repo = more["repo"].as_str().unwrap_or("the checkout");
+                line.push_str(&format!(" What isn't committed in {repo} isn't in it."));
+            }
+            lines.push(line);
+        } else {
+            lines.push(format!(
+                "{} {} works in a worktree made before: {}, on the branch {}.",
+                t.name, t.id, w.path, w.branch
+            ));
+        }
+    }
+    let others: Vec<&str> = reply["shares_checkout_with"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !others.is_empty() {
+        let place = match t.worktree {
+            Some(_) => "this worktree",
+            None => "this checkout",
+        };
+        let (who, verb) = match others.as_slice() {
+            [one] => (one.to_string(), "works"),
+            [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "work"),
+            [] => unreachable!(),
+        };
+        let fix = match t.worktree {
+            Some(_) => "--worktree=NAME with a name of its own gives it a checkout of its own",
+            None => "odnu run --worktree gives each agent a checkout of its own",
+        };
+        lines.push(format!(
+            "{who} {verb} in {place} too: what one changes shows in the other's turns, and an undo can take back the other's work. {fix}."
+        ));
+    }
+    lines
+}
+
+/// A path as one word for a shell: quoted when it needs to be.
+fn sh_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%=~".contains(c));
+    match plain {
+        true => s.to_string(),
+        false => format!("'{}'", s.replace('\'', "'\\''")),
+    }
 }
 
 async fn simple(client: Client, method: &str, params: Value) -> Result<i32> {

@@ -51,7 +51,7 @@ Terminals are addressed by id (`t3`) or by name.
 
 | method | params | result |
 |---|---|---|
-| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name) | TerminalInfo |
+| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name), `worktree?` (start it in a git worktree of its own; see below) | TerminalInfo, and with `worktree` its `repo`, `created`, `from` and `dirty` (below); `shares_checkout_with[]` when other agents work where it starts (below) |
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
@@ -80,6 +80,23 @@ Notes:
   `quiet_ms`, counted from the later of the last output and the program's start),
   `attention`, `exit`, `timeout`, `removed`. To wait for a reply to something you
   just sent, pass `after_turn` and `since_ms` from the `send` result.
+- **`run` with `worktree`** (feature `worktrees`) starts the program in a git worktree
+  of its own, beside the checkout `cwd` is in: `REPO.worktrees/NAME`, on the branch
+  `odnu/NAME`, made from the commit checked out there. `NAME` is the value given, or
+  the terminal's name when it is empty, cleaned to letters, digits, `.`, `_` and `-`.
+  A worktree of that name made before is used again as it is. The program starts in
+  the same folder inside it as `cwd` is in the checkout, or the nearest folder above
+  it there. It is refused (`-32602`) when `cwd` isn't in a git repository, the
+  repository has no commit yet, or the folder is there and isn't one of its
+  worktrees. Git hooks don't run. The result's `worktree` adds `repo` (the checkout
+  it was made from) and `created`, and when it was made now, `from` (the commit,
+  short) and `dirty` (the checkout had changes not committed, which aren't in it).
+  `terminal.rm` leaves the worktree and its branch where they are.
+- **`run`'s `shares_checkout_with[]`**, `"NAME ID"` each: other running terminals
+  with an agent working in the checkout (or worktree) the new one starts in. Only for
+  a program that is an agent Odnu knows by its command name (`claude`, `codex`,
+  `gemini` and others); the others count when they are one by name, report status,
+  or have turns. Absent when there are none.
 - **`kill`** ends the whole session, not just the leader, and stops restart policies.
 - **`attach`**: the response carries a snapshot (escape sequences that redraw the
   screen and its input modes). Output notifications follow, in order. A viewer that
@@ -356,6 +373,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
+| `worktree` | `{path, branch}`: the git worktree it was started in (`terminal.run` with `worktree`); absent otherwise |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 | `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest verdict among its notes (`ok`, `look`, `problem`), else `note` when none has one; absent when the turn has no notes. |
 

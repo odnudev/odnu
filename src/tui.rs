@@ -2904,6 +2904,9 @@ impl Ui {
         if let Some(app) = t.app() {
             put(buf, &format!(" · {app}"), style.fg(Color::DarkGray));
         }
+        if let Some(w) = &t.worktree {
+            put(buf, &format!(" · {}", w.branch), style.fg(Color::DarkGray));
+        }
         let msg = t
             .attention
             .as_ref()

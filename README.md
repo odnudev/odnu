@@ -249,8 +249,8 @@ How it stays safe and honest:
   credited to the agents whose edit calls wrote it while the turn was open. Undo then
   leaves alone the files that only another agent wrote, and asks for `--force` before
   it touches a file both wrote. A file no call wrote (a formatter's output, say) can't
-  be credited, and undo treats it as before. One worktree per agent still gives the
-  cleanest turns.
+  be credited, and undo treats it as before. A worktree for each agent still gives
+  the cleanest turns: `odnu run --worktree` makes one (below).
 - **Edits between turns are flagged and left out.** Files changed before a turn
   started, by you or another tool, are not counted in it, and the turn notes
   that this happened.
@@ -278,6 +278,38 @@ review stay until reviewed; reviewed ones are dropped after 30 days, and their
 snapshots go at the next `git gc`. The repositories with a ledger are listed in
 `~/.local/state/odnu/ledgers`, so they are found again; deleting the ref
 (`git update-ref -d refs/odnu/ledger`) forgets a repository's ledger.
+
+### A worktree for each agent
+
+Agents in one checkout share its files: each one's turns can show the other's
+changes, and undoing one can take back the other's work. `--worktree` starts an agent
+in a checkout of its own, a git worktree beside the repository:
+
+```console
+~/code/app$ odnu run --worktree -- claude
+claude t1 works in a worktree of its own: /home/me/code/app.worktrees/claude, on the new branch odnu/claude from 1a2b3c4.
+~/code/app$ odnu run --worktree=docs -- codex
+codex t2 works in a worktree of its own: /home/me/code/app.worktrees/docs, on the new branch odnu/docs from 1a2b3c4.
+```
+
+- **Beside the repository, on a branch of its own:** `REPO.worktrees/NAME`, on the
+  branch `odnu/NAME`, from the commit checked out. What isn't committed isn't in it,
+  and `odnu run` says so. NAME is the terminal's name unless you give one.
+- **Found again.** A worktree of that name made before is used as it is, with its
+  branch and what is in it, so an agent can come back to its work. A folder of that
+  name that isn't one of the repository's worktrees is refused.
+- **The same place inside it.** The agent starts in the folder you were in, inside
+  the worktree (or the nearest folder above it there, as git keeps no empty folder).
+  Its turns are recorded and saved there like in any checkout. Its pane's title
+  shows the branch, and `odnu get` its `worktree`.
+- **Nothing from the repository runs** to make it: git hooks are off for that.
+- **An agent started where another works is told.** Without `--worktree`, `odnu run`
+  names the agents already working in that checkout (Claude Code, Codex, Gemini CLI
+  and other agents it knows by name, and any program that reports its status; a
+  shell or a dev server doesn't count).
+- **It stays when its terminal goes.** `odnu rm` says where it is and how to remove
+  it: `git -C PATH worktree remove .`, which refuses while anything in it isn't
+  committed. Its branch stays too, to merge or delete.
 
 ### Agents that report nothing
 
@@ -806,6 +838,17 @@ publishes. What they check:
   overlap. Each file is credited to the agent that wrote it, or to both. Undo stops
   at the file both wrote, and with `--force` leaves the other agent's own file alone.
   A unit test covers what counts: edit calls that worked, made during the turn.
+- **A worktree for each agent:** `odnu run --worktree` starts a stand-in agent in a
+  worktree beside the repository, on a branch of its own from the commit checked out,
+  without what wasn't committed, and says so. Its turn is recorded there, and the
+  checkout is left as it was. The same name again finds it as it is and names who
+  works there. An agent started by name in a checkout where another works hears of
+  it; one in a worktree, a shell and `sh -c` don't count. Outside a repository, or
+  with a folder of that name that isn't a worktree, it is refused. The worktree is
+  kept through a server restart and shown in its pane's title, and `odnu rm` leaves
+  it and says how to remove it. Unit tests cover the names, starting in the same
+  folder inside it, finding one again, git hooks not running, and which programs
+  count as agents.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -1008,6 +1051,8 @@ repository, and Codex or Gemini CLI with a real model.
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). What waits for the reviewer agent doesn't outlive the
   server.
+- **Worktrees:** Odnu makes them and leaves them: merging an agent's branch, and
+  removing its worktree, are yours. `odnu wrap` doesn't make one.
 
 ## Layout
 
@@ -1023,6 +1068,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
+| `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository, or found again |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
