@@ -5023,3 +5023,380 @@ fn a_reviewer_in_a_worktree_checks_each_turn_in_a_copy_of_its_own() {
         "{input}"
     );
 }
+
+/// A file a test runs: written, and made runnable.
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// A stand-in Claude Code that writes down how it was started, then acts as the
+/// stand-in agent; and a stand-in Termaxa of this version.
+fn claude_and_termaxa(bin: &Path, args: &Path, version: Option<&str>) {
+    std::fs::create_dir_all(bin).unwrap();
+    script(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexec sh {FAKE}\n",
+            args.display()
+        ),
+    );
+    let termaxa = bin.join("termaxa");
+    match version {
+        Some(v) => script(&termaxa, &format!("#!/bin/sh\necho 'termaxa {v}'\n")),
+        None => {
+            let _ = std::fs::remove_file(&termaxa);
+        }
+    }
+}
+
+/// The lines a stand-in Claude Code was started with, once it has been.
+fn started_with(s: &Server, args: &Path) -> Vec<String> {
+    s.eventually("the stand-in Claude Code", Duration::from_secs(10), || {
+        (!args.exists()).then(|| "not started".to_string())
+    });
+    std::fs::read_to_string(args)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn termaxa_watches_the_claude_code_odnu_starts_once_it_is_on_and_not_otherwise() {
+    let s = Server::start("");
+    let bin = s.dir.join("bin");
+    let args = s.dir.join("claude-args");
+    claude_and_termaxa(&bin, &args, Some("0.26.2"));
+    let conf = s.dir.join("claude-config");
+    std::fs::create_dir_all(&conf).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let odnu = |a: &[&str]| -> (String, String) {
+        let out = s
+            .cmd()
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &conf)
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "odnu {a:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).trim_end().to_string(),
+        )
+    };
+    let claude = bin.join("claude");
+    let claude = claude.to_str().unwrap();
+    let dir = s.dir.to_str().unwrap();
+    let start = |more: &[&str]| -> (Vec<String>, String, String) {
+        let _ = std::fs::remove_file(&args);
+        let mut a = vec!["run", "--bg", "--cwd", dir, "--", claude];
+        a.extend_from_slice(more);
+        let (out, said) = odnu(&a);
+        (started_with(&s, &args), said, first_field(&out))
+    };
+    let settings = s.dir.join("state/termaxa/claude-settings.json");
+    let settings_arg = settings.display().to_string();
+    let lines = |out: String| out.lines().map(String::from).collect::<Vec<_>>();
+    assert_eq!(
+        lines(odnu(&["termaxa"]).0),
+        [
+            format!("Termaxa 0.26.2 is installed: {}/termaxa", bin.display()),
+            "Its Claude Code plugin isn't on here.".to_string(),
+            "Odnu hasn't asked yet: it asks the first time it starts Claude Code where you can answer. `odnu termaxa on` watches now.".to_string(),
+        ]
+    );
+    // Not asked (no terminal here to answer): started as it is.
+    let (argv, said, _) = start(&["--resume"]);
+    assert_eq!((argv, said.as_str()), (vec!["--resume".to_string()], ""));
+    assert_eq!(
+        lines(odnu(&["termaxa", "on"]).0)[2],
+        "Odnu watches the Claude Code sessions it starts. `odnu termaxa off` stops that."
+    );
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(s.dir.join("state/termaxa.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept["watch"], true);
+    // On: the plugin's hooks, with this termaxa, for this session alone.
+    let (argv, said, _) = start(&["--resume"]);
+    assert_eq!(argv, ["--settings", &settings_arg, "--resume"]);
+    assert_eq!(said, "");
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let command = format!("{}/termaxa hook --plugin", bin.display());
+    assert_eq!(
+        hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        json!(command)
+    );
+    assert_eq!(
+        hooks["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+    assert_eq!(
+        hooks["hooks"]["PreToolUse"][1]["hooks"][0]["onFailure"],
+        "block"
+    );
+    assert_eq!(
+        hooks["hooks"]["PostToolUse"][1]["hooks"][0]["command"],
+        json!(command)
+    );
+    // Settings of its own, which Odnu's would replace: said, and left alone.
+    let (argv, said, _) = start(&["--settings", "mine.json"]);
+    assert_eq!(argv, ["--settings", "mine.json"]);
+    assert_eq!(
+        said,
+        "Termaxa isn't watching this session: it was given settings of its own (--settings), which Odnu's would replace. `odnu termaxa` says more."
+    );
+    // One of its commands: nothing to watch, nothing said.
+    let (argv, said, _) = start(&["update"]);
+    assert_eq!((argv, said.as_str()), (vec!["update".to_string()], ""));
+    // The plugin on: its own hooks watch, and Odnu adds none.
+    std::fs::write(
+        conf.join("settings.json"),
+        r#"{"enabledPlugins": {"termaxa@termaxa": true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        lines(odnu(&["termaxa"]).0)[1],
+        "Its Claude Code plugin is on here: it watches every Claude Code session itself."
+    );
+    let (argv, said, _) = start(&["--resume"]);
+    assert_eq!((argv, said.as_str()), (vec!["--resume".to_string()], ""));
+    std::fs::remove_file(conf.join("settings.json")).unwrap();
+    // Too old a termaxa, and none: said, and nothing that would refuse every command.
+    claude_and_termaxa(&bin, &args, Some("0.22.0"));
+    let (argv, said, _) = start(&["--resume"]);
+    assert_eq!(argv, ["--resume"]);
+    assert_eq!(
+        said,
+        "Termaxa isn't watching this session: termaxa 0.22.0 is older than 0.23.0, the first whose hook can watch. `odnu termaxa` says more."
+    );
+    claude_and_termaxa(&bin, &args, None);
+    let (argv, said, _) = start(&["--resume"]);
+    assert_eq!(argv, ["--resume"]);
+    assert_eq!(
+        said,
+        "Termaxa isn't watching this session: termaxa isn't on its PATH. `odnu termaxa` says more."
+    );
+    // Started again once watching is off: without the hooks.
+    claude_and_termaxa(&bin, &args, Some("0.26.2"));
+    let (argv, _, id) = start(&["--resume"]);
+    assert_eq!(argv, ["--settings", &settings_arg, "--resume"]);
+    assert_eq!(
+        lines(odnu(&["termaxa", "off"]).0)[2],
+        "Odnu doesn't watch the Claude Code sessions it starts. `odnu termaxa on` does."
+    );
+    std::fs::remove_file(&args).unwrap();
+    odnu(&["restart", &id]);
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+}
+
+/// A stand-in Claude Code that writes down how it was started, and is done.
+fn quick_claude(bin: &Path, args: &Path) {
+    script(
+        &bin.join("claude"),
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", args.display()),
+    );
+}
+
+#[test]
+fn termaxa_is_offered_once_where_someone_can_answer() {
+    let s = Server::start("");
+    let bin = s.dir.join("bin");
+    let args = s.dir.join("claude-args");
+    claude_and_termaxa(&bin, &args, Some("0.26.2"));
+    quick_claude(&bin, &args);
+    // A stand-in agent that runs what it is told to in a shell.
+    script(&bin.join("codex"), "#!/bin/sh\nexec sh \"$@\"\n");
+    let conf = s.dir.join("claude-config");
+    std::fs::create_dir_all(&conf).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // `odnu run` in a terminal of its own, where someone can answer: in a shell, or in
+    // an agent; started in the background with `--bg`, or waited for.
+    let asker = |s: &Server, path: &str, name: &str, bg: bool, shell: &str| -> String {
+        let bin = path.split(':').next().unwrap();
+        let run = match bg {
+            true => format!(
+                "{BIN} run --bg --cwd {} -- {bin}/claude --resume",
+                s.dir.display()
+            ),
+            false => format!(
+                "{BIN} run --cwd {} -- {bin}/claude --resume | cat",
+                s.dir.display()
+            ),
+        };
+        let inner = format!("{run}; echo asked-done; sleep 60");
+        let out = s
+            .cmd()
+            .env("PATH", path)
+            .env("CLAUDE_CONFIG_DIR", &conf)
+            .args([
+                "run", "--bg", "--name", name, "--size", "30x100", "--", shell, "-c", &inner,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        first_field(&String::from_utf8_lossy(&out.stdout))
+    };
+    let screen_has = |s: &Server, id: &str, text: &str| {
+        s.eventually(text, Duration::from_secs(10), || {
+            let screen = s.ok(&["read", id]);
+            (!screen.contains(text)).then_some(screen)
+        });
+        s.ok(&["read", id])
+    };
+    // Not asked for a session started in the background, or from inside an agent's
+    // terminal, where the agent could answer for the person.
+    let codex = bin.join("codex").display().to_string();
+    for (name, bg, shell) in [("bg", true, "sh"), ("in-agent", false, codex.as_str())] {
+        let quiet = asker(&s, &path, name, bg, shell);
+        let screen = screen_has(&s, &quiet, "asked-done");
+        assert!(!screen.contains("Watch with Termaxa?"), "{name}: {screen}");
+        assert_eq!(started_with(&s, &args), ["--resume"], "{name}");
+        std::fs::remove_file(&args).unwrap();
+    }
+    // Nor with no terminal to answer at, the program waited for.
+    let out = s
+        .cmd()
+        .env("PATH", &path)
+        .env("CLAUDE_CONFIG_DIR", &conf)
+        .args(["run", "--cwd", s.dir.to_str().unwrap(), "--"])
+        .arg(bin.join("claude"))
+        .arg("--resume")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && !said.contains("Watch with Termaxa?"),
+        "{said}"
+    );
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+    std::fs::remove_file(&args).unwrap();
+    assert!(!s.dir.join("state/termaxa.json").exists());
+    let first = asker(&s, &path, "first", false, "sh");
+    let screen = screen_has(&s, &first, "Watch with Termaxa? [y/n]");
+    assert!(screen.contains(
+        "Termaxa 0.26.2 is installed, and can watch the Claude Code sessions Odnu starts."
+    ));
+    assert!(screen.contains("Yes watches from this session on."));
+    assert!(
+        screen.contains("Not now: Odnu doesn't ask again, and `odnu termaxa on` watches later.")
+    );
+    // No answer (the input ends): nothing kept, and asked again next time.
+    s.ok(&["keys", &first, "ctrl-d"]);
+    screen_has(&s, &first, "asked-done");
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+    assert!(!s.dir.join("state/termaxa.json").exists());
+    std::fs::remove_file(&args).unwrap();
+    let second = asker(&s, &path, "second", false, "sh");
+    screen_has(&s, &second, "Watch with Termaxa? [y/n]");
+    s.ok(&["send", &second, "maybe"]);
+    screen_has(&s, &second, "Type y or n.");
+    s.ok(&["send", &second, "n"]);
+    let screen = screen_has(&s, &second, "asked-done");
+    assert!(screen.contains("Not now: Odnu won't ask again. `odnu termaxa on` watches later."));
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+    // Asked once.
+    std::fs::remove_file(&args).unwrap();
+    let third = asker(&s, &path, "third", false, "sh");
+    let screen = screen_has(&s, &third, "asked-done");
+    assert!(!screen.contains("Watch with Termaxa?"), "{screen}");
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+
+    // Yes, with no Termaxa yet: installed with Homebrew first, then watching.
+    let s = Server::start("");
+    let bin = s.dir.join("bin");
+    let tools = s.dir.join("installed");
+    std::fs::create_dir_all(&tools).unwrap();
+    let args = s.dir.join("claude-args");
+    claude_and_termaxa(&bin, &args, None);
+    quick_claude(&bin, &args);
+    script(
+        &bin.join("brew"),
+        &format!(
+            "#!/bin/sh\n[ \"$*\" = 'install termaxa/tap/termaxa' ] || exit 1\nprintf '#!/bin/sh\\necho termaxa 0.26.2\\n' > {t}/termaxa\nchmod +x {t}/termaxa\necho 'brewed termaxa'\n",
+            t = tools.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}:{}",
+        bin.display(),
+        tools.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let fourth = asker(&s, &path, "fourth", false, "sh");
+    let screen = screen_has(&s, &fourth, "Watch with Termaxa? [y/n]");
+    assert!(screen.contains("Termaxa can watch the Claude Code sessions Odnu starts."));
+    assert!(screen.contains("Yes runs `brew install termaxa/tap/termaxa` first."));
+    s.ok(&["send", &fourth, "y"]);
+    let screen = screen_has(&s, &fourth, "asked-done");
+    assert!(
+        screen.contains("Running: brew install termaxa/tap/termaxa"),
+        "{screen}"
+    );
+    assert!(screen.contains("brewed termaxa"));
+    assert!(screen.contains(
+        "Termaxa 0.26.2 watches this session, and each Claude Code session Odnu starts from now on."
+    ));
+    let settings = s.dir.join("state/termaxa/claude-settings.json");
+    assert_eq!(
+        started_with(&s, &args),
+        ["--settings", &settings.display().to_string(), "--resume"]
+    );
+}
+
+#[test]
+fn the_config_decides_for_termaxa_and_odnu_wrap_gets_its_hooks_too() {
+    let s = Server::start("[termaxa]\nwatch = true\n");
+    let bin = s.dir.join("bin");
+    let args = s.dir.join("claude-args");
+    claude_and_termaxa(&bin, &args, Some("0.26.2"));
+    let conf = s.dir.join("claude-config");
+    std::fs::create_dir_all(&conf).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let odnu = |a: &[&str]| -> String {
+        let out = s
+            .cmd()
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &conf)
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "odnu {a:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let watched = "Odnu watches the Claude Code sessions it starts: `watch = true` under [termaxa] in the config says so.";
+    assert_eq!(odnu(&["termaxa"]).lines().nth(2), Some(watched));
+    // An answer doesn't override the config.
+    assert_eq!(odnu(&["termaxa", "off"]).lines().nth(2), Some(watched));
+    // `odnu wrap`, in a pane standing in for tmux's: the same hooks.
+    let claude = bin.join("claude");
+    odnu(&[
+        "run",
+        "--bg",
+        "--name",
+        "pane",
+        "--size",
+        "20x90",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "wrap",
+        "--",
+        claude.to_str().unwrap(),
+        "--resume",
+    ]);
+    let settings = s.dir.join("state/termaxa/claude-settings.json");
+    assert_eq!(
+        started_with(&s, &args),
+        ["--settings", &settings.display().to_string(), "--resume"]
+    );
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}

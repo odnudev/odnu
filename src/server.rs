@@ -15,6 +15,7 @@ use crate::proto::{
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
 use crate::term::{Effect, Emulator};
+use crate::termaxa;
 use crate::worktree;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
@@ -1085,6 +1086,8 @@ pub struct Core {
     /// Turns waiting for a second look: the agent's later turn that may answer the
     /// reviewer's ⚑ or ✗ on them.
     review_again: HashMap<(u64, u32), u32>,
+    /// The answer to Odnu's Termaxa question, as kept in the state folder.
+    termaxa_watch: Option<bool>,
 }
 
 /// One task for the reviewer agent: one agent's turns, typed into the reviewer's
@@ -1454,12 +1457,16 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
     let socket = core.socket.clone();
     let dir = core.held_dir.clone();
     let started_ms = core.started_ms;
+    let watch = termaxa_watch(core).0 == Some(true);
     let t = core
         .terms
         .get_mut(&id)
         .ok_or_else(|| anyhow!("no terminal t{id}"))?;
     let (rows, cols) = t.emu.size();
     t.session = Some(session_key(t, started_ms));
+    // Started again: without Termaxa's hooks once watching is off or termaxa is gone,
+    // which would refuse every command.
+    t.spec.argv = termaxa::still_watched(&t.spec.argv, &t.spec.env, watch, &paths::state_dir());
     let spec = hold::Spec {
         argv: t.spec.argv.clone(),
         cwd: t.spec.cwd.clone(),
@@ -1992,6 +1999,9 @@ async fn dispatch(
             return None;
         }
         "terminal.run" => run(shared, p).await,
+        "termaxa.status" => termaxa_status(shared, p).await,
+        "termaxa.answer" => termaxa_answer(shared, p).await,
+        "termaxa.argv" => termaxa_argv(shared, p).await,
         "wrap.open" => wrap_open(shared, conn, p),
         "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit"
         | "wrap.pause" => {
@@ -2398,9 +2408,14 @@ fn is_agent(argv: &[String]) -> bool {
 /// options and variables, without an npm scope, a version and a `.js`:
 /// `npx -y @google/gemini-cli@latest` is `gemini-cli`.
 fn program_name(argv: &[String]) -> Option<&str> {
+    program_at(argv).map(|(_, name)| name)
+}
+
+/// The same, with where the program is in `argv`.
+pub(crate) fn program_at(argv: &[String]) -> Option<(usize, &str)> {
     const LAUNCHERS: &[&str] = &["env", "npx", "bunx", "pnpx", "node", "bun"];
     let mut launcher: Option<&str> = None;
-    for arg in argv {
+    for (at, arg) in argv.iter().enumerate() {
         if launcher.is_some() && arg.starts_with('-') {
             continue;
         }
@@ -2417,7 +2432,7 @@ fn program_name(argv: &[String]) -> Option<&str> {
             launcher = Some(l);
             continue;
         }
-        return Some(name);
+        return Some((at, name));
     }
     None
 }
@@ -2474,7 +2489,156 @@ async fn run(shared: &Shared, p: Value) -> Reply {
     .await
     .map_err(|e| (code::SPAWN, e.to_string()))?;
     let (made, checkout) = found.map_err(|e| (code::PARAMS, format!("worktree: {e}")))?;
-    start(shared, q, made, checkout)
+    // Claude Code, while Termaxa is to watch: its hooks go in, or the reply says why not.
+    let mut watched = None;
+    if termaxa::is_claude(&q.argv) {
+        let (watch, env) = {
+            let core = lock(shared);
+            (
+                termaxa_watch(&core).0,
+                program_env_of(&core, q.env.as_ref()),
+            )
+        };
+        if watch == Some(true) {
+            let at = match &made {
+                Some(m) => m.cwd.clone(),
+                None => q
+                    .cwd
+                    .as_deref()
+                    .map(paths::expand)
+                    .unwrap_or_else(paths::home),
+            };
+            let argv = q.argv.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                termaxa::prepare(&argv, &env, &at, &paths::state_dir())
+            })
+            .await
+            .map_err(|e| (code::SPAWN, e.to_string()))?;
+            if let Some(argv) = &ready.argv {
+                q.argv = argv.clone();
+            }
+            watched = Some(ready.to_json());
+        }
+    }
+    let mut reply = start(shared, q, made, checkout)?;
+    if let Some(t) = watched {
+        reply["termaxa"] = t;
+    }
+    Ok(reply)
+}
+
+/// Whether Termaxa is to watch the Claude Code sessions Odnu starts: the config's
+/// word, else the answer to Odnu's question, and which it was; none before either.
+fn termaxa_watch(core: &Core) -> (Option<bool>, Option<&'static str>) {
+    match (core.config.termaxa.watch, core.termaxa_watch) {
+        (Some(w), _) => (Some(w), Some("config")),
+        (None, Some(w)) => (Some(w), Some("answer")),
+        (None, None) => (None, None),
+    }
+}
+
+/// The environment a program started with `env` gets: that, or the login one.
+fn program_env_of(core: &Core, env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
+    match env {
+        Some(m) => m.clone().into_iter().collect(),
+        None => core.login_env.clone(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TermaxaParams {
+    cwd: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+    argv: Vec<String>,
+    watch: Option<bool>,
+    parent: Option<String>,
+}
+
+/// `termaxa.status`: Termaxa as found where a program started with `env` in `cwd`
+/// would find it, its plugin there, the answer, and whether to ask.
+async fn termaxa_status(shared: &Shared, p: Value) -> Reply {
+    let q: TermaxaParams = params(p)?;
+    let (watch, by, env, from_agent) = {
+        let core = lock(shared);
+        let (watch, by) = termaxa_watch(&core);
+        // Asked from inside an agent's terminal, the agent could answer for the person.
+        let from_agent = q
+            .parent
+            .as_deref()
+            .and_then(|p| core.find(p))
+            .and_then(|id| core.terms.get(&id))
+            .is_some_and(|t| is_agent(&t.spec.argv));
+        (watch, by, program_env_of(&core, q.env.as_ref()), from_agent)
+    };
+    let cwd = q
+        .cwd
+        .as_deref()
+        .map(paths::expand)
+        .unwrap_or_else(paths::home);
+    let (found, plugin) =
+        tokio::task::spawn_blocking(move || (termaxa::found(&env), termaxa::plugin_on(&env, &cwd)))
+            .await
+            .map_err(|e| (code::SPAWN, e.to_string()))?;
+    Ok(json!({
+        "installed": found,
+        "min": termaxa::show(termaxa::MIN),
+        "plugin": plugin,
+        "watch": watch,
+        "set_by": by,
+        "offer": watch.is_none() && !plugin && !from_agent,
+    }))
+}
+
+/// `termaxa.answer`: keep the answer to Odnu's question (`watch`), then the status.
+async fn termaxa_answer(shared: &Shared, p: Value) -> Reply {
+    let q: TermaxaParams = params(p.clone())?;
+    let Some(watch) = q.watch else {
+        return Err((code::PARAMS, "watch is true or false".into()));
+    };
+    let state = paths::state_dir();
+    tokio::task::spawn_blocking(move || termaxa::save_answer(&state, watch))
+        .await
+        .map_err(|e| (code::SPAWN, e.to_string()))?
+        .map_err(|e| {
+            (
+                code::SPAWN,
+                format!(
+                    "{}: {e}",
+                    termaxa::answer_file(&paths::state_dir()).display()
+                ),
+            )
+        })?;
+    lock(shared).termaxa_watch = Some(watch);
+    termaxa_status(shared, p).await
+}
+
+/// `termaxa.argv`: a Claude Code command line as Odnu would start it, for a program
+/// started elsewhere (`odnu wrap`).
+async fn termaxa_argv(shared: &Shared, p: Value) -> Reply {
+    let q: TermaxaParams = params(p)?;
+    let (watch, env) = {
+        let core = lock(shared);
+        (
+            termaxa_watch(&core).0,
+            program_env_of(&core, q.env.as_ref()),
+        )
+    };
+    if watch != Some(true) || !termaxa::is_claude(&q.argv) {
+        return Ok(json!({"argv": q.argv}));
+    }
+    let cwd = q
+        .cwd
+        .as_deref()
+        .map(paths::expand)
+        .unwrap_or_else(paths::home);
+    let argv = q.argv.clone();
+    let ready = tokio::task::spawn_blocking(move || {
+        termaxa::prepare(&argv, &env, &cwd, &paths::state_dir())
+    })
+    .await
+    .map_err(|e| (code::SPAWN, e.to_string()))?;
+    Ok(json!({"argv": ready.argv.clone().unwrap_or(q.argv), "termaxa": ready.to_json()}))
 }
 
 fn start(
@@ -5462,6 +5626,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         review_queue: VecDeque::new(),
         review_task: None,
         review_again: HashMap::new(),
+        termaxa_watch: termaxa::load_answer(&paths::state_dir()),
     }));
     {
         let shared = shared.clone();

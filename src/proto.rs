@@ -32,6 +32,7 @@ pub const FEATURES: &[&str] = &[
     "turns.ask",
     "turns.reviewer",
     "worktrees",
+    "termaxa",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -52,6 +53,18 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "terminal.run",
         "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols, worktree).",
+    ),
+    (
+        "termaxa.status",
+        "Termaxa where a program would find it (cwd, env), its Claude Code plugin, the answer to Odnu's question, and whether to ask it.",
+    ),
+    (
+        "termaxa.answer",
+        "Keep the answer to Odnu's Termaxa question (watch: true or false).",
+    ),
+    (
+        "termaxa.argv",
+        "A Claude Code command line as Odnu would start it, with Termaxa's hooks while it watches (argv, cwd, env).",
     ),
     (
         "terminal.list",

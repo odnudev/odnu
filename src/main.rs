@@ -10,6 +10,7 @@ mod server;
 mod status;
 mod supervise;
 mod term;
+mod termaxa;
 mod tui;
 mod worktree;
 mod wrap;
@@ -307,6 +308,14 @@ pub enum Cmd {
         turn: Option<u32>,
         #[arg(long)]
         json: bool,
+    },
+    /// Termaxa, offered: whether it watches the Claude Code sessions Odnu starts. With
+    /// no word, what is there and what Odnu does with it; `on` watches from the next
+    /// session Odnu starts (installing Termaxa first, with Homebrew or cargo, if it
+    /// isn't there), `off` stops that.
+    Termaxa {
+        #[arg(value_parser = ["on", "off"])]
+        action: Option<String>,
     },
     /// The TUI's review queue: every unreviewed turn, with its diff.
     Review,

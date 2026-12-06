@@ -166,6 +166,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 None => ratatui::crossterm::terminal::size().unwrap_or((80, 24)),
             };
+            // Not for a program started in the background: that is how scripts and
+            // agents start them, and no one there is to answer.
+            let just_on = local && !bg && offer_termaxa(&client, &argv, cwd.as_deref()).await;
             let params = json!({
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
                 "name": name, "labels": pairs(&labels)?, "restart": restart, "parent": parent(),
@@ -175,6 +178,9 @@ async fn run(cli: Cli) -> Result<i32> {
             let reply = client.call("terminal.run", params).await?;
             let t = info(reply.clone())?;
             for line in started_where(&t, &reply) {
+                eprintln!("{line}");
+            }
+            if let Some(line) = termaxa_said(&reply["termaxa"], just_on) {
                 eprintln!("{line}");
             }
             if bg {
@@ -655,6 +661,45 @@ async fn run(cli: Cli) -> Result<i32> {
             print!("{}", crate::review::turn_text(&t, &diff));
             Ok(0)
         }
+        Cmd::Termaxa { action } => {
+            let client = open().await?;
+            let cwd = local
+                .then(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.display().to_string())
+                })
+                .flatten();
+            let env: Vec<(String, String)> = std::env::vars().collect();
+            let params = |more: Value| {
+                let mut p = json!({"cwd": cwd, "env": local.then(|| env_map(&env))});
+                if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+                    p.extend(more.clone());
+                }
+                p
+            };
+            let status = client.call("termaxa.status", params(json!({}))).await?;
+            let status = match action.as_deref() {
+                Some("on") => {
+                    if local && !turn_on_termaxa(&status, &env) {
+                        return Ok(1);
+                    }
+                    client
+                        .call("termaxa.answer", params(json!({"watch": true})))
+                        .await?
+                }
+                Some("off") => {
+                    client
+                        .call("termaxa.answer", params(json!({"watch": false})))
+                        .await?
+                }
+                _ => status,
+            };
+            for line in termaxa_status_lines(&status) {
+                println!("{line}");
+            }
+            Ok(0)
+        }
         Cmd::Reviewer { id, off } => {
             let client = open().await?;
             let r = client
@@ -1131,8 +1176,179 @@ fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
     lines
 }
 
+/// An environment as `terminal.run` and `termaxa.*` take it.
+fn env_map(env: &[(String, String)]) -> BTreeMap<String, String> {
+    env.iter().cloned().collect()
+}
+
+/// The Termaxa offer, made before Odnu starts Claude Code where someone can answer (at
+/// a terminal, and not inside an agent's): asked once, the answer kept by the server.
+/// Whether Termaxa was turned on just now.
+pub(crate) async fn offer_termaxa(client: &Client, argv: &[String], cwd: Option<&str>) -> bool {
+    use crate::termaxa;
+    if !termaxa::is_claude(argv)
+        || !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        return false;
+    }
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let place = json!({"cwd": cwd, "env": env_map(&env), "parent": parent()});
+    // A server from before the offer knows nothing of it.
+    let Ok(status) = client.call("termaxa.status", place.clone()).await else {
+        return false;
+    };
+    if status["offer"].as_bool() != Some(true) {
+        return false;
+    }
+    let (version, new_enough, install) = termaxa_here(&status, &env);
+    eprint!(
+        "{}",
+        termaxa::offer_text(version.as_deref(), new_enough, install.as_deref())
+    );
+    loop {
+        eprint!("Watch with Termaxa? [y/n] ");
+        let mut answer = String::new();
+        // No answer (end of input): nothing is kept, and the question comes again.
+        if matches!(std::io::stdin().read_line(&mut answer), Ok(0) | Err(_)) {
+            eprintln!();
+            return false;
+        }
+        let watch = match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => true,
+            "n" | "no" | "not now" => false,
+            _ => {
+                eprintln!("Type y or n.");
+                continue;
+            }
+        };
+        if watch && !turn_on_termaxa(&status, &env) {
+            return false;
+        }
+        let mut answer = place.clone();
+        answer["watch"] = json!(watch);
+        if client.call("termaxa.answer", answer).await.is_err() {
+            return false;
+        }
+        if !watch {
+            eprintln!("Not now: Odnu won't ask again. `odnu termaxa on` watches later.");
+        }
+        return watch;
+    }
+}
+
+/// Termaxa as `termaxa.status` found it: its version, whether it is new enough to
+/// watch, and the command that installs it (or brings it up to date) when it isn't.
+fn termaxa_here(
+    status: &Value,
+    env: &[(String, String)],
+) -> (Option<String>, bool, Option<Vec<String>>) {
+    use crate::termaxa;
+    let version = status["installed"]["version"].as_str().map(String::from);
+    let new_enough = version
+        .as_deref()
+        .and_then(termaxa::parse_version)
+        .is_some_and(|v| v >= termaxa::MIN);
+    let have = status["installed"]["path"]
+        .as_str()
+        .map(std::path::PathBuf::from);
+    let install = (!new_enough)
+        .then(|| termaxa::installer(env, have.as_deref()))
+        .flatten();
+    (version, new_enough, install)
+}
+
+/// What Yes (or `odnu termaxa on`) does before the answer is kept: install Termaxa, or
+/// bring it up to date, when it isn't new enough to watch. False when that failed.
+fn turn_on_termaxa(status: &Value, env: &[(String, String)]) -> bool {
+    use crate::termaxa;
+    let (_, new_enough, install) = termaxa_here(status, env);
+    if new_enough {
+        return true;
+    }
+    let Some(cmd) = install else {
+        let which = match status["installed"]["version"].as_str() {
+            Some(v) => format!(
+                "Termaxa {} or later (the one here is {v})",
+                termaxa::show(termaxa::MIN)
+            ),
+            None => "Termaxa".to_string(),
+        };
+        eprintln!(
+            "Install {which} with Homebrew (brew install termaxa/tap/termaxa) or cargo \
+             (cargo install termaxa), or from github.com/termaxa/termaxa/releases: the \
+             Claude Code sessions Odnu starts are watched from then on."
+        );
+        return true;
+    };
+    eprintln!("Running: {}", cmd.join(" "));
+    let ran = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
+    if ran.is_ok_and(|s| s.success()) {
+        return true;
+    }
+    eprintln!("That didn't install Termaxa, so nothing changed. `odnu termaxa on` tries again.");
+    false
+}
+
+/// What `odnu run` and `odnu wrap` say about Termaxa: why it isn't watching a session
+/// it is meant to watch, or, right after the person said yes, that it is.
+pub(crate) fn termaxa_said(t: &Value, just_on: bool) -> Option<String> {
+    if let Some(why) = t["why"].as_str() {
+        return Some(format!(
+            "Termaxa isn't watching this session: {why}. `odnu termaxa` says more."
+        ));
+    }
+    if !just_on || t["watching"].as_bool() != Some(true) {
+        return None;
+    }
+    Some(match t["plugin"].as_bool() {
+        Some(true) => "Termaxa's Claude Code plugin watches this session.".to_string(),
+        _ => format!(
+            "Termaxa {} watches this session, and each Claude Code session Odnu starts from now on.",
+            t["version"].as_str().unwrap_or_default()
+        ),
+    })
+}
+
+/// `odnu termaxa`, in words.
+fn termaxa_status_lines(status: &Value) -> Vec<String> {
+    let installed = &status["installed"];
+    let min = status["min"].as_str().unwrap_or("0.23.0");
+    let mut lines = vec![match (installed["path"].as_str(), installed["version"].as_str()) {
+        (None, _) => "Termaxa isn't installed here (brew install termaxa/tap/termaxa, or cargo install termaxa).".to_string(),
+        (Some(path), Some(v)) => {
+            let old = crate::termaxa::parse_version(v)
+                .zip(crate::termaxa::parse_version(min))
+                .is_some_and(|(v, min)| v < min);
+            match old {
+                true => format!("Termaxa {v} is installed ({path}), and watching needs {min} or later."),
+                false => format!("Termaxa {v} is installed: {path}"),
+            }
+        }
+        (Some(path), None) => format!(
+            "Termaxa is at {path}, but {}.",
+            installed["error"].as_str().unwrap_or("its version can't be read")
+        ),
+    }];
+    lines.push(match status["plugin"].as_bool() {
+        Some(true) => {
+            "Its Claude Code plugin is on here: it watches every Claude Code session itself.".into()
+        }
+        _ => "Its Claude Code plugin isn't on here.".into(),
+    });
+    let config = status["set_by"].as_str() == Some("config");
+    lines.push(match (status["watch"].as_bool(), config) {
+        (Some(true), true) => "Odnu watches the Claude Code sessions it starts: `watch = true` under [termaxa] in the config says so.".into(),
+        (Some(false), true) => "Odnu doesn't watch the Claude Code sessions it starts: `watch = false` under [termaxa] in the config says so.".into(),
+        (Some(true), false) => "Odnu watches the Claude Code sessions it starts. `odnu termaxa off` stops that.".into(),
+        (Some(false), false) => "Odnu doesn't watch the Claude Code sessions it starts. `odnu termaxa on` does.".into(),
+        (None, _) => "Odnu hasn't asked yet: it asks the first time it starts Claude Code where you can answer. `odnu termaxa on` watches now.".into(),
+    });
+    lines
+}
+
 /// A path as one word for a shell: quoted when it needs to be.
-fn sh_word(s: &str) -> String {
+pub(crate) fn sh_word(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%=~".contains(c));

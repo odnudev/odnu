@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 17,000 lines of Rust plus about 8,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 18,000 lines of Rust plus about 9,400 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -570,6 +570,58 @@ attached and the prompts typed through it, its sidebar showed each agent at rest
 every turn, and resizing its window reached both agents and Odnu (57 of 57,
 [report](docs/trials/wrap-herdr-interface-claude-code-2.1.332.md)).
 
+## Termaxa, if you want it
+
+[Termaxa](https://github.com/termaxa/termaxa) watches what an agent runs: it records
+each shell command and file write, copies files aside before a command destroys
+them, and refuses only its floor. Odnu doesn't bundle it. The first time Odnu starts
+Claude Code where you can answer, it asks, once:
+
+```console
+$ odnu run -- claude
+Termaxa can watch the Claude Code sessions Odnu starts.
+Watching, it records each shell command and file write, and copies files aside
+before a command destroys them. It refuses only its floor: hard stops such as
+`rm -rf /`, a delete too big to copy aside, and changes to its own files or to
+an agent's hooks. It never asks, approves nothing, and writes nothing into your
+repositories.
+Yes runs `brew install termaxa/tap/termaxa` first.
+Not now: Odnu doesn't ask again, and `odnu termaxa on` watches later.
+Watch with Termaxa? [y/n]
+```
+
+- **Yes and Not now weigh the same.** Neither is picked for you. No answer (the input
+  ends) keeps nothing, and the question comes again next time.
+- **Asked only where you can answer:** by `odnu run` (not `--bg`) or `odnu wrap` at a
+  terminal, and never inside the terminal of an agent Odnu runs, which could answer
+  for you.
+- **Yes installs Termaxa** with Homebrew, or with cargo (`cargo install termaxa
+  --locked`) where there is no Homebrew; never a script piped into a shell. With
+  Termaxa 0.23.0 or later there already, Yes just watches.
+- **Watching adds Termaxa's hooks to that session alone.** Odnu starts Claude Code
+  with `--settings` and a file of its own holding the hooks Termaxa's Claude Code
+  plugin registers (`termaxa hook --plugin`): a project with no Termaxa policy is
+  watched, and one with a policy is judged by it. Nothing is written into the
+  repository or your Claude Code settings.
+- **Never twice, and never a hook that can't run.** Where Termaxa's plugin is on, its
+  own hooks watch and Odnu adds none. Without `termaxa` 0.23.0 or later on the
+  session's PATH, or when the command has `--settings` of its own, Odnu adds none and
+  says why: Termaxa's hooks refuse every shell command and file write when they can't
+  run. A terminal set to restart loses them once watching is off or `termaxa` is gone.
+- **What it reaches:** Claude Code started by `odnu run` or `odnu wrap`. A `claude`
+  typed into an Odnu shell is watched by Termaxa's plugin if you install it, not by
+  Odnu. Codex can't be watched this way yet.
+- **`odnu termaxa`** says what is there and what Odnu does with it. `odnu termaxa on`
+  watches from the next session (installing Termaxa first if it must), and
+  `odnu termaxa off` stops. `[termaxa]` with `watch = true` or `false` in the config
+  decides over the answer, and then nothing is asked.
+
+Tried with Claude Code 2.1.337 against a stand-in model API, with no Termaxa yet:
+`odnu run` asked, and Yes ran `cargo install termaxa --locked`, which installed
+Termaxa 0.26.2. In the session Odnu then started, Termaxa recorded the shell command
+as watched, and its floor refused the write to `.claude/settings.local.json`. The
+repository got only the file that command wrote.
+
 ## Driving it from agents and scripts
 
 Every terminal gets `ODNU_SOCKET` and `ODNU_TERMINAL_ID`, so an agent
@@ -665,7 +717,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 132 unit tests and 73 end-to-end tests against a real server process.
+`cargo test` runs 139 unit tests and 76 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -861,6 +913,18 @@ publishes. What they check:
   overlap. Each file is credited to the agent that wrote it, or to both. Undo stops
   at the file both wrote, and with `--force` leaves the other agent's own file alone.
   A unit test covers what counts: edit calls that worked, made during the turn.
+- **Termaxa, offered:** with a stand-in `claude` and `termaxa`, `odnu run` starts
+  Claude Code with Termaxa's hooks once watching is on, and not before; not where the
+  plugin is on, nor with a `termaxa` too old or missing (and says why), nor when the
+  command has `--settings` of its own, nor for `claude update`; and a terminal started
+  again after `odnu termaxa off` comes back without them. In a terminal, the question
+  comes once: no answer keeps nothing, anything but y or n asks again, Not now is
+  kept, and Yes runs a stand-in `brew install` first and then watches. It isn't asked
+  without a terminal, for `--bg`, nor inside a stand-in agent's terminal. The
+  config's `watch` decides over the answer, and `odnu wrap` gets the same hooks. Unit
+  tests cover the version floor, where the settings go in the command line, the hooks
+  file, which settings decide the plugin, what a restart keeps, the installer and the
+  question's words.
 - **A worktree for each agent:** `odnu run --worktree` starts a stand-in agent in a
   worktree beside the repository, on a branch of its own from the commit checked out,
   without what wasn't committed, and says so. Its turn is recorded there, and the
@@ -1076,6 +1140,10 @@ repository, and Codex or Gemini CLI with a real model.
   server.
 - **Worktrees:** Odnu makes them and leaves them: merging an agent's branch, and
   removing its worktree, are yours. `odnu wrap` doesn't make one.
+- **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
+  typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
+  holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's
+  sessions with a new Odnu.
 
 ## Layout
 
@@ -1092,6 +1160,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository, or found again |
+| `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
