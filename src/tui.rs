@@ -3147,7 +3147,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     drop(restore);
     let code = result?;
     if ui.ended {
-        println!("the server stopped, and ended every terminal");
+        outln!("the server stopped, and ended every terminal");
         return Ok(code);
     }
     if opts.exit_with_program
@@ -3157,7 +3157,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
             .call("terminal.read", json!({"id": id, "lines": 2000}))
             .await
     {
-        println!("{}", r["text"].as_str().unwrap_or(""));
+        outln!("{}", r["text"].as_str().unwrap_or(""));
     }
     Ok(code)
 }

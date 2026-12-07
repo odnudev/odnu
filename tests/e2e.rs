@@ -512,6 +512,51 @@ fn the_protocol_tolerates_unknown_fields_and_reports_unknown_methods() {
 }
 
 #[test]
+fn a_command_whose_reader_stops_reading_ends_quietly() {
+    let s = Server::start("");
+    let id = first_field(&s.ok(&["run", "--bg", "--name", "long", "--", "sleep", "60"]));
+    for n in 0..3 {
+        s.ok(&[
+            "run",
+            "--bg",
+            "--name",
+            &format!("more-{n}"),
+            "--",
+            "sleep",
+            "60",
+        ]);
+    }
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["ls"],
+        vec!["ls", "--json"],
+        vec!["get", &id],
+        vec!["read", &id],
+        vec!["methods"],
+        vec!["server", "status"],
+        vec!["run", "--name", "short", "--", "seq", "1", "100"],
+    ];
+    for args in cases {
+        // What it prints goes to a pipe nobody reads any more, as once `| head` has
+        // read its lines.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = s.cmd().args(&args).stdout(writer).output().unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            ),
+            (Some(0), String::new()),
+            "odnu {args:?}"
+        );
+    }
+    // The terminals it listed and read are as they were.
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    let running = all.iter().filter(|t| t["life"] == "running").count();
+    assert_eq!(running, 4, "{all:?}");
+}
+
+#[test]
 fn the_tui_is_just_another_client() {
     // Run the TUI inside a terminal of a second session and read what it drew.
     let s = Server::start("");
@@ -3200,6 +3245,275 @@ fn what_corral_saved_carries_over_to_odnu_its_turns_and_its_config() {
         (!refs.lines().any(|r| r == "refs/odnu/ledger")).then_some(refs)
     });
     assert_eq!(git(&["rev-parse", "refs/corral/ledger"]), corrals);
+}
+
+/// Run git in `dir`, with `input` on its stdin, and return what it printed.
+fn git_in(dir: &Path, args: &[&str], input: Option<&str>) -> String {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.unwrap_or("").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Each turn saved in a repository's ledger: its terminal's name, its number, and the
+/// session of the server that saved it.
+fn ledger_turns(repo: &Path) -> Vec<(String, u64, Option<String>)> {
+    let text = git_in(
+        repo,
+        &["cat-file", "blob", "refs/odnu/ledger:turns.jsonl"],
+        None,
+    );
+    let mut turns: Vec<(String, u64, Option<String>)> = text
+        .lines()
+        .map(|l| {
+            let r: Value = serde_json::from_str(l).unwrap();
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["n"].as_u64().unwrap(),
+                r["server"].as_str().map(String::from),
+            )
+        })
+        .collect();
+    turns.sort();
+    turns
+}
+
+/// Rewrite a repository's ledger as Odnu saved it before 0.17.1: no record names the
+/// server that saved it.
+fn as_saved_before_records_named_their_server(repo: &Path) {
+    let text = git_in(
+        repo,
+        &["cat-file", "blob", "refs/odnu/ledger:turns.jsonl"],
+        None,
+    );
+    let old: String = text
+        .lines()
+        .map(|l| {
+            let mut r: Value = serde_json::from_str(l).unwrap();
+            r.as_object_mut().unwrap().remove("server");
+            format!("{r}\n")
+        })
+        .collect();
+    let blob = git_in(repo, &["hash-object", "-w", "--stdin"], Some(&old));
+    let entries: String = git_in(repo, &["ls-tree", "refs/odnu/ledger"], None)
+        .lines()
+        .map(|l| match l.ends_with("\tturns.jsonl") {
+            true => format!("100644 blob {}\tturns.jsonl\n", blob.trim()),
+            false => format!("{l}\n"),
+        })
+        .collect();
+    let tree = git_in(repo, &["mktree"], Some(&entries));
+    git_in(repo, &["update-ref", "refs/odnu/ledger", tree.trim()], None);
+}
+
+#[test]
+fn two_sessions_in_one_repository_each_keep_their_own_runs() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let pick = |listed: &str| -> Vec<(Value, Value)> {
+        let all: Vec<Value> = serde_json::from_str(listed).unwrap();
+        all.iter()
+            .map(|t| (t["name"].clone(), t["restored"].clone()))
+            .collect()
+    };
+
+    // The default session's agent makes its first turn.
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "alpha", "rows": 20, "cols": 90}),
+    );
+    let alpha = opened["result"]["id"].as_str().unwrap().to_string();
+    w.call("wrap.started", json!({"id": alpha, "pid": 0}));
+    wrapped_turn(
+        &s,
+        &mut w,
+        &alpha,
+        &repo,
+        "write the notes",
+        "notes.txt",
+        "notes\n",
+    );
+    s.settled_turn(&alpha, 1);
+
+    // A server for another session starts, with the same state folder: the default
+    // session's run isn't its to bring back.
+    inner(&["server", "start"]);
+    assert_eq!(pick(&inner(&["ls", "--json", "--all"])), vec![]);
+
+    // The default session's agent goes on. Then an agent in the other session works
+    // in the same repository, and its turn saves the ledger too.
+    wrapped_turn(
+        &s,
+        &mut w,
+        &alpha,
+        &repo,
+        "add the parser",
+        "parser.rs",
+        "fn parse() {}\n",
+    );
+    s.settled_turn(&alpha, 2);
+    let beta = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "beta",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &beta, "add the tests", "--wait", "--timeout", "10"]);
+    s.eventually("the other session's turn", Duration::from_secs(10), || {
+        let turns: Vec<Value> = serde_json::from_str(&inner(&["turns", "--json", &beta])).unwrap();
+        match turns.first() {
+            Some(t) if t["state"] == "finished" && t["review"] != "open" => None,
+            other => Some(format!("{other:?}")),
+        }
+    });
+
+    // Each turn is in the ledger once, saved by its own session's server.
+    let mine = |name: &str, n: u64, server: &str| (name.to_string(), n, Some(server.to_string()));
+    let want = vec![
+        mine("alpha", 1, "default"),
+        mine("alpha", 2, "default"),
+        mine("beta", 1, "inner"),
+    ];
+    s.eventually("each turn saved once", Duration::from_secs(5), || {
+        let seen = ledger_turns(&repo);
+        (seen != want).then(|| format!("{seen:?}"))
+    });
+
+    // After both servers start again, each brings back its own run and only that.
+    drop(w);
+    s.restart();
+    inner(&["server", "stop", "--kill"]);
+    inner(&["server", "start"]);
+    assert_eq!(
+        pick(&s.ok(&["ls", "--json", "--all"])),
+        vec![(json!("alpha"), json!(true))]
+    );
+    assert_eq!(
+        pick(&inner(&["ls", "--json", "--all"])),
+        vec![(json!("beta"), json!(true))]
+    );
+    let restored: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    let turns = s.turns(&[restored[0]["id"].as_str().unwrap()]);
+    let inputs: Vec<&Value> = turns.iter().map(|t| &t["input"]).collect();
+    assert_eq!(inputs, vec!["write the notes", "add the parser"]);
+}
+
+#[test]
+fn turns_saved_before_records_named_their_server_go_to_the_session_that_runs_them() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let fake = |session: &str, name: &str, task: &str| {
+        let id = first_field(&s.ok(&[
+            "--session",
+            session,
+            "run",
+            "--bg",
+            "--name",
+            name,
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "sh",
+            FAKE,
+        ]));
+        std::thread::sleep(Duration::from_millis(400));
+        s.ok(&[
+            "--session",
+            session,
+            "send",
+            &id,
+            task,
+            "--wait",
+            "--timeout",
+            "10",
+        ]);
+        id
+    };
+    let named = |name: &str, server: &str| (name.to_string(), 1, Some(server.to_string()));
+
+    // A turn of an agent in each session, saved; then the other session's server
+    // stops and leaves its agent running, and the default one ends its terminals.
+    fake("default", "alpha", "write the notes");
+    let gamma = fake("inner", "gamma", "add the parser");
+    s.eventually("both turns saved", Duration::from_secs(10), || {
+        let seen = ledger_turns(&repo);
+        (seen != vec![named("alpha", "default"), named("gamma", "inner")])
+            .then(|| format!("{seen:?}"))
+    });
+    inner(&["server", "stop"]);
+    s.ok(&["server", "stop", "--kill"]);
+
+    // As Odnu 0.17.0 saved them: the records don't say whose they are.
+    as_saved_before_records_named_their_server(&repo);
+    let old = ledger_turns(&repo);
+    assert_eq!(
+        old,
+        vec![("alpha".into(), 1, None), ("gamma".into(), 1, None)]
+    );
+
+    // The default server brings back its run, not the one the other session's
+    // layout lists: that server takes its terminal over, with its turn.
+    s.ok(&["server", "start"]);
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    let seen: Vec<(&Value, &Value)> = all.iter().map(|t| (&t["name"], &t["restored"])).collect();
+    assert_eq!(seen, vec![(&json!("alpha"), &json!(true))]);
+    let alpha = all[0]["id"].as_str().unwrap().to_string();
+    inner(&["server", "start"]);
+    let all: Vec<Value> = serde_json::from_str(&inner(&["ls", "--json", "--all"])).unwrap();
+    let seen: Vec<(&Value, &Value, &Value)> = all
+        .iter()
+        .map(|t| (&t["id"], &t["name"], &t["life"]))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![(&json!(gamma), &json!("gamma"), &json!("running"))]
+    );
+    let turns: Vec<Value> = serde_json::from_str(&inner(&["turns", "--json", &gamma])).unwrap();
+    let inputs: Vec<&Value> = turns.iter().map(|t| &t["input"]).collect();
+    assert_eq!(inputs, vec!["add the parser"]);
+
+    // Saved again, each run names its server.
+    s.ok(&["keep", &alpha, "1"]);
+    inner(&["keep", &gamma, "1"]);
+    s.eventually("each run named", Duration::from_secs(5), || {
+        let seen = ledger_turns(&repo);
+        (seen != vec![named("alpha", "default"), named("gamma", "inner")])
+            .then(|| format!("{seen:?}"))
+    });
 }
 
 #[test]

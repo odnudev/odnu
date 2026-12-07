@@ -18,9 +18,12 @@ pub fn runtime_dir() -> PathBuf {
     std::env::temp_dir().join(format!("odnu-{}", uid()))
 }
 
+/// The session a command talks to unless `--session` names another.
+pub const DEFAULT_SESSION: &str = "default";
+
 pub fn socket_path(session: &str) -> PathBuf {
     if let Some(sock) = std::env::var_os("ODNU_SOCKET")
-        && session == "default"
+        && session == DEFAULT_SESSION
     {
         return PathBuf::from(sock);
     }

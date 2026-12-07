@@ -18,6 +18,22 @@ pub async fn dispatch(cli: Cli) -> i32 {
     }
 }
 
+/// Write what a command prints (`out!`, `outln!`). A reader that stopped reading
+/// (`odnu ls | head`) ends the command at once with status 0, as SIGPIPE ends other
+/// programs quietly: Rust ignores that signal, so `println!` would panic instead, and
+/// restoring it would also kill a client whose server hangs up while it writes.
+pub fn out(args: std::fmt::Arguments) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_fmt(args).and_then(|_| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("odnu: can't write the output: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn pairs(list: &[String]) -> Result<BTreeMap<String, String>> {
     list.iter()
         .map(|kv| {
@@ -184,7 +200,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 eprintln!("{line}");
             }
             if bg {
-                println!("{}\t{}", t.id, t.name);
+                outln!("{}\t{}", t.id, t.name);
                 return Ok(0);
             }
             if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
@@ -209,7 +225,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let read = client
                 .call("terminal.read", json!({"id": t.id, "lines": 100000}))
                 .await?;
-            println!("{}", read["text"].as_str().unwrap_or(""));
+            outln!("{}", read["text"].as_str().unwrap_or(""));
             Ok(done["terminal"]["exit_code"].as_i64().unwrap_or(1) as i32)
         }
         Cmd::Ls { json, labels, all } => {
@@ -221,11 +237,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 )
                 .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                outln!("{}", serde_json::to_string_pretty(&list)?);
                 return Ok(0);
             }
             let terms: Vec<TerminalInfo> = serde_json::from_value(list)?;
-            println!("{:<5} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
+            outln!("{:<5} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
             for t in terms {
                 let mut status = if t.restored {
                     "restored".to_string()
@@ -242,7 +258,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     true => format!("reviewer · {}", describe(&t)),
                     false => describe(&t),
                 };
-                println!(
+                outln!(
                     "{:<5} {:<16} {:<12} {}",
                     t.id,
                     t.name.chars().take(16).collect::<String>(),
@@ -254,7 +270,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Get { id } => {
             let client = open().await?;
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(
                     &client.call("terminal.get", json!({"id": id})).await?
@@ -267,7 +283,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let r = client
                 .call("terminal.read", json!({"id": id, "lines": lines}))
                 .await?;
-            println!("{}", r["text"].as_str().unwrap_or(""));
+            outln!("{}", r["text"].as_str().unwrap_or(""));
             Ok(0)
         }
         Cmd::Send {
@@ -336,13 +352,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     .call("terminal.rm", json!({"id": id, "force": force}))
                     .await?,
             )?;
-            println!("{} {} {}", t.id, t.name, t.summary);
+            outln!("{} {} {}", t.id, t.name, t.summary);
             if let Some(w) = &t.worktree {
-                println!(
+                outln!(
                     "Its worktree stays, with all it changed, on the branch {}: {}",
-                    w.branch, w.path
+                    w.branch,
+                    w.path
                 );
-                println!(
+                outln!(
                     "Once you have what you want from it: git -C {} worktree remove .",
                     sh_word(&w.path)
                 );
@@ -394,7 +411,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         json!({"id": id, "source": source, "record": record}),
                     )
                     .await?;
-                println!("removed {}", r["removed"]);
+                outln!("removed {}", r["removed"]);
                 return Ok(0);
             }
             let state = state.ok_or_else(|| {
@@ -403,7 +420,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let params = json!({"id": id, "source": source, "state": state, "kind": kind, "msg": msg,
                                 "title": title, "progress": progress, "record": record});
             let t = info(client.call("status.report", params).await?)?;
-            println!("{} {}", t.id, t.summary);
+            outln!("{} {}", t.id, t.summary);
             Ok(0)
         }
         Cmd::Turns { id, all, json } => {
@@ -414,12 +431,12 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             let list = client.call("turns.list", params).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                outln!("{}", serde_json::to_string_pretty(&list)?);
                 return Ok(0);
             }
             let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
             if turns.is_empty() {
-                println!(
+                outln!(
                     "{}",
                     if id.is_none() && !all {
                         "nothing waiting for review"
@@ -433,7 +450,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 if !t.notices.is_empty() {
                     what = format!("⚠{} {what}", t.notices.len());
                 }
-                println!(
+                outln!(
                     "{:<4} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
                     t.terminal,
                     t.name.chars().take(14).collect::<String>(),
@@ -452,7 +469,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         k => format!(" ({k} notes: odnu notes {} {})", t.terminal, t.turn),
                     };
                     let first = n.text.lines().next().unwrap_or("");
-                    println!(
+                    outln!(
                         "     {} {} · {}: {}{more}",
                         n.mark(),
                         n.word(),
@@ -461,14 +478,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     );
                 }
                 if t.reviewing {
-                    println!("     ⧗ being reviewed");
+                    outln!("     ⧗ being reviewed");
                 }
                 // Desktop notifications sent during the turn, e.g. Termaxa refusing a command.
                 for n in t.notices.iter().take(3) {
-                    println!("     ⚠ {}", one_line(&n.text(), 200));
+                    outln!("     ⚠ {}", one_line(&n.text(), 200));
                 }
                 if t.notices.len() > 3 {
-                    println!(
+                    outln!(
                         "     ⚠ and {} more (odnu turns {} --json)",
                         t.notices.len() - 3,
                         t.terminal
@@ -480,13 +497,13 @@ async fn run(cli: Cli) -> Result<i32> {
                         0 => String::new(),
                         n => format!(" · {n} more"),
                     };
-                    println!("     ran {}{more}", proto::ran_summary(&t.ran));
+                    outln!("     ran {}{more}", proto::ran_summary(&t.ran));
                     let failed: Vec<_> = t.ran.iter().filter(|r| r.ok == Some(false)).collect();
                     for r in failed.iter().take(3) {
-                        println!("     {}", one_line(&with_error(r), 200));
+                        outln!("     {}", one_line(&with_error(r), 200));
                     }
                     if failed.len() > 3 {
-                        println!(
+                        outln!(
                             "     and {} more failed (odnu ran {} {})",
                             failed.len() - 3,
                             t.terminal,
@@ -496,12 +513,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 // What Termaxa did with those calls: the line, then up to three verdicts.
                 if let Some(g) = &t.termaxa {
-                    println!("     {}", one_line(&g.summary(), 200));
+                    outln!("     {}", one_line(&g.summary(), 200));
                     for c in g.calls.iter().take(3) {
-                        println!("       {}", one_line(&c.line(), 200));
+                        outln!("       {}", one_line(&c.line(), 200));
                     }
                     if g.calls.len() > 3 {
-                        println!(
+                        outln!(
                             "       and {} more (odnu ran {} {})",
                             g.calls.len() - 3 + g.more as usize,
                             t.terminal,
@@ -510,10 +527,10 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                 }
                 if let Some(e) = &t.error {
-                    println!("     note: {e}");
+                    outln!("     note: {e}");
                 }
                 for line in t.shared_lines() {
-                    println!("     {}", one_line(&line, 200));
+                    outln!("     {}", one_line(&line, 200));
                 }
             }
             Ok(0)
@@ -523,7 +540,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let r = client
                 .call("turns.diff", json!({"id": id, "turn": turn, "path": path}))
                 .await?;
-            print!("{}", r["diff"].as_str().unwrap_or(""));
+            out!("{}", r["diff"].as_str().unwrap_or(""));
             if r["truncated"].as_bool() == Some(true) {
                 eprintln!("(diff truncated)");
             }
@@ -547,7 +564,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 }));
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&t.ran)?);
+                outln!("{}", serde_json::to_string_pretty(&t.ran)?);
                 return Ok(0);
             }
             if t.ran.is_empty() {
@@ -556,30 +573,30 @@ async fn run(cli: Cli) -> Result<i32> {
                     (Some(_), _) => "no tool calls",
                     (None, _) => "no session log found (Odnu reads Claude Code's)",
                 };
-                println!("{} turn {}: {why}", t.terminal, t.turn);
+                outln!("{} turn {}: {why}", t.terminal, t.turn);
                 return Ok(0);
             }
-            println!(
+            outln!(
                 "{} turn {}: ran {}",
                 t.terminal,
                 t.turn,
                 proto::ran_summary(&t.ran)
             );
             for r in &t.ran {
-                println!("  {:>6}  {}", since(r.at_ms, t.started_ms), r.line());
+                outln!("  {:>6}  {}", since(r.at_ms, t.started_ms), r.line());
                 if let Some(e) = &r.error {
-                    println!("          → {e}");
+                    outln!("          → {e}");
                 }
             }
             if t.ran_more > 0 {
-                println!("  and {} more", t.ran_more);
+                outln!("  and {} more", t.ran_more);
             }
             if let Some(log) = &t.log {
-                println!("  from {log}");
+                outln!("  from {log}");
             }
             if let Some(g) = &t.termaxa {
                 for line in g.lines() {
-                    println!("{line}");
+                    outln!("{line}");
                 }
             }
             Ok(0)
@@ -608,7 +625,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .await?;
             let t: proto::TurnInfo = serde_json::from_value(t)?;
             if let Some(n) = t.notes.last() {
-                println!(
+                outln!(
                     "{} turn {}: {} {} · {}",
                     t.terminal,
                     t.turn,
@@ -626,7 +643,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .await?;
             let label = r["terminal"].as_str().unwrap_or(&id).to_string();
             let n = r["turn"].as_u64().unwrap_or(0);
-            println!(
+            outln!(
                 "{label} turn {n}: asked {}",
                 r["by"].as_str().unwrap_or("the review command")
             );
@@ -647,9 +664,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     continue;
                 }
                 if let Some(note) = t.notes.last() {
-                    println!("{} {} · {}", note.mark(), note.word(), note.by);
+                    outln!("{} {} · {}", note.mark(), note.word(), note.by);
                     for line in note.text.lines() {
-                        println!("  {line}");
+                        outln!("  {line}");
                     }
                 }
                 return Ok(0);
@@ -678,7 +695,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(v) => v["diff"].as_str().unwrap_or("").to_string(),
                 Err(e) => format!("(no diff: {e:#})\n"),
             };
-            print!("{}", crate::review::turn_text(&t, &diff));
+            out!("{}", crate::review::turn_text(&t, &diff));
             Ok(0)
         }
         Cmd::Termaxa { action } => {
@@ -716,7 +733,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 _ => status,
             };
             for line in termaxa_status_lines(&status) {
-                println!("{line}");
+                outln!("{line}");
             }
             Ok(0)
         }
@@ -726,10 +743,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 .call("turns.reviewer", json!({"id": id, "off": off}))
                 .await?;
             let Some(rid) = r["reviewer"]["id"].as_str() else {
-                println!("no reviewer");
+                outln!("no reviewer");
                 return Ok(0);
             };
-            println!(
+            outln!(
                 "reviewer: {} {rid}",
                 r["reviewer"]["name"].as_str().unwrap_or("")
             );
@@ -738,7 +755,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     .as_array()
                     .map(|a| a.iter().map(|n| n.to_string()).collect())
                     .unwrap_or_default();
-                println!(
+                outln!(
                     "reviewing: {} turn{} {}",
                     task["terminal"].as_str().unwrap_or(""),
                     if turns.len() == 1 { "" } else { "s" },
@@ -760,9 +777,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 })
                 .unwrap_or_default();
             if waiting.is_empty() {
-                println!("waiting: nothing");
+                outln!("waiting: nothing");
             } else {
-                println!("waiting: {}", waiting.join(", "));
+                outln!("waiting: {}", waiting.join(", "));
             }
             Ok(0)
         }
@@ -783,16 +800,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 }));
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&t.notes)?);
+                outln!("{}", serde_json::to_string_pretty(&t.notes)?);
                 return Ok(0);
             }
             if t.notes.is_empty() {
-                println!("{} turn {}: no notes", t.terminal, t.turn);
+                outln!("{} turn {}: no notes", t.terminal, t.turn);
                 return Ok(0);
             }
             let now = proto::now_ms();
             for n in &t.notes {
-                println!(
+                outln!(
                     "{} {} · {} · {}",
                     n.mark(),
                     n.word(),
@@ -800,7 +817,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     ago(n.at_ms, now)
                 );
                 for line in n.text.lines() {
-                    println!("  {line}");
+                    outln!("  {line}");
                 }
             }
             Ok(0)
@@ -852,7 +869,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Methods => {
             for (m, s) in proto::METHODS {
-                println!("{m:<20} {s}");
+                outln!("{m:<20} {s}");
             }
             Ok(0)
         }
@@ -867,7 +884,7 @@ async fn run(cli: Cli) -> Result<i32> {
             ServerCmd::Start => {
                 let client = Client::connect_or_start(&session).await?;
                 let s = client.call("server.status", json!({})).await?;
-                println!(
+                outln!(
                     "running: pid {} on {}",
                     s["pid"],
                     s["socket"].as_str().unwrap_or("")
@@ -896,26 +913,26 @@ async fn run(cli: Cli) -> Result<i32> {
                             .unwrap_or(0);
                         match reply.as_ref().map(|v| v["terminals"].as_str()) {
                             // From before 0.9: it ends its terminals, and doesn't say.
-                            Some(None) => println!(
+                            Some(None) => outln!(
                                 "stopped; its terminals ended too (a server from before 0.9 can't keep them)"
                             ),
-                            _ if n == 0 => println!("stopped"),
-                            Some(Some("kept")) => println!(
+                            _ if n == 0 => outln!("stopped"),
+                            Some(Some("kept")) => outln!(
                                 "stopped; {n} terminal(s) keep running, and the next server takes them over"
                             ),
-                            _ => println!("stopped, and ended {n} terminal(s)"),
+                            _ => outln!("stopped, and ended {n} terminal(s)"),
                         }
                         Ok(0)
                     }
                     Err(_) => {
-                        println!("not running");
+                        outln!("not running");
                         Ok(0)
                     }
                 }
             }
             ServerCmd::Status => match Client::connect(&paths::socket_path(&session)).await {
                 Ok(client) => {
-                    println!(
+                    outln!(
                         "{}",
                         serde_json::to_string_pretty(
                             &client.call("server.status", json!({})).await?
@@ -924,7 +941,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 Err(_) => {
-                    println!("not running");
+                    outln!("not running");
                     Ok(3)
                 }
             },
@@ -1082,7 +1099,7 @@ async fn review(
             .unwrap_or_default()
     };
     if r["applied"].as_bool() != Some(true) && !list("busy").is_empty() {
-        println!(
+        outln!(
             "{} turn {}: nothing changed. {} working in this checkout: what it writes \
              now could be undone too, and its turn would show the {action} as its own change.",
             t.terminal,
@@ -1092,33 +1109,33 @@ async fn review(
                 false => format!("{} is", list("busy")),
             }
         );
-        println!("Wait until its turn ends, or use --force to {action} anyway.");
+        outln!("Wait until its turn ends, or use --force to {action} anyway.");
         return Ok(3);
     }
     if r["applied"].as_bool() != Some(true) && !list("shared").is_empty() {
-        println!(
+        outln!(
             "{} turn {}: nothing changed. Another agent wrote these files too: {}",
             t.terminal,
             t.turn,
             whose("shared")
         );
-        println!("Use --force to {action} anyway (what it wrote is kept in a backup snapshot).");
+        outln!("Use --force to {action} anyway (what it wrote is kept in a backup snapshot).");
         return Ok(3);
     }
     if r["applied"].as_bool() != Some(true) {
-        println!(
+        outln!(
             "{} turn {}: nothing changed. These files were edited after the turn: {}",
             t.terminal,
             t.turn,
             list("conflicts")
         );
-        println!("Use --force to {action} anyway (your edits are kept in a backup snapshot).");
+        outln!("Use --force to {action} anyway (your edits are kept in a backup snapshot).");
         return Ok(3);
     }
     match action {
-        "keep" => println!("{} turn {} kept", t.terminal, t.turn),
+        "keep" => outln!("{} turn {} kept", t.terminal, t.turn),
         _ => {
-            println!(
+            outln!(
                 "{} turn {} {}: restored [{}] deleted [{}]",
                 t.terminal,
                 t.turn,
@@ -1127,16 +1144,16 @@ async fn review(
                 list("deleted")
             );
             if !list("skipped").is_empty() {
-                println!("skipped: {}", list("skipped"));
+                outln!("skipped: {}", list("skipped"));
             }
             if !list("left").is_empty() {
-                println!(
+                outln!(
                     "left as they are, written by another agent: {}",
                     whose("left")
                 );
             }
             if let Some(b) = r["backup"].as_str() {
-                println!("backup of the files as they were: git restore --source={b} -- <path>");
+                outln!("backup of the files as they were: git restore --source={b} -- <path>");
             }
         }
     }
@@ -1380,18 +1397,18 @@ pub(crate) fn sh_word(s: &str) -> String {
 
 async fn simple(client: Client, method: &str, params: Value) -> Result<i32> {
     let t = info(client.call(method, params).await?)?;
-    println!("{} {} {}", t.id, t.name, t.summary);
+    outln!("{} {} {}", t.id, t.name, t.summary);
     Ok(0)
 }
 
 fn report_wait(v: Value, as_json: bool) -> Result<i32> {
     let reason = v["reason"].as_str().unwrap_or("").to_string();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        outln!("{}", serde_json::to_string_pretty(&v)?);
     } else if let Ok(t) = serde_json::from_value::<TerminalInfo>(v["terminal"].clone()) {
-        println!("{} {}: {} {}", t.id, reason, t.summary, describe(&t));
+        outln!("{} {}: {} {}", t.id, reason, t.summary, describe(&t));
     } else {
-        println!("{reason}");
+        outln!("{reason}");
     }
     Ok(if reason == "timeout" { 124 } else { 0 })
 }

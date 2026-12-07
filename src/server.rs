@@ -1061,6 +1061,9 @@ pub struct Core {
     seq: u64,
     events: broadcast::Sender<Event>,
     socket: PathBuf,
+    /// This server's session: its socket's name (`default`, or `--session`'s). The
+    /// turns it saves in a ledger name it, and it brings back only its own session's.
+    name: String,
     /// Where this server's holders listen.
     held_dir: PathBuf,
     login_env: Vec<(String, String)>,
@@ -3309,6 +3312,10 @@ struct TurnRecord {
     v: u32,
     /// The terminal's run: see `Term::session`.
     session: String,
+    /// The session of the server that ran it (`Core::name`): only that session's server
+    /// brings the run back and saves it. Records saved before 0.17.1 name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
     name: String,
     #[serde(default)]
     argv: Vec<String>,
@@ -3370,10 +3377,11 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl TurnRecord {
-    fn of(t: &Term, tr: &Turn, session: &str) -> TurnRecord {
+    fn of(t: &Term, tr: &Turn, session: &str, server: &str) -> TurnRecord {
         TurnRecord {
             v: 1,
             session: session.to_string(),
+            server: Some(server.to_string()),
             name: t.name.clone(),
             argv: t.spec.argv.clone(),
             cwd: t.spec.cwd.clone(),
@@ -3443,6 +3451,11 @@ impl TurnRecord {
         }
     }
 
+    /// Saved by the server of a session other than `me`.
+    fn saved_by_another(&self, me: &str) -> bool {
+        self.server.as_deref().is_some_and(|s| s != me)
+    }
+
     /// Still worth keeping at `now`: open, waiting for review, or reviewed recently.
     fn kept_at(&self, now: u64) -> bool {
         matches!(self.review.as_str(), "open" | "unreviewed")
@@ -3502,8 +3515,9 @@ fn remember_ledger(root: &Path) {
 
 /// Save one repository's turns under its ledger ref. What this server holds replaces
 /// the records of its own runs in this checkout; records of other runs (another
-/// server's, another worktree's) stay. Turns reviewed more than LEDGER_KEEP_MS ago
-/// are dropped, and `git gc` then reclaims their snapshots.
+/// server's, another worktree's) stay, and a run another server saved is never
+/// written from here. Turns reviewed more than LEDGER_KEEP_MS ago are dropped, and
+/// `git gc` then reclaims their snapshots.
 fn save_ledger(shared: &Shared, repo: &ledger::Repo, known: &mut HashSet<PathBuf>) {
     let root = repo.root.as_path();
     for _ in 0..3 {
@@ -3514,7 +3528,7 @@ fn save_ledger(shared: &Shared, repo: &ledger::Repo, known: &mut HashSet<PathBuf
                 return;
             }
         };
-        let (mine, runs) = {
+        let (mine, runs, me) = {
             let core = lock(shared);
             let mut mine = Vec::new();
             let mut runs = HashSet::new();
@@ -3522,17 +3536,17 @@ fn save_ledger(shared: &Shared, repo: &ledger::Repo, known: &mut HashSet<PathBuf
                 let session = session_key(t, core.started_ms);
                 for tr in t.turns.iter().filter(|tr| tr.repo.as_deref() == Some(root)) {
                     runs.insert(session.clone());
-                    mine.push(TurnRecord::of(t, tr, &session));
+                    mine.push(TurnRecord::of(t, tr, &session, &core.name));
                 }
             }
-            (mine, runs)
+            (mine, runs, core.name.clone())
         };
         let saved_records = saved
             .records
             .into_iter()
             .filter_map(|v| serde_json::from_value::<TurnRecord>(v).ok())
             .collect();
-        let records = merged(saved_records, mine, &runs, root, now_ms());
+        let records = merged(saved_records, mine, &runs, root, &me, now_ms());
         let trees: BTreeSet<String> = records
             .iter()
             .flat_map(|r| [&r.base, &r.head, &r.backup])
@@ -3562,18 +3576,30 @@ fn save_ledger(shared: &Shared, repo: &ledger::Repo, known: &mut HashSet<PathBuf
 }
 
 /// What a save writes: this server's records for its own runs in `root`, everything
-/// else as it was saved, and none reviewed more than LEDGER_KEEP_MS before `now`.
+/// else as it was saved, and none reviewed more than LEDGER_KEEP_MS before `now`. A
+/// run whose records name another server (`me` is this one's session) is that
+/// server's: what this server holds of it is left out, and its records stay as they
+/// are. A run whose records name no server (saved before 0.17.1) becomes this one's.
 fn merged(
     saved: Vec<TurnRecord>,
     mine: Vec<TurnRecord>,
     runs: &HashSet<String>,
     root: &Path,
+    me: &str,
     now: u64,
 ) -> Vec<TurnRecord> {
+    let theirs: HashSet<String> = saved
+        .iter()
+        .filter(|r| r.saved_by_another(me))
+        .map(|r| r.session.clone())
+        .collect();
+    let replaced = |r: &TurnRecord| {
+        runs.contains(&r.session) && !theirs.contains(&r.session) && r.repo.as_deref() == Some(root)
+    };
     let mut records: Vec<TurnRecord> = saved
         .into_iter()
-        .filter(|r| !(runs.contains(&r.session) && r.repo.as_deref() == Some(root)))
-        .chain(mine)
+        .filter(|r| !replaced(r))
+        .chain(mine.into_iter().filter(|r| !theirs.contains(&r.session)))
         .filter(|r| r.kept_at(now))
         .collect();
     records.sort_by(|a, b| {
@@ -3582,9 +3608,48 @@ fn merged(
     records
 }
 
-/// Bring back the turns saved in each known repository, as terminals that run
-/// nothing. A turn that was still open when the server stopped is closed now, with
-/// the files as they are, so its changes can still be reviewed.
+/// Whose run it is, by the records of run `session`: the session of the server they
+/// name; for records saved before 0.17.1, which name none, the session whose layout
+/// lists the run's terminal (its server takes the terminal over, or starts it again),
+/// else the default session.
+fn owner<'a>(
+    records: &'a [TurnRecord],
+    session: &str,
+    listed: &'a HashMap<String, String>,
+) -> &'a str {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| r.server.as_deref())
+        .or_else(|| listed.get(session).map(String::as_str))
+        .unwrap_or(paths::DEFAULT_SESSION)
+}
+
+/// Every run a session's layout lists, with that session: `NAME.layout.json` in the
+/// state folder is the layout of session NAME's server.
+fn listed_runs(state: &Path) -> HashMap<String, String> {
+    let mut listed = HashMap::new();
+    let Ok(dir) = std::fs::read_dir(state) else {
+        return listed;
+    };
+    for entry in dir.flatten() {
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".layout.json")) else {
+            continue;
+        };
+        for p in read_layout(&entry.path()) {
+            if let Some(run) = p.session {
+                listed.insert(run, name.to_string());
+            }
+        }
+    }
+    listed
+}
+
+/// Bring back the turns this server's runs saved in each known repository, as
+/// terminals that run nothing. A turn that was still open when the server stopped is
+/// closed now, with the files as they are, so its changes can still be reviewed.
+/// Another session's runs are left to that session's server.
 fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
     // The repositories corral noted, before the rename, join the list: their turns
     // carry over.
@@ -3593,6 +3658,8 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
             remember_ledger(&root);
         }
     }
+    let me = lock(shared).name.clone();
+    let listed = listed_runs(&paths::state_dir());
     let mut known = HashSet::new();
     for root in remembered_ledgers() {
         let Some(repo) = ledger::find_repo(&root).filter(|r| r.root == root) else {
@@ -3619,6 +3686,9 @@ fn restore_ledgers(shared: &Shared, scratch: &Path) -> HashSet<PathBuf> {
         let mut closed = false;
         for (session, mut records) in runs {
             records.sort_by_key(|r| r.n);
+            if owner(&records, &session, &listed) != me {
+                continue;
+            }
             // A run whose program still runs (taken over from its holder, or a wrapped
             // agent expected back): its open turn goes on.
             let live = lock(shared).terms.values().any(|t| {
@@ -5650,7 +5720,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     let stem = socket
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "default".into());
+        .unwrap_or_else(|| paths::DEFAULT_SESSION.into());
     let held_dir = dir.join(format!("{stem}.held"));
     paths::ensure_private_dir(&held_dir)?;
     let (events, _) = broadcast::channel(4096);
@@ -5662,6 +5732,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         seq: 0,
         events,
         socket: socket.clone(),
+        name: stem.clone(),
         held_dir: held_dir.clone(),
         login_env,
         config,
@@ -5865,8 +5936,8 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord,
-        capture_input, clean_input, credit, infers_by_default, is_agent, merged, own_output,
-        quiet_close, review_task_text, typed,
+        capture_input, clean_input, credit, infers_by_default, is_agent, listed_runs, merged,
+        own_output, owner, quiet_close, review_task_text, typed,
     };
     use crate::ledger::FileChange;
 
@@ -5941,7 +6012,7 @@ mod tests {
     }
     use crate::proto::RanInfo;
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
     fn call(tool: &str, what: &str) -> RanInfo {
@@ -6017,6 +6088,12 @@ mod tests {
         .unwrap()
     }
 
+    /// A record as the server of session `server` saves it.
+    fn by(mut r: TurnRecord, server: &str) -> TurnRecord {
+        r.server = Some(server.to_string());
+        r
+    }
+
     #[test]
     fn a_saved_record_keeps_what_ran_and_the_fields_a_newer_version_wrote() {
         let v = json!({
@@ -6042,9 +6119,9 @@ mod tests {
             record("mine", "/app-worktree", 1, "unreviewed", Some(now)),
             record("other-server", "/app", 1, "unreviewed", Some(now)),
         ];
-        let mine = vec![record("mine", "/app", 1, "kept", Some(now))];
+        let mine = vec![by(record("mine", "/app", 1, "kept", Some(now)), "default")];
         let runs: HashSet<String> = ["mine".to_string()].into();
-        let out = merged(saved, mine, &runs, Path::new("/app"), now);
+        let out = merged(saved, mine, &runs, Path::new("/app"), "default", now);
         let seen: Vec<(&str, &str, &str)> = out
             .iter()
             .map(|r| {
@@ -6058,6 +6135,104 @@ mod tests {
                 ("mine", "/app", "kept"),
                 ("mine", "/app-worktree", "unreviewed"),
                 ("other-server", "/app", "unreviewed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_save_leaves_another_servers_runs_as_that_server_saved_them() {
+        let now = 40 * 24 * 3600 * 1000;
+        let saved = vec![
+            by(record("ours", "/app", 1, "unreviewed", Some(now)), "work"),
+            // Saved before records named their server.
+            record("old", "/app", 1, "unreviewed", Some(now)),
+            by(
+                record("theirs", "/app", 1, "unreviewed", Some(now)),
+                "default",
+            ),
+            by(
+                record("theirs", "/app", 2, "unreviewed", Some(now)),
+                "default",
+            ),
+        ];
+        // The server of session work holds all three; its copy of the default
+        // session's run is a turn behind.
+        let mine = vec![
+            by(record("ours", "/app", 1, "kept", Some(now)), "work"),
+            by(record("old", "/app", 1, "kept", Some(now)), "work"),
+            by(record("theirs", "/app", 1, "kept", Some(now)), "work"),
+        ];
+        let runs: HashSet<String> = ["ours", "old", "theirs"].map(String::from).into();
+        let out = merged(saved, mine, &runs, Path::new("/app"), "work", now);
+        let seen: Vec<(&str, u32, &str, Option<&str>)> = out
+            .iter()
+            .map(|r| {
+                (
+                    r.session.as_str(),
+                    r.n,
+                    r.review.as_str(),
+                    r.server.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("old", 1, "kept", Some("work")),
+                ("ours", 1, "kept", Some("work")),
+                ("theirs", 1, "unreviewed", Some("default")),
+                ("theirs", 2, "unreviewed", Some("default")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_belongs_to_the_session_its_records_name_else_to_the_one_whose_layout_lists_it() {
+        let listed: HashMap<String, String> = [("kept-run".to_string(), "work".to_string())].into();
+        let named = [by(record("run", "/app", 1, "kept", None), "work")];
+        assert_eq!(owner(&named, "run", &listed), "work");
+        // What the records say wins over a layout.
+        let named = [by(record("kept-run", "/app", 1, "kept", None), "inner")];
+        assert_eq!(owner(&named, "kept-run", &listed), "inner");
+        // Saved before records named their server: the layout that lists the run,
+        // else the default session.
+        let old = [record("kept-run", "/app", 1, "kept", None)];
+        assert_eq!(owner(&old, "kept-run", &listed), "work");
+        let old = [record("gone-run", "/app", 1, "kept", None)];
+        assert_eq!(owner(&old, "gone-run", &listed), "default");
+    }
+
+    #[test]
+    fn each_sessions_layout_says_which_runs_are_its_own() {
+        let dir = std::env::temp_dir().join(format!("odnu-listed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let layout = |file: &str, runs: &[&str]| {
+            let terminals: Vec<_> = runs
+                .iter()
+                .zip(1..)
+                .map(|(run, id)| json!({"id": id, "name": "agent", "argv": ["claude"], "session": run}))
+                .collect();
+            std::fs::write(
+                dir.join(file),
+                json!({ "terminals": terminals }).to_string(),
+            )
+            .unwrap();
+        };
+        layout("default.layout.json", &["100.1", "100.2"]);
+        layout("my.work.layout.json", &["200.1"]);
+        // Not layouts: one being written, and the list of ledgers.
+        layout("inner.layout.tmp", &["300.1"]);
+        std::fs::write(dir.join("ledgers"), "/app\n").unwrap();
+        let mut listed: Vec<(String, String)> = listed_runs(&dir).into_iter().collect();
+        listed.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let pair = |run: &str, name: &str| (run.to_string(), name.to_string());
+        assert_eq!(
+            listed,
+            vec![
+                pair("100.1", "default"),
+                pair("100.2", "default"),
+                pair("200.1", "my.work")
             ]
         );
     }

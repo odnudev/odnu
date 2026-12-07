@@ -381,8 +381,12 @@ earlier run comes back as a terminal with `restored: true` that holds its turns 
 runs nothing; `terminal.restart` refuses it, and a new terminal can take its name. A
 turn still open when the server stopped is closed then (`stopped`), diffed to the
 files as they are. Turns waiting for review are kept until reviewed; reviewed ones
-are dropped 30 days after they ended. Another server's runs, or another worktree's,
-are kept as they are. A repository with no `refs/odnu/ledger` yet is read from
+are dropped 30 days after they ended. Each record names the session of the server
+that saved it (`server`), and a server brings back and saves only its own session's
+runs: another session's records, and another worktree's, are kept as they are. A
+record saved before 0.17.1 names none: its run is the session's whose layout lists
+its terminal, else the default session's, and that session's server names it when
+it next saves. A repository with no `refs/odnu/ledger` yet is read from
 `refs/corral/ledger`, where corral (Odnu's name before 0.12) saved it; the first save
 writes `refs/odnu/ledger` and leaves the old ref as it was.
 
