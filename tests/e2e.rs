@@ -5400,3 +5400,161 @@ fn the_config_decides_for_termaxa_and_odnu_wrap_gets_its_hooks_too() {
     );
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
+
+#[test]
+fn a_claude_code_turn_says_what_termaxa_did_with_its_calls() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    std::fs::create_dir_all(repo.join("build")).unwrap();
+    std::fs::write(repo.join("build/out.o"), "x").unwrap();
+    let config = s.dir.join("claude-config");
+    let record = s.dir.join("termaxa-record.jsonl");
+    let bin = s.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // `termaxa log --json` stands in as the record the stand-in Claude Code's hook
+    // keeps; it notes the folder it was asked in.
+    script(
+        &bin.join("termaxa"),
+        "#!/bin/sh\npwd > \"$FAKE_TERMAXA_RECORD.asked-in\"\n[ \"$1\" = log ] && exec cat \"$FAKE_TERMAXA_RECORD\"\necho 'termaxa 0.26.2'\n",
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = s
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .env("FAKE_TERMAXA_RECORD", &record)
+        .env("PATH", &path)
+        .args([
+            "run",
+            "--bg",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "python3",
+            FAKE_CLAUDE,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    // The review queue is open already: the verdicts, read after the turn's end, come
+    // into it then.
+    let tui = first_field(&s.ok(&["run", "--bg", "--size", "40x160", "--", BIN, "review"]));
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&[
+        "send",
+        &id,
+        "tidy up: `echo ok > a.txt` then `rm -rf build` then `chmod 777 a.txt` then `echo {} > .claude/settings.local.json` [write notes.txt: hi]",
+        "--wait",
+        "--timeout",
+        "15",
+    ]);
+    // Read with the agent's log, once that has caught up.
+    let mut turn = Value::Null;
+    s.eventually(
+        "Termaxa's verdicts on the turn",
+        Duration::from_secs(10),
+        || {
+            let t = s.settled_turn(&id, 1);
+            let calls = t["ran"].as_array().map_or(0, Vec::len);
+            if t["termaxa"]["judged"] == 5 && calls == 5 {
+                turn = t;
+                return None;
+            }
+            Some(t.to_string())
+        },
+    );
+    let g = &turn["termaxa"];
+    assert_eq!(g["mode"], "watch");
+    let verdicts: Vec<(&str, &str, bool)> = g["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["command"].as_str().unwrap(),
+                c["decision"].as_str().unwrap(),
+                c["enforced"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            ("rm -rf build", "deny", false),
+            ("chmod 777 a.txt", "ask", false),
+            ("echo {} > .claude/settings.local.json", "deny", true),
+        ]
+    );
+    assert_eq!(g["calls"][2]["floor"], true);
+    assert!(!repo.join(".claude").exists(), "refused, so not run");
+    assert_eq!(
+        std::fs::read_to_string(record.with_extension("jsonl.asked-in"))
+            .unwrap()
+            .trim(),
+        repo.to_str().unwrap(),
+        "asked in the project, with the program's environment"
+    );
+    // `odnu show` (what a reviewer reads), `odnu turns` and `odnu ran` say it too.
+    let shown = s.ok(&["show", &id, "1"]);
+    let summary = "Termaxa, watching: judged 5 · 1 refused · enforcement would have refused 1 and asked 1 · 1 copied first";
+    assert!(
+        shown.contains(&format!("## What Termaxa did with it\n{summary}\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  ✗ refused by its floor: echo {} > .claude/settings.local.json\n    → Agent hook configuration is off limits"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "  ◌ would refuse: rm -rf build\n    → matched rule `*rm -rf*`\n    → copied first: {} — 1 files (termaxa rollback b-",
+            repo.join("build").display()
+        )),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("theirs"),
+        "another session's verdict: {shown}"
+    );
+    let listed = s.ok(&["turns", &id]);
+    assert!(listed.contains(&format!("     {summary}\n")), "{listed}");
+    assert!(
+        listed.contains("       ◌ would ask: chmod 777 a.txt\n"),
+        "{listed}"
+    );
+    let ran = s.ok(&["ran", &id, "1"]);
+    assert!(ran.contains(&format!("{summary}\n")), "{ran}");
+    // The review queue shows it under what the turn ran.
+    s.eventually(
+        "Termaxa in the review queue",
+        Duration::from_secs(8),
+        || {
+            let text = s.ok(&["read", &tui]);
+            (!(text.contains("Termaxa, watching: judged 5 · 1 refused")
+                && text.contains("◌ would refuse: rm -rf build")))
+            .then_some(text)
+        },
+    );
+    s.ok(&["rm", &tui, "--force"]);
+
+    // A turn that ran nothing Termaxa judges gets nothing from it, and a read of the
+    // record that fails later (it's gone) keeps what was read before.
+    std::fs::remove_file(&record).unwrap();
+    s.ok(&["send", &id, "just think", "--wait", "--timeout", "10"]);
+    let t2 = s.settled_turn(&id, 2);
+    std::thread::sleep(Duration::from_millis(2500));
+    let turns = s.turns(&[&id]);
+    assert!(turns[1].get("termaxa").is_none(), "{t2}");
+    assert_eq!(turns[0]["termaxa"], turn["termaxa"]);
+
+    // Saved with the turn: the next server has it.
+    s.ok(&["server", "stop"]);
+    std::thread::sleep(Duration::from_millis(600));
+    let again = s.ok(&["turns", &id]);
+    assert!(again.contains(&format!("     {summary}\n")), "{again}");
+    let _ = s.cli(&["server", "stop", "--kill"]);
+}

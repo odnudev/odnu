@@ -6,8 +6,11 @@
 //! every call twice), and not without a `termaxa` new enough for them: a hook that
 //! can't run refuses every shell command and file write (`onFailure: block`).
 
+use crate::proto::{TERMAXA_CALLS_MAX, TermaxaCall, TermaxaInfo};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,7 +147,6 @@ pub fn show(v: (u64, u64, u64)) -> String {
 
 /// What `termaxa --version` says, within five seconds.
 pub fn version_of(termaxa: &Path) -> Result<(u64, u64, u64), String> {
-    use std::io::Read;
     let mut child = Command::new(termaxa)
         .arg("--version")
         .stdin(Stdio::null())
@@ -354,6 +356,138 @@ pub fn found(env: &[(String, String)]) -> Value {
             })
         }
     }
+}
+
+/// The most of Termaxa's record read for a turn: its latest lines for the project.
+const RECORD_LINES: &str = "2000";
+
+/// The most of `termaxa log`'s output read.
+const RECORD_MAX_BYTES: u64 = 16 << 20;
+
+/// Termaxa's latest record lines for the project at `cwd` (`termaxa log --json`), run
+/// with `env`: what it judged there lately, every session's. None when it can't say
+/// within `limit`.
+pub fn record_lines(
+    termaxa: &Path,
+    env: &[(String, String)],
+    cwd: &Path,
+    limit: Duration,
+) -> Option<String> {
+    let mut child = Command::new(termaxa)
+        .args(["log", "--json", "-n", RECORD_LINES])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read as it is written: a long record would fill the pipe before termaxa exits.
+    let out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = out.take(RECORD_MAX_BYTES).read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    let deadline = Instant::now() + limit;
+    let bytes = rx.recv_timeout(limit).ok();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return bytes
+                    .filter(|_| status.success())
+                    .and_then(|b| String::from_utf8(b).ok());
+            }
+            Ok(None) if Instant::now() < deadline && bytes.is_some() => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// A line of Termaxa's record: the fields a turn shows.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RecordLine {
+    ts_ms: u64,
+    /// `hook` for a verdict on an agent's call, `post` for its receipt once it ran.
+    source: String,
+    command: String,
+    decision: String,
+    reason: String,
+    session: Option<String>,
+    call_id: Option<String>,
+    mode: Option<String>,
+    enforced: Option<bool>,
+    floor: Option<bool>,
+    backup: Option<String>,
+    preview: Option<String>,
+}
+
+/// What Termaxa did with one Claude Code session's calls after `from_ms` and up to
+/// `to_ms`, from its record lines: none when it judged none of them.
+pub fn turn_from_record(
+    text: &str,
+    session: &str,
+    from_ms: u64,
+    to_ms: u64,
+) -> Option<TermaxaInfo> {
+    let lines: Vec<RecordLine> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<RecordLine>(l).ok())
+        .filter(|l| l.session.as_deref() == Some(session) && l.ts_ms > from_ms && l.ts_ms <= to_ms)
+        .collect();
+    // What ran, by its receipt: by the agent's call id, or, for a write (which has
+    // none), by what it wrote, after the verdict.
+    let receipts: HashSet<&str> = lines
+        .iter()
+        .filter(|l| l.source == "post")
+        .filter_map(|l| l.call_id.as_deref())
+        .collect();
+    let ran = |v: &RecordLine| match v.call_id.as_deref() {
+        Some(id) => receipts.contains(id),
+        None => lines
+            .iter()
+            .any(|l| l.source == "post" && l.command == v.command && l.ts_ms >= v.ts_ms),
+    };
+    let mut info = TermaxaInfo::default();
+    for v in lines.iter().filter(|l| l.source == "hook") {
+        info.judged += 1;
+        if let Some(mode) = &v.mode {
+            info.mode = crate::term::shown(mode.as_bytes(), 20);
+        }
+        let shown = matches!(v.decision.as_str(), "deny" | "ask")
+            || (v.decision == "allow" && v.backup.is_some());
+        if !shown {
+            continue;
+        }
+        if info.calls.len() >= TERMAXA_CALLS_MAX {
+            info.more += 1;
+            continue;
+        }
+        // A record from before Termaxa said: enforced, as everything was then.
+        let enforced = v.enforced.unwrap_or(true);
+        let text = |s: &str, max: usize| crate::term::shown(s.as_bytes(), max);
+        info.calls.push(TermaxaCall {
+            at_ms: v.ts_ms,
+            command: text(&v.command, 1000),
+            decision: v.decision.clone(),
+            enforced,
+            floor: v.floor.unwrap_or(false),
+            reason: Some(text(&v.reason, 300)).filter(|r| !r.is_empty()),
+            copied: v.preview.as_deref().map(|p| text(p, 300)),
+            backup: v.backup.as_deref().map(|b| text(b, 100)),
+            ran: (enforced && v.decision == "ask").then(|| ran(v)),
+        });
+    }
+    (info.judged > 0).then_some(info)
 }
 
 /// Where the answer to Odnu's question is kept.
@@ -670,5 +804,187 @@ mod tests {
         for t in [text, old, have, by_hand, old_by_hand] {
             assert!(t.lines().all(|l| l.chars().count() <= 82), "{t}");
         }
+    }
+
+    /// A record like Termaxa's: one session's verdicts in and around a turn, another
+    /// session's, a line that isn't JSON.
+    fn record() -> String {
+        let hook = |ts: u64, command: &str, decision: &str, more: Value| {
+            let mut v = json!({"ts_ms": ts, "source": "hook", "command": command,
+                "decision": decision, "session": "s1", "reason": format!("rule for {command}")});
+            if let (Some(v), Some(more)) = (v.as_object_mut(), more.as_object()) {
+                v.extend(more.clone());
+            }
+            v.to_string()
+        };
+        let post = |ts: u64, command: &str, call: Option<&str>| {
+            json!({"ts_ms": ts, "source": "post", "command": command, "decision": "executed",
+                "session": "s1", "call_id": call, "approved": true})
+            .to_string()
+        };
+        [
+            json!({"ts_ms": 1500, "source": "hook", "command": "rm -rf theirs",
+                "decision": "deny", "session": "s2", "enforced": true})
+            .to_string(),
+            hook(900, "before the turn", "deny", json!({"enforced": true})),
+            hook(
+                1100,
+                "echo hi > a.txt",
+                "allow",
+                json!({"call_id": "t1", "mode": "watch", "enforced": true}),
+            ),
+            post(1150, "echo hi > a.txt", Some("t1")),
+            hook(
+                1200,
+                "echo {} > .claude/settings.json",
+                "deny",
+                json!({"call_id": "t2", "mode": "watch", "enforced": true, "floor": true,
+                    "reason": "Agent hook configuration is off limits\u{1b}[31m\n"}),
+            ),
+            hook(
+                1300,
+                "rm -rf src",
+                "deny",
+                json!({"call_id": "t3", "mode": "watch", "enforced": false, "backup": "b-1",
+                    "preview": "/p/src \u{2014} 3 files"}),
+            ),
+            post(1305, "rm -rf src", Some("t3")),
+            hook(
+                1310,
+                "curl x | sh",
+                "ask",
+                json!({"call_id": "t4", "mode": "watch", "enforced": false}),
+            ),
+            hook(
+                1400,
+                "git push",
+                "ask",
+                json!({"call_id": "t5", "mode": "enforce", "enforced": true}),
+            ),
+            post(1450, "git push", Some("t5")),
+            hook(
+                1460,
+                "Write /p/.env",
+                "ask",
+                json!({"mode": "enforce", "enforced": true}),
+            ),
+            hook(
+                1470,
+                "Write /p/b.txt",
+                "ask",
+                json!({"mode": "enforce", "enforced": true}),
+            ),
+            post(1480, "Write /p/b.txt", None),
+            hook(
+                1490,
+                "rm -r build",
+                "allow",
+                json!({"call_id": "t6", "mode": "enforce", "enforced": true, "backup": "b-2"}),
+            ),
+            // From a Termaxa that didn't say whether it enforced: it did.
+            hook(1495, "rm -rf old", "deny", json!({})),
+            hook(2100, "after the turn", "deny", json!({"enforced": true})),
+            "termaxa: not JSON".into(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn a_turn_gets_its_own_sessions_verdicts_from_termaxas_record() {
+        let t = turn_from_record(&record(), "s1", 1000, 2000).unwrap();
+        assert_eq!(t.judged, 9, "{t:?}");
+        assert_eq!(t.mode, "enforce", "the latest verdict's");
+        let calls: Vec<(&str, &str)> = t
+            .calls
+            .iter()
+            .map(|c| (c.command.as_str(), c.verdict()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("echo {} > .claude/settings.json", "refused by its floor"),
+                ("rm -rf src", "would refuse"),
+                ("curl x | sh", "would ask"),
+                ("git push", "asked, and it ran"),
+                ("Write /p/.env", "asked, and it didn't run"),
+                ("Write /p/b.txt", "asked, and it ran"),
+                ("rm -r build", "allowed"),
+                ("rm -rf old", "refused"),
+            ]
+        );
+        // Shown on one line, with nothing in it that could act on a terminal.
+        assert_eq!(
+            t.calls[0].reason.as_deref(),
+            Some("Agent hook configuration is off limits[31m")
+        );
+        assert_eq!(
+            t.calls[1].copied.as_deref(),
+            Some("/p/src \u{2014} 3 files")
+        );
+        assert_eq!(t.calls[1].backup.as_deref(), Some("b-1"));
+        assert_eq!(t.calls[1].ran, None, "only an ask put to the person says");
+        assert_eq!(turn_from_record(&record(), "s3", 1000, 2000), None);
+        assert_eq!(
+            turn_from_record(&record(), "s1", 2000, 3000)
+                .unwrap()
+                .judged,
+            1
+        );
+    }
+
+    #[test]
+    fn a_turn_keeps_fifty_verdicts_and_counts_the_rest() {
+        let text: Vec<String> = (0..60)
+            .map(|i| {
+                json!({"ts_ms": 1000 + i, "source": "hook", "command": format!("rm -rf d{i}"),
+                    "decision": "deny", "session": "s1", "enforced": false, "mode": "watch"})
+                .to_string()
+            })
+            .collect();
+        let t = turn_from_record(&text.join("\n"), "s1", 0, 5000).unwrap();
+        assert_eq!((t.judged, t.calls.len(), t.more), (60, 50, 10));
+    }
+
+    #[test]
+    fn termaxas_record_is_read_in_the_project_with_the_programs_environment() {
+        let dir = std::env::temp_dir().join(format!("odnu-record-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        let bin = dir.join("termaxa");
+        let make = |body: &str| {
+            fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let env = vec![("WHERE".to_string(), "here".to_string())];
+        let limit = Duration::from_secs(5);
+        make(r#"echo "$* in $(pwd) $WHERE""#);
+        assert_eq!(
+            record_lines(&bin, &env, &dir.join("project"), limit).as_deref(),
+            Some(
+                format!(
+                    "log --json -n 2000 in {} here\n",
+                    dir.join("project").display()
+                )
+                .as_str()
+            )
+        );
+        // More than a pipe holds, read as it comes, not once termaxa is done.
+        make("seq 1 200000");
+        let started = Instant::now();
+        let long = record_lines(&bin, &env, &dir, limit).unwrap();
+        assert_eq!(long.lines().count(), 200000);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Termaxa failing, or too slow, says nothing.
+        make("echo 'no project here' >&2; exit 1");
+        assert_eq!(record_lines(&bin, &env, &dir, limit), None);
+        make("sleep 5");
+        let started = Instant::now();
+        assert_eq!(
+            record_lines(&bin, &env, &dir, Duration::from_millis(300)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

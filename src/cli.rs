@@ -494,6 +494,21 @@ async fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                // What Termaxa did with those calls: the line, then up to three verdicts.
+                if let Some(g) = &t.termaxa {
+                    println!("     {}", one_line(&g.summary(), 200));
+                    for c in g.calls.iter().take(3) {
+                        println!("       {}", one_line(&c.line(), 200));
+                    }
+                    if g.calls.len() > 3 {
+                        println!(
+                            "       and {} more (odnu ran {} {})",
+                            g.calls.len() - 3 + g.more as usize,
+                            t.terminal,
+                            t.turn
+                        );
+                    }
+                }
                 if let Some(e) = &t.error {
                     println!("     note: {e}");
                 }
@@ -561,6 +576,11 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(log) = &t.log {
                 println!("  from {log}");
+            }
+            if let Some(g) = &t.termaxa {
+                for line in g.lines() {
+                    println!("{line}");
+                }
             }
             Ok(0)
         }

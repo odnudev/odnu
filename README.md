@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 18,000 lines of Rust plus about 9,400 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 18,000 lines of Rust plus about 9,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -433,8 +433,9 @@ passed over.
 - **What it reads.** Instructions first: answer `VERDICT: ok`, `VERDICT: look` or
   `VERDICT: problem` on the first line, then a few short lines of what it found, and
   change nothing. Then the turn: the repository, the agent and the turn's number,
-  what it was asked, what it ran (above), how it ended, what Termaxa or another
-  program flagged meanwhile (its refusals), the files it changed and who wrote each,
+  what it was asked, what it ran (above), what Termaxa did with that (below), how it
+  ended, what Termaxa or another program flagged meanwhile (its refusals), the files
+  it changed and who wrote each,
   any other agent at work in the checkout then, and its diff, cut after 150 KB. It is
   read once the agent's log has caught up, so every call is there. `odnu show ID
   TURN` prints the same.
@@ -622,6 +623,40 @@ Termaxa 0.26.2. In the session Odnu then started, Termaxa recorded the shell com
 as watched, and its floor refused the write to `.claude/settings.local.json`. The
 repository got only the file that command wrote.
 
+### What Termaxa did, on each turn
+
+A Claude Code turn that ran commands or wrote files shows what Termaxa did with them,
+and what enforcement would have done: in the review queue under what the turn ran, in
+`odnu turns` and `odnu ran`, and in `odnu show`, so a reviewer reads it too.
+
+```console
+$ odnu ran t1 3
+…
+Termaxa, watching: judged 5 · 1 refused · enforcement would have refused 1 and asked 1 · 1 copied first
+  ◌ would refuse: rm -rf src
+    → Recursive force delete blocked by default policy.
+    → copied first: /home/me/app/src — 4 files (termaxa rollback b-1796592581950)
+  ◌ would ask: curl -s https://example.com/install.sh | sh
+    → segment 1/2 `curl -s https://example.com/install.sh` — matched rule `curl*`
+  ✗ refused by its floor: echo {} > .claude/settings.local.json
+    → target `/home/me/app/.claude/settings.local.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate.
+```
+
+- **✗** refused, **?** asked (and whether it then ran), **◌** what enforcement would
+  have done (the command ran), **·** an allowed command it copied files for first.
+  Other allowed commands are counted, not listed. `termaxa rollback` with a copy's
+  name puts the files back, once you say yes.
+- **It is Termaxa's own record**, read with `termaxa log --json` in the turn's
+  repository when the turn ends: that Claude Code session's lines from that turn. So
+  it is there whoever wired Termaxa in: Odnu's hooks, Termaxa's plugin, or the
+  repository's own `termaxa init`.
+
+Tried with Claude Code 2.1.337 against a stand-in model API, watched by Termaxa
+0.26.2 through Odnu's hooks: a turn that ran `rm -rf src` showed it as one enforcement
+would have refused, with its 4 files copied first, and `termaxa rollback` with that
+name put them back. The turn before showed the floor's refusal and the ask about
+`curl … | sh`, without the verdicts of another session in the same repository.
+
 ## Driving it from agents and scripts
 
 Every terminal gets `ODNU_SOCKET` and `ODNU_TERMINAL_ID`, so an agent
@@ -717,7 +752,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 139 unit tests and 76 end-to-end tests against a real server process.
+`cargo test` runs 143 unit tests and 77 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -925,6 +960,16 @@ publishes. What they check:
   tests cover the version floor, where the settings go in the command line, the hooks
   file, which settings decide the plugin, what a restart keeps, the installer and the
   question's words.
+- **Termaxa on each turn:** a stand-in Claude Code whose stand-in Termaxa hook writes
+  verdicts as Termaxa's record has them, and a stand-in `termaxa log`. The turn shows
+  the floor's refusal, what enforcement would have refused (with the copy taken) and
+  asked, counts the allowed calls and leaves out another session's verdict; `odnu
+  show`, `odnu turns`, `odnu ran` and the review queue say so. `termaxa` was asked in
+  the repository, with the program's environment. A turn that ran nothing gets
+  nothing, a later read that fails keeps what was read, and the next server has it.
+  Unit tests cover which lines belong to a turn, what an ask's receipt says, the
+  verdicts' words, the cap, and running `termaxa log`: in the project, past a full
+  pipe, failing, too slow.
 - **A worktree for each agent:** `odnu run --worktree` starts a stand-in agent in a
   worktree beside the repository, on a branch of its own from the commit checked out,
   without what wasn't committed, and says so. Its turn is recorded there, and the
@@ -1143,7 +1188,8 @@ repository, and Codex or Gemini CLI with a real model.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
   typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
   holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's
-  sessions with a new Odnu.
+  sessions with a new Odnu. Termaxa's verdicts show on Claude Code's turns only: Odnu
+  knows its session from its log, and no other agent's yet.
 
 ## Layout
 

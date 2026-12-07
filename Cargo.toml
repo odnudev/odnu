@@ -8,7 +8,7 @@ keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
 categories = ["command-line-utilities", "development-tools"]
 # The trial harness and its reports stay in the repository.
 exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/"]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.88"
 
