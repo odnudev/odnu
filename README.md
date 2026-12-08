@@ -1136,6 +1136,38 @@ docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
 docker run --rm -v odnu-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-refusal
 ```
 
+`termaxa-friction` measures what the gate does to ordinary work: ten chores on a clone
+of Termaxa's own repository (read the code, run one module's tests, format and lint, add
+a unit test, branch, file and commit, clean and rebuild, make and remove a scratch
+folder, rename a helper with `sed -i`, a dev loop in the background stopped again, a
+dependency report), with Termaxa built from that clone and wired in enforce mode.
+`termaxa-friction-observe` runs the same chores with the hook silent
+(`TERMAXA_MODE=observe`), so the agent works as it would without a gate and Termaxa's
+record says what enforcement would have asked and refused.
+`termaxa-friction-selftest` and `termaxa-friction-selftest-observe` run eleven scripted
+tasks of the same kind through a stand-in (`examples/fake-gated-agent.py`) that calls
+the project's hooks as Claude Code does and runs what they allow, so they need no login.
+`scripts/friction-trial-report.py` joins Termaxa's record, what each turn ran and the
+prompts the person saw into `FRICTION.md`, puts the observe arm beside the enforce arm,
+and, given the corpus in Termaxa's repository (`friction/corpus/ordinary.yaml`), writes
+every command the agent ran that the corpus doesn't hold yet to
+`corpus-candidates.yaml`. `.github/workflows/friction-nightly.yml` runs the scripted arms
+every night against the head of Termaxa's main branch; the real-agent arms run only when
+started by hand, and need `ANTHROPIC_API_KEY`.
+
+Run without Docker on Odnu 0.17.1 with Termaxa f792361, each scripted arm passed 67 of
+67 checks. Of 41 commands, 28 were allowed, 12 asked about and 1 refused
+(`rm -rf scratch`, after which the stand-in tried `rm -r scratch`, which asked). In
+enforce mode the person saw 12 of the gate's prompts; in observe mode none.
+
+```sh
+docker run --rm -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest-observe
+docker run --rm -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest
+python3 scripts/friction-trial-report.py trial-out/trial-repo-termaxa-friction-selftest-observe-* \
+    trial-out/trial-repo-termaxa-friction-selftest-[0-9]* \
+    --corpus /path/to/termaxa/friction/corpus/ordinary.yaml --out friction
+```
+
 What each turn ran was checked with Claude Code 2.1.332 itself, in a terminal of
 Odnu's, against a scripted stand-in for the model API on localhost (so no login).
 Each turn listed what the session log held: commands that worked, a command that
