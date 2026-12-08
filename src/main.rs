@@ -1,3 +1,21 @@
+/// `print!` for what a command prints: a reader that stops reading (`odnu ls | head`)
+/// ends the command quietly instead of with a panic. See `cli::out`.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::cli::out(format_args!($($arg)*))
+    };
+}
+
+/// `println!`, the same way.
+macro_rules! outln {
+    () => {
+        $crate::cli::out(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::cli::out(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 mod agentlog;
 mod cli;
 mod client;
@@ -378,7 +396,7 @@ fn main() {
     }
     if let Some(Cmd::PrintEnv) = cli.cmd {
         let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-        println!("{}", serde_json::to_string(&env).unwrap());
+        outln!("{}", serde_json::to_string(&env).unwrap());
         return;
     }
     let rt = tokio::runtime::Builder::new_multi_thread()

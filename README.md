@@ -43,7 +43,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
 | **Turns are reviewable** | Each agent turn is snapshotted at its start and end (git trees from a private index; your index, HEAD and refs are untouched), so it becomes a diff you can keep, undo or redo, in one queue across all agents. | Review is now the bottleneck. The multiplexers know when turns start and end but record nothing; the agents' own checkpoints are private, per-agent, and miss shell edits. |
-| **Small core** | About 18,000 lines of Rust plus about 9,800 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
+| **Small core** | About 18,000 lines of Rust plus about 10,200 lines of tests. | Agent-specific knowledge belongs in the agents (OSC 7501) or in tools at the edge, not in the core. |
 
 ## Install
 
@@ -272,12 +272,15 @@ outside branches and tags, so it isn't pushed or cloned unless you ask, and
 `git log --all` doesn't show it. A terminal that outlives the server keeps its turns,
 an open one included. Each earlier run whose terminal is gone (ended with `--kill`,
 say) comes back as a restored terminal: its turns are in `odnu turns` and the
-review queue, with keep, undo and redo, and `odnu ls --all` lists it. A turn still
-open when its terminal went is closed then, diffed to the files as they are. Turns waiting for
-review stay until reviewed; reviewed ones are dropped after 30 days, and their
-snapshots go at the next `git gc`. The repositories with a ledger are listed in
-`~/.local/state/odnu/ledgers`, so they are found again; deleting the ref
-(`git update-ref -d refs/odnu/ledger`) forgets a repository's ledger.
+review queue, with keep, undo and redo, and `odnu ls --all` lists it. With servers
+for more than one session (`--session`), each brings back and saves only its own
+runs, so two of them working in one repository leave each other's turns alone. A
+turn still open when its terminal went is closed then, diffed to the files as they
+are. Turns waiting for review stay until reviewed; reviewed ones are dropped after
+30 days, and their snapshots go at the next `git gc`. The repositories with a
+ledger are listed in `~/.local/state/odnu/ledgers`, so they are found again;
+deleting the ref (`git update-ref -d refs/odnu/ledger`) forgets a repository's
+ledger.
 
 ### A worktree for each agent
 
@@ -752,7 +755,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 143 unit tests and 77 end-to-end tests against a real server process.
+`cargo test` runs 146 unit tests and 80 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -832,6 +835,9 @@ publishes. What they check:
   `nohup` jobs (Linux), and nothing comes back.
 - **Services:** start from config, labelled and supervised.
 - **Attach and events:** a snapshot, then ordered output; events are sequenced.
+- **A reader that stops reading:** `ls`, `get`, `read`, `methods`, `server status`
+  and `run` end quietly, with status 0, when what they print goes to a pipe nobody
+  reads any more, as after `| head`.
 - **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
   get JSON-RPC errors.
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
@@ -936,6 +942,12 @@ publishes. What they check:
   and the guard against editing under a working agent (its exact refusal, which names
   `--force` and what it risks), turns outside git, the ledger switched off, and
   keep/undo from the TUI's review queue.
+- **The saved ledger:** turns and their snapshots come back after a restart and a
+  `git gc`, with their reviews, and what corral saved carries over. Servers for two
+  sessions, with agents in one repository, each save and bring back only their own
+  runs; a turn saved before 0.17.1 goes to the session whose layout lists its
+  terminal, else to the default session. Unit tests cover what a save replaces and
+  what it leaves alone.
 - **What each turn ran:** a stand-in for Claude Code (`examples/fake-claude.py`)
   keeps a session log the way Claude Code does, written a moment late. Each turn
   lists only its own calls: commands that worked and failed, a prompt answered no,
