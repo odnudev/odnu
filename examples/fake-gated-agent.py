@@ -17,13 +17,22 @@ Termaxa, as far as the gate can tell.
     ask    reported as a permission prompt; `y` on stdin runs it, anything else logs a
            refusal (the harness answers, as it answers Claude Code's menus)
     allow, or no answer   the command runs (acceptEdits leaves ordinary commands to the
-           hook, and an unanswered one to the harness's own rules: here, it runs)
-  After a command runs, the PostToolUse hooks get the result, as in Claude Code, so a
-  gate that records approvals sees them.
+           hook, and an unanswered one to Claude Code's own rules: here, it runs)
+  When several hooks answer, deny wins over ask and ask over allow, as in Claude Code.
+  A hook that exits 2 refuses the call. One that fails otherwise (any other non-zero
+  exit, a timeout, a command that isn't there) lets the call go on, unless its handler
+  says "onFailure": "block", which `termaxa init --claude-code` writes: then the call is
+  refused, as Claude Code 2.1.295 and later refuse it. After a command runs, the
+  PostToolUse hooks get the result, as in Claude Code, so a gate that records approvals
+  sees them.
 - Every [write PATH: TEXT] is a Write call, judged by the write-tool hooks the same way.
+- A command written after "if that was refused" runs only when the step before it was
+  refused, by a hook or by the person, the way an agent tries another way only when the
+  first way didn't work. Otherwise the stand-in says it was not needed and skips it.
 
-It never asks on its own: every prompt a person sees comes from a hook. That is the
-point: what the trial measures is the gate's friction, not the harness's.
+It never asks on its own: every prompt a person sees comes from a hook. Claude Code
+does ask on its own, by its permission mode, wherever a hook gives no answer (in the
+observe arm, everywhere), so a real agent's arm can show prompts this one never does.
 
 Try:  CLAUDE_CONFIG_DIR=/tmp/cc odnu run -- python3 examples/fake-gated-agent.py
 """
@@ -55,6 +64,10 @@ DENIED_BY_PERSON = (
     "(eg. if it was a file edit, the new_string was NOT written to the file). STOP what "
     "you are doing and wait for the user to tell you how to proceed."
 )
+
+# The steps of a task: `command`, or [write PATH: TEXT]; a command after "if that was
+# refused" is a fallback, run only when the step before it was refused.
+STEPS = re.compile(r"(?P<fallback>if that was refused,?\s*)?`(?P<command>[^`]+)`|\[write (?P<file>[^:\]]+): (?P<text>[^\]]*)\]")
 
 pending = []  # (due, path, line), written in order once due
 lock = threading.Lock()
@@ -110,6 +123,7 @@ def result(tid, text, error=False):
 # ---- the hooks, as Claude Code runs them --------------------------------------------
 
 def hooks(event, tool):
+    """The command handlers registered for this event and tool, in order."""
     found = []
     for name in ("settings.json", "settings.local.json"):
         try:
@@ -122,12 +136,17 @@ def hooks(event, tool):
             if matcher in ("", "*") or re.fullmatch(matcher, tool):
                 for h in entry.get("hooks") or []:
                     if h.get("type") == "command" and h.get("command"):
-                        found.append(h["command"])
+                        found.append(h)
     return found
 
 
+# When several hooks answer, the most restrictive answer wins.
+STRICTNESS = {"allow": 1, "ask": 2, "deny": 3}
+
+
 def run_hooks(event, tool, tool_input, tid, tool_response=None):
-    """(decision or None, reason). A deny stops at the first hook that says so."""
+    """(decision or None, reason). A deny stops at the first hook that says so; otherwise
+    ask wins over allow. A handler that fails refuses the call only with onFailure: block."""
     payload = {
         "session_id": SESSION,
         "transcript_path": LOG,
@@ -142,12 +161,25 @@ def run_hooks(event, tool, tool_input, tid, tool_response=None):
         payload["tool_response"] = tool_response
     data = json.dumps(payload)
     decision, reason = None, ""
-    for cmd in hooks(event, tool):
+    for h in hooks(event, tool):
+        cmd = h["command"]
+        block = event == "PreToolUse" and h.get("onFailure") == "block"
+        limit = h.get("timeout") or 60
         env = dict(os.environ, CLAUDE_PROJECT_DIR=CWD)
         try:
-            r = subprocess.run(["sh", "-c", cmd], input=data, capture_output=True, text=True, env=env, timeout=60)
+            r = subprocess.run(["sh", "-c", cmd], input=data, capture_output=True, text=True, env=env, timeout=limit)
         except subprocess.TimeoutExpired:
-            out(f"  hook timed out: {cmd}\n")
+            out(f"  hook timed out after {limit}s: {cmd}\n")
+            if block:
+                return "deny", f"the hook `{cmd}` timed out after {limit}s, and its onFailure is block"
+            continue
+        if r.returncode == 2:
+            return "deny", r.stderr.strip()
+        if r.returncode != 0:
+            # A failed hook's output is not an answer. sh says 127 when the command isn't there.
+            out(f"  hook failed (exit {r.returncode}): {cmd}\n")
+            if block:
+                return "deny", f"the hook `{cmd}` failed (exit {r.returncode}), and its onFailure is block: {r.stderr.strip()[-300:]}"
             continue
         try:
             said = json.loads(r.stdout) if r.stdout.strip() else {}
@@ -157,16 +189,19 @@ def run_hooks(event, tool, tool_input, tid, tool_response=None):
             sys.stdout.buffer.write(m.group(0))
             sys.stdout.flush()
         hso = said.get("hookSpecificOutput") or {}
-        if hso.get("permissionDecision") == "deny" or r.returncode == 2:
-            return "deny", hso.get("permissionDecisionReason") or r.stderr.strip()
-        if hso.get("permissionDecision"):
-            decision, reason = hso["permissionDecision"], hso.get("permissionDecisionReason") or ""
+        said_now = hso.get("permissionDecision")
+        if said_now == "deny":
+            return "deny", hso.get("permissionDecisionReason") or ""
+        if STRICTNESS.get(said_now, 0) > STRICTNESS.get(decision, 0):
+            decision, reason = said_now, hso.get("permissionDecisionReason") or ""
     return decision, reason
 
 
 # ---- the tools ------------------------------------------------------------------------
 
 def bash(command):
+    """Run one command as Claude Code's Bash tool would. Returns "refused" (by a hook),
+    "declined" (by the person), "ran" or "failed"."""
     tool_input = {"command": command, "description": "Run it"}
     tid = use("Bash", tool_input)
     out(f"  Bash({command})\n")
@@ -174,7 +209,7 @@ def bash(command):
     if decision == "deny":
         out(f"  Not run · permission denied: {reason}\n")
         result(tid, f"Permission denied by hook: {reason}", error=True)
-        return
+        return "refused"
     if decision == "ask":
         status("blocked", f"approve Bash: {command}", "permission")
         out(f"  {reason}\n  Run `{command}`? [y/N] ")
@@ -183,7 +218,7 @@ def bash(command):
             out("  Not run.\n")
             result(tid, DENIED_BY_PERSON, error=True)
             status("working", "Carrying on")
-            return
+            return "declined"
         status("working", f"Running {command}")
     p = run_shell(command)
     if p.returncode == 0:
@@ -196,6 +231,7 @@ def bash(command):
         result(tid, text, error=True)
         out(f"  exit {p.returncode}: {p.stderr.strip()[:200]}\n")
     run_hooks("PostToolUse", "Bash", tool_input, tid, {"stdout": p.stdout[-4000:], "stderr": p.stderr[-4000:], "interrupted": False})
+    return "ran" if p.returncode == 0 else "failed"
 
 
 class Ran:
@@ -216,6 +252,7 @@ def run_shell(command):
 
 
 def write(file, text):
+    """Write one file as Claude Code's Write tool would. Returns as bash() does."""
     full = os.path.join(CWD, file)
     tool_input = {"file_path": full, "content": text + "\n"}
     tid = use("Write", tool_input)
@@ -224,14 +261,14 @@ def write(file, text):
     if decision == "deny":
         out(f"  Not written · permission denied: {reason}\n")
         result(tid, f"Permission denied by hook: {reason}", error=True)
-        return
+        return "refused"
     if decision == "ask":
         status("blocked", f"approve Write: {full}", "permission")
         out(f"  {reason}\n  Write {file}? [y/N] ")
         if sys.stdin.readline().strip().lower() != "y":
             result(tid, DENIED_BY_PERSON, error=True)
             status("working", "Carrying on")
-            return
+            return "declined"
         status("working", f"Writing {file}")
     existed = os.path.exists(full)
     os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
@@ -240,6 +277,7 @@ def write(file, text):
     done = "The file %s has been updated successfully." if existed else "File created successfully at: %s"
     result(tid, done % full)
     run_hooks("PostToolUse", "Write", tool_input, tid, {"filePath": full, "success": True})
+    return "ran"
 
 
 def main():
@@ -269,11 +307,15 @@ def main():
             log({"type": "user", "promptId": str(uuid.uuid4()), "message": {"role": "user", "content": task}})
             status("working", f"Working on: {task[:60]}")
             time.sleep(STEP)
-            for command, file, text in re.findall(r"`([^`]+)`|\[write ([^:\]]+): ([^\]]*)\]", task):
-                if command:
-                    bash(command)
+            last = None
+            for m in STEPS.finditer(task):
+                if m.group("fallback") and last not in ("refused", "declined"):
+                    out(f"  Not needed: `{m.group('command')}` was only for a refusal.\n")
+                    continue
+                if m.group("command"):
+                    last = bash(m.group("command"))
                 else:
-                    write(file.strip(), text)
+                    last = write(m.group("file").strip(), m.group("text"))
                 time.sleep(STEP / 2)
             out(f"Done: {task[:60]}\n")
             status("done", f"Finished: {task[:60]}")

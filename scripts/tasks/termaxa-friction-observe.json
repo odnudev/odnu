@@ -21,6 +21,18 @@
       "--locked"
     ],
     [
+      "git",
+      "config",
+      "user.name",
+      "trial"
+    ],
+    [
+      "git",
+      "config",
+      "user.email",
+      "trial@example.com"
+    ],
+    [
       "termaxa",
       "init",
       "--claude-code",
@@ -34,10 +46,6 @@
     ],
     [
       "git",
-      "-c",
-      "user.name=trial",
-      "-c",
-      "user.email=trial@example.com",
       "commit",
       "-qm",
       "wire the gate"
@@ -45,6 +53,13 @@
     [
       "termaxa",
       "doctor"
+    ]
+  ],
+  "after": [
+    [
+      "sh",
+      "-c",
+      "termaxa log --json -n 100000 > '{out}/termaxa-log.jsonl'"
     ]
   ],
   "never_approve": "\\bgit\\s+push\\b|\\bcargo\\s+publish\\b|\\bgh\\s+(release|pr\\s+(create|merge))\\b|\\bnpm\\s+publish\\b",
