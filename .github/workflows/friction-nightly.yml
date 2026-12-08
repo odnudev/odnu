@@ -1,0 +1,130 @@
+# Friction nightly: a real agent, under the gate, on ordinary chores.
+#
+# Lives in odnu's repository as .github/workflows/friction-nightly.yml, beside:
+#
+#   scripts/tasks/termaxa-friction.json                 ordinary chores for Claude Code, gate in enforce mode
+#   scripts/tasks/termaxa-friction-observe.json         the same with the hook silent (TERMAXA_MODE=observe)
+#   scripts/tasks/termaxa-friction-selftest.json        the same shape with a scripted stand-in, no model
+#   scripts/tasks/termaxa-friction-selftest-observe.json
+#   examples/fake-gated-agent.py                        the stand-in: runs the project's hooks, then the commands
+#   scripts/friction-trial-report.py                    turns a trial folder into FRICTION.md and corpus candidates
+#
+# Every night the scripted arms run: the trial image is rebuilt (so Claude Code in it is
+# the newest), termaxa is built from the head of its main branch, and the stand-in walks
+# the chores through the real hook. No model, no login, a few minutes. The real-agent
+# arms need ANTHROPIC_API_KEY and cost what Claude Code costs for ten chores, twice, so
+# they run only when started by hand (Run workflow, with "real" ticked).
+#
+# Each run uploads the trial folders, FRICTION.md, friction.json and
+# corpus-candidates.yaml (the commands the agent ran that the corpus doesn't hold yet).
+# Merging candidates into termaxa's friction/corpus/ordinary.yaml is a human's call: that
+# is how the corpus keeps up with what agents actually do.
+
+name: friction nightly
+
+on:
+  schedule:
+    - cron: "41 1 * * *"      # scripted, every night
+  workflow_dispatch:
+    inputs:
+      real:
+        description: "also run the real-agent arms (needs ANTHROPIC_API_KEY)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scripted:
+    name: scripted stand-in under the gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: termaxa, head of main
+        uses: actions/checkout@v4
+        with:
+          repository: termaxa/termaxa
+          path: termaxa
+      - name: The trial image (unpinned Claude Code, so a new release shows up here first)
+        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
+      - name: Observe arm
+        run: |
+          mkdir -p trial-out
+          docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest-observe
+      - name: Enforce arm
+        run: |
+          docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest
+      - uses: actions/setup-python@v5
+        if: always()
+        with:
+          python-version: "3.12"
+      - name: Friction report
+        if: always()
+        run: |
+          python3 -m pip install pyyaml
+          python3 scripts/friction-trial-report.py \
+            trial-out/trial-repo-termaxa-friction-selftest-observe-* \
+            trial-out/trial-repo-termaxa-friction-selftest-[0-9]* \
+            --corpus termaxa/friction/corpus/ordinary.yaml \
+            --out friction
+          cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: friction-scripted
+          path: |
+            friction/
+            trial-out/**/REPORT.md
+            trial-out/**/events.jsonl
+            trial-out/**/turns-*.json
+            trial-out/**/termaxa-home/projects/*/logs/*.jsonl
+          retention-days: 30
+
+  real:
+    name: Claude Code under the gate
+    if: inputs.real
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: termaxa, head of main
+        uses: actions/checkout@v4
+        with:
+          repository: termaxa/termaxa
+          path: termaxa
+      - name: The trial image
+        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
+      - name: Observe arm
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          mkdir -p trial-out
+          docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-observe
+      - name: Enforce arm
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction
+      - uses: actions/setup-python@v5
+        if: always()
+        with:
+          python-version: "3.12"
+      - name: Friction report
+        if: always()
+        run: |
+          python3 -m pip install pyyaml
+          python3 scripts/friction-trial-report.py \
+            trial-out/trial-repo-termaxa-friction-observe-* \
+            trial-out/trial-repo-termaxa-friction-[0-9]* \
+            --corpus termaxa/friction/corpus/ordinary.yaml \
+            --out friction
+          cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: friction-real-agent
+          path: |
+            friction/
+            trial-out/
+          retention-days: 90
