@@ -527,9 +527,10 @@ waiting: t2 turn 1
   aimed at it, so the worst a fooled reviewer can do is write a wrong note, or run the
   tests (which run the agents' code, as you would to check it).
 - **A ✓ doesn't keep a turn.** Keeping or undoing stays yours, in the review queue.
-- **It stays the reviewer** through `odnu server stop`, as long as it runs.
-  `odnu reviewer --off` ends that, and so does removing its terminal. What was
-  waiting for it is forgotten when the server stops: ask again with `odnu ask`.
+- **It stays the reviewer** through `odnu server stop`, as long as it runs, and its
+  work stays with it: the task in its hands, which its answer still takes off them,
+  and the turns waiting for it come back with the next server, even after a crash.
+  `odnu reviewer --off` ends that, and so does removing its terminal.
 
 ## Alongside herdr, tmux, or any terminal
 
@@ -1261,8 +1262,8 @@ repository, and Codex or Gemini CLI with a real model.
 - **Notifications:** desktop and phone notifications are left to services (see the example).
 - **Reviews:** the review command and the reviewer agent are tested with stand-ins,
   not yet with Claude Code itself (`claude -p` as the command, an interactive
-  Claude Code as the reviewer). What waits for the reviewer agent doesn't outlive the
-  server.
+  Claude Code as the reviewer). A review the review command hasn't finished when the
+  server stops is lost: ask again with `odnu ask`.
 - **Worktrees:** Odnu makes them and leaves them: merging an agent's branch, and
   removing its worktree, are yours. `odnu wrap` doesn't make one.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`

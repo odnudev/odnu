@@ -62,6 +62,15 @@ anyone's machine.
    (it must match `SHA256SUMS`), as a PR on the tap. Linux takes `odnu-linux-x86_64`;
    macOS takes `odnu-macos-arm64` on Apple silicon (`Hardware::CPU.arm?`) and
    `odnu-macos-x86_64` otherwise, as Termaxa's formula does.
+7. The release notes. The workflow publishes GitHub's automatic ones, a list of pull
+   requests; replace them with the written notes, which say what changed for someone
+   who uses Odnu, how to upgrade and how to check a download, and end with the Full
+   Changelog link. Once the tap's PR is merged and the crate is published, since the
+   notes say where to get it:
+
+   ```bash
+   gh release edit v0.14.0 -R odnudev/odnu --notes-file v0.14.0-notes.md
+   ```
 
 A tag with a suffix, such as `v0.14.0-rc.1`, makes a pre-release, which goes no
 further than GitHub: no crates.io, no tap. A published tag is never moved or reused; a
