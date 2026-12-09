@@ -85,16 +85,29 @@ fn config_dirs(pid: u32) -> Vec<PathBuf> {
     dirs
 }
 
+/// A process's environment: `/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on macOS.
 fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    Some(
-        raw.split(|b| *b == 0)
-            .filter_map(|kv| {
-                let (k, v) = std::str::from_utf8(kv).ok()?.split_once('=')?;
-                Some((k.to_string(), v.to_string()))
-            })
-            .collect(),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(
+            raw.split(|b| *b == 0)
+                .filter_map(|kv| {
+                    let (k, v) = std::str::from_utf8(kv).ok()?.split_once('=')?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::procs::environ(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The log of a live Claude Code in `leader`'s process session, from one config
@@ -113,7 +126,9 @@ pub fn find_in(dir: &Path, leader: u32) -> Option<PathBuf> {
         else {
             continue;
         };
-        if !plain_id(&s.session_id) || !in_session(s.pid, leader, s.proc_start.as_ref()) {
+        if !plain_id(&s.session_id)
+            || !in_session(s.pid, leader, s.proc_start.as_ref(), s.started_at)
+        {
             continue;
         }
         let key = (s.pid != leader, s.started_at.unwrap_or(u64::MAX));
@@ -152,7 +167,7 @@ fn project_dir(cwd: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn in_session(pid: u32, leader: u32, proc_start: Option<&Value>) -> bool {
+fn in_session(pid: u32, leader: u32, proc_start: Option<&Value>, _: Option<u64>) -> bool {
     let Some((state, session, start)) = proc_stat(pid) else {
         return false;
     };
@@ -166,8 +181,22 @@ fn in_session(pid: u32, leader: u32, proc_start: Option<&Value>) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn in_session(pid: u32, leader: u32, _: Option<&Value>) -> bool {
+/// On macOS, Claude Code's `procStart` isn't Linux's clock ticks, so the process's own
+/// start stands in: a process that started after its session file says the session
+/// began has only reused the pid. A second covers the two clocks' rounding.
+#[cfg(target_os = "macos")]
+fn in_session(pid: u32, leader: u32, _: Option<&Value>, started_at: Option<u64>) -> bool {
+    let Some(p) = crate::procs::info(pid) else {
+        return false;
+    };
+    if p.zombie || (pid != leader && crate::procs::session(pid) != Some(leader)) {
+        return false;
+    }
+    started_at.is_none_or(|at| p.start_ms <= at + 1000)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn in_session(pid: u32, leader: u32, _: Option<&Value>, _: Option<u64>) -> bool {
     pid == leader && unsafe { libc::kill(pid as i32, 0) } == 0
 }
 
@@ -753,39 +782,45 @@ mod tests {
         assert_eq!(what_of("TodoWrite", &json!({})), "");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_log_is_found_through_the_session_file_of_a_live_process() {
         let d = dir();
         let me = std::process::id();
-        let (_, _, start) = proc_stat(me).unwrap();
+        // (startedAt, procStart) in a file an earlier process with this pid left, and in
+        // this process's own: Linux tells them apart by procStart, macOS by startedAt.
+        #[cfg(target_os = "linux")]
+        let (stale, live) = {
+            let (_, _, start) = proc_stat(me).unwrap();
+            ((1, (start + 1).to_string()), (1, start.to_string()))
+        };
+        #[cfg(target_os = "macos")]
+        let (stale, live) = {
+            let start = crate::procs::info(me).unwrap().start_ms;
+            (
+                (start - 60_000, String::new()),
+                (crate::proto::now_ms(), String::new()),
+            )
+        };
         let cwd = "/home/someone/my_proj.v2";
         let project = d.join("projects").join("-home-someone-my-proj-v2");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(d.join("sessions")).unwrap();
         let log = project.join("146d0029-2d07-437c-93c4-10251634962e.jsonl");
         std::fs::write(&log, "").unwrap();
-        let session = |pid: u32, id: &str, start: String| {
+        let session = |pid: u32, id: &str, (started, start): &(u64, String)| {
             std::fs::write(
                 d.join("sessions").join(format!("{pid}.json")),
-                json!({"pid": pid, "sessionId": id, "cwd": cwd, "startedAt": 1, "procStart": start, "kind": "interactive"}).to_string(),
+                json!({"pid": pid, "sessionId": id, "cwd": cwd, "startedAt": started, "procStart": start, "kind": "interactive"}).to_string(),
             )
             .unwrap();
         };
 
         // A file left by an earlier process with this pid doesn't count.
-        session(
-            me,
-            "146d0029-2d07-437c-93c4-10251634962e",
-            (start + 1).to_string(),
-        );
+        session(me, "146d0029-2d07-437c-93c4-10251634962e", &stale);
         assert_eq!(find_in(&d, me), None);
 
-        session(
-            me,
-            "146d0029-2d07-437c-93c4-10251634962e",
-            start.to_string(),
-        );
+        session(me, "146d0029-2d07-437c-93c4-10251634962e", &live);
         assert_eq!(find_in(&d, me), Some(log.clone()));
 
         // Not this terminal's when it runs in another process session.
@@ -805,7 +840,7 @@ mod tests {
         );
 
         // A session id is a file name, never a path.
-        session(me, "../../etc/passwd", start.to_string());
+        session(me, "../../etc/passwd", &live);
         assert_eq!(find_in(&d, me), None);
     }
 }

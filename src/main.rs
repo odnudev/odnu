@@ -22,6 +22,8 @@ mod client;
 mod hold;
 mod ledger;
 mod paths;
+#[cfg(any(target_os = "macos", test))]
+mod procs;
 mod proto;
 mod review;
 mod server;

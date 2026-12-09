@@ -3,9 +3,12 @@
 A release is cut from `main` by pushing a tag. The Release workflow
 (`.github/workflows/release.yml`) checks that the tag names the version in
 `Cargo.toml`, runs fmt, clippy and every test on the static musl build, and publishes
-that very binary as `odnu-linux-x86_64`, with its checksum in `SHA256SUMS`. Publishing
-to crates.io and to the Homebrew tap stays manual: a crates.io version is permanent,
-and a person checks the release before it reaches anyone's machine.
+that very binary as `odnu-linux-x86_64`. On a Mac runner (Apple silicon) it runs
+clippy and every test again and publishes `odnu-macos-arm64`, the binary the tests
+ran, and `odnu-macos-x86_64`, built there but not run. The checksums of all three go
+in `SHA256SUMS`. Publishing to crates.io and to the Homebrew tap stays manual: a
+crates.io version is permanent, and a person checks the release before it reaches
+anyone's machine.
 
 ## Once, before the first public release
 
@@ -43,7 +46,9 @@ and a person checks the release before it reaches anyone's machine.
    ```bash
    gh release download v0.14.0 -R odnudev/odnu -D /tmp/odnu-v0.14.0
    cd /tmp/odnu-v0.14.0 && sha256sum -c SHA256SUMS
-   gh release verify-asset v0.14.0 odnu-linux-x86_64 -R odnudev/odnu
+   for f in odnu-linux-x86_64 odnu-macos-arm64 odnu-macos-x86_64; do
+     gh release verify-asset v0.14.0 "$f" -R odnudev/odnu
+   done
    chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version
    ```
 
@@ -52,9 +57,11 @@ and a person checks the release before it reaches anyone's machine.
    `gh` is current (PowerShell's, say).
 
 5. `cargo publish` from that commit, so `cargo install odnu` gets it too.
-6. The Homebrew tap, odnudev/homebrew-tap: `Formula/odnu.rb` gets the new version,
-   its URL and the sha256 computed from the downloaded asset (it must match
-   `SHA256SUMS`), as a PR on the tap.
+6. The Homebrew tap, odnudev/homebrew-tap: `Formula/odnu.rb` gets the new version
+   and, for each binary, its URL and the sha256 computed from the downloaded asset
+   (it must match `SHA256SUMS`), as a PR on the tap. Linux takes `odnu-linux-x86_64`;
+   macOS takes `odnu-macos-arm64` on Apple silicon (`Hardware::CPU.arm?`) and
+   `odnu-macos-x86_64` otherwise, as Termaxa's formula does.
 
 A tag with a suffix, such as `v0.14.0-rc.1`, makes a pre-release, which goes no
 further than GitHub: no crates.io, no tap. A published tag is never moved or reused; a

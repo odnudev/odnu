@@ -23,10 +23,19 @@ struct Server {
     dir: PathBuf,
 }
 
+/// Where each test's folder goes. A socket path may be 103 bytes on macOS, and the
+/// per-user temporary folder there takes half of that, so tests use `/tmp`.
+fn scratch_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 impl Server {
     fn start(config: &str) -> Server {
-        let dir =
-            std::env::temp_dir().join(format!("odnu-e2e-{}-{}", std::process::id(), rand_suffix()));
+        let dir = scratch_base().join(format!("odnu-e2e-{}-{}", std::process::id(), rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), config).unwrap();
         let s = Server { dir };
@@ -415,16 +424,18 @@ fn restart_policies_back_off_and_kill_stops_them() {
     assert_eq!(s.get(&id)["restarts"], restarts, "no restarts after kill");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn stopping_the_server_with_kill_ends_whole_sessions_including_nohup_jobs() {
     let marker = format!("{}", 40000 + std::process::id() % 20000);
     let alive = |m: &str| {
-        std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-            std::fs::read(e.path().join("cmdline"))
-                .map(|c| c.split(|b| *b == 0).any(|a| a == m.as_bytes()))
-                .unwrap_or(false)
-        })
+        let out = Command::new("ps")
+            .args(["-A", "-o", "args="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.split_whitespace().any(|a| a == m))
     };
     {
         let s = Server::start("");
@@ -3615,14 +3626,13 @@ fn odnu_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
     // The pane's own process goes by the agent's name, so a multiplexer that picks
     // agents by process name (herdr) sees the agent. Its command line is Odnu's.
     let wrapper = s.get(&pane)["pid"].as_u64().unwrap();
-    let comm = std::fs::read_to_string(format!("/proc/{wrapper}/comm")).unwrap();
-    assert_eq!(comm.trim(), "sh");
-    let cmdline = std::fs::read(format!("/proc/{wrapper}/cmdline")).unwrap();
-    assert!(
-        cmdline.starts_with(BIN.as_bytes()),
-        "{}",
-        String::from_utf8_lossy(&cmdline)
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let comm = std::fs::read_to_string(format!("/proc/{wrapper}/comm")).unwrap();
+        assert_eq!(comm.trim(), "sh");
+    }
+    let cmdline = ps(wrapper, "command");
+    assert!(cmdline.starts_with(BIN), "{cmdline}");
 
     // Typed in the pane: the agent works, the pane shows it, Odnu records the turn.
     s.ok(&["send", &pane, "fix the bug"]);
@@ -4568,21 +4578,24 @@ fn an_open_turn_goes_on_across_a_server_restart() {
     });
 }
 
+/// One field of `ps` for a process, empty when there is no such process. `ps` answers
+/// the same on Linux and macOS, where `/proc` isn't.
+fn ps(pid: u64, field: &str) -> String {
+    let out = Command::new("ps")
+        .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// Running, not just waiting to be reaped.
 fn alive(pid: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let rest = stat[stat.rfind(')')? + 1..].to_string();
-            rest.split_whitespace().next().map(|state| state != "Z")
-        })
-        .unwrap_or(false)
+    let state = ps(pid, "stat");
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 fn parent_of(pid: u64) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let rest = &stat[stat.rfind(')').unwrap() + 1..];
-    rest.split_whitespace().nth(1).unwrap().parse().unwrap()
+    ps(pid, "ppid").parse().unwrap()
 }
 
 /// Two terminals, run with FOO set; the server stops leaving them running, and then
@@ -4977,12 +4990,7 @@ fn a_server_of_another_user_is_never_used() {
 
 /// The server's resident memory, in KiB.
 fn server_rss_kib(s: &Server) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{}/status", server_pid(s))).unwrap();
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-        .unwrap()
+    ps(server_pid(s), "rss").parse().unwrap()
 }
 
 #[test]

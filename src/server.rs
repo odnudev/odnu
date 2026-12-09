@@ -1587,7 +1587,7 @@ fn reader_loop(
                 revents: 0,
             },
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        if hold::wait_readable(&mut fds, -1) < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
@@ -1642,7 +1642,7 @@ fn link_loop(
     lock(&shared).on_exit(&shared, id, epoch, None, None);
 }
 
-/// Every process in the terminal's session (Linux), so background jobs and
+/// Every process in the terminal's session (Linux and macOS), so background jobs and
 /// job-control groups go too. Elsewhere, the process group.
 fn session_members(leader: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
@@ -1670,7 +1670,23 @@ fn session_members(leader: u32) -> Vec<i32> {
         }
         pids
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut pids: Vec<i32> = crate::procs::all()
+            .into_iter()
+            .filter(|pid| {
+                crate::procs::session(*pid) == Some(leader)
+                    && crate::procs::info(*pid).is_some_and(|p| !p.zombie)
+            })
+            .map(|pid| pid as i32)
+            .collect();
+        // Should the session be out of sight, the process group still counts.
+        if pids.is_empty() && unsafe { libc::kill(-(leader as i32), 0) } == 0 {
+            pids.push(-(leader as i32));
+        }
+        pids
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let alive = unsafe { libc::kill(-(leader as i32), 0) } == 0;
         if alive {
@@ -5693,6 +5709,7 @@ async fn take_lock(socket: &Path) -> Result<std::fs::File> {
 /// Run the server in the foreground until `server.stop` or SIGTERM/SIGINT.
 pub async fn run_server(socket: PathBuf) -> Result<()> {
     let dir = socket.parent().context("socket path has no parent")?;
+    paths::check_socket_room(&socket)?;
     paths::ensure_private_dir(dir)?;
     let _lock = take_lock(&socket).await?;
     if socket.exists() {

@@ -447,7 +447,7 @@ fn serve(
         // removed) has nothing left to do; until then it waits for a server.
         let waiting = exited.is_some() && server.is_none();
         let timeout = if waiting { 5000 } else { -1 };
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        let n = wait_readable(&mut fds, timeout);
         if n < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -556,6 +556,54 @@ fn poll_in(fd: RawFd) -> libc::pollfd {
         events: libc::POLLIN,
         revents: 0,
     }
+}
+
+/// `poll(2)` for reading, as the holder and the server's readers wait on a terminal.
+/// macOS's `poll` says it doesn't take devices, and a terminal is one, so there it is
+/// `select(2)`, as tmux does there, while every descriptor fits in an `fd_set`.
+pub fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    if fds
+        .iter()
+        .all(|p| p.fd >= 0 && (p.fd as usize) < libc::FD_SETSIZE)
+    {
+        let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe { libc::FD_ZERO(&mut set) };
+        let mut top = 0;
+        for p in fds.iter() {
+            unsafe { libc::FD_SET(p.fd, &mut set) };
+            top = top.max(p.fd);
+        }
+        let mut tv = libc::timeval {
+            tv_sec: (timeout_ms / 1000) as libc::time_t,
+            tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
+        };
+        let wait = if timeout_ms < 0 {
+            std::ptr::null_mut()
+        } else {
+            &mut tv as *mut libc::timeval
+        };
+        let n = unsafe {
+            libc::select(
+                top + 1,
+                &mut set,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                wait,
+            )
+        };
+        if n >= 0 {
+            for p in fds.iter_mut() {
+                p.revents = if unsafe { libc::FD_ISSET(p.fd, &set) } {
+                    libc::POLLIN
+                } else {
+                    0
+                };
+            }
+        }
+        return n;
+    }
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
 }
 
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -696,9 +744,13 @@ pub fn recv_with_fd(sock: RawFd, buf: &mut [u8]) -> std::io::Result<(usize, Opti
 /// Descriptors the server had open and didn't mark close-on-exec stay out of the
 /// holder, so nothing of the server's (another terminal, a client) lives on in it.
 fn close_inherited_fds() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let fds: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")
+        #[cfg(target_os = "linux")]
+        const OPEN: &str = "/proc/self/fd";
+        #[cfg(target_os = "macos")]
+        const OPEN: &str = "/dev/fd";
+        let fds: Vec<RawFd> = std::fs::read_dir(OPEN)
             .map(|d| {
                 d.flatten()
                     .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
@@ -709,7 +761,7 @@ fn close_inherited_fds() {
             unsafe { libc::close(fd) };
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     for fd in 3..1024 {
         unsafe { libc::close(fd) };
     }
@@ -751,6 +803,31 @@ pub fn set_size(pty: RawFd, rows: u16, cols: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_hears_which_descriptor_has_something_to_read() {
+        let (a_rd, a_wr) = pipe().unwrap();
+        let (b_rd, _b_wr) = pipe().unwrap();
+        let mut fds = [poll_in(a_rd.as_raw_fd()), poll_in(b_rd.as_raw_fd())];
+        assert_eq!(
+            wait_readable(&mut fds, 50),
+            0,
+            "nothing yet, after the timeout"
+        );
+        assert_eq!(
+            unsafe { libc::write(a_wr.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) },
+            1
+        );
+        assert_eq!(wait_readable(&mut fds, -1), 1);
+        assert_ne!(fds[0].revents, 0);
+        assert_eq!(fds[1].revents, 0);
+        // A closed far end counts as something to read: the end.
+        let mut buf = [0u8; 8];
+        read_fd(a_rd.as_raw_fd(), &mut buf).unwrap();
+        drop(a_wr);
+        assert_eq!(wait_readable(&mut fds, 1000), 1);
+        assert_eq!(read_fd(a_rd.as_raw_fd(), &mut buf).unwrap(), 0);
+    }
 
     #[test]
     fn a_descriptor_travels_with_the_first_byte() {

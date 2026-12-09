@@ -42,7 +42,7 @@ jobs:
       # the one they passed with.
       - name: Tests
         run: cargo test --release --locked --target "$TARGET"
-      - name: Stage the binary and its checksum
+      - name: Stage the binary
         run: |
           cargo build --release --locked --target "$TARGET"
           bin="target/$TARGET/release/odnu"
@@ -50,24 +50,60 @@ jobs:
           "$bin" --version
           mkdir dist
           cp "$bin" dist/odnu-linux-x86_64
-          (cd dist && sha256sum odnu-linux-x86_64 > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum odnu-linux-x86_64)
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-linux
+          path: dist/
+          if-no-files-found: error
+
+  # GitHub's Mac runners are Apple silicon, so the Intel build is built there, not run.
+  macos:
+    name: check, test and build odnu-macos-arm64 and odnu-macos-x86_64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-darwin,x86_64-apple-darwin --no-self-update
+          rustup default stable
+      - name: tmux, which some tests drive
+        run: brew list tmux >/dev/null 2>&1 || brew install tmux
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets --target aarch64-apple-darwin -- -D warnings
+      - name: Tests
+        run: cargo test --release --locked --target aarch64-apple-darwin
+      - name: Stage the binaries
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir dist
+          cp target/aarch64-apple-darwin/release/odnu dist/odnu-macos-arm64
+          cp target/x86_64-apple-darwin/release/odnu dist/odnu-macos-x86_64
+          file dist/odnu-macos-arm64 | grep -q arm64
+          file dist/odnu-macos-x86_64 | grep -q x86_64
+          dist/odnu-macos-arm64 --version
+          (cd dist && shasum -a 256 odnu-macos-*)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
           path: dist/
           if-no-files-found: error
 
   release:
     name: publish the release
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist
+          merge-multiple: true
+      - name: One checksum file for every binary
+        run: cd dist && sha256sum odnu-* > SHA256SUMS && cat SHA256SUMS
       # Drafted with every asset first, then published: an immutable release takes no
       # assets once it's published, and publishing is when GitHub attests them.
       - name: Draft, then publish
@@ -77,6 +113,6 @@ jobs:
         run: |
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/odnu-linux-x86_64 dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/odnu-* dist/SHA256SUMS \
             --draft --verify-tag --generate-notes --title "Odnu ${GITHUB_REF_NAME#v}" $pre
           gh release edit "$GITHUB_REF_NAME" --draft=false
