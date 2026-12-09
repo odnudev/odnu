@@ -268,8 +268,11 @@ typed and what it prints instead, and are marked `inferred`:
   changes files gets a note by `odnu` with the verdict `look`. An undone turn leaves
   the queue. While a turn is queued or in the task, it has `reviewing: true`.
   Refused as the reviewer: a terminal restored from the ledger, or one without the
-  ledger. The mark is kept with the terminal across a server restart; the queue is
-  not. Removing the terminal ends it.
+  ledger. The mark is kept with the terminal across a server restart, and so are the
+  task (with its `sent_ms`), the queue and the turns waiting for a second look: the
+  server writes them down with its terminals as they change, so the next server, even
+  after a crash, takes them up, leaving out a turn that is gone or undone. Removing
+  the terminal ends it.
 - In a shared checkout, undo and redo leave alone the files whose `by` names only
   other agents, and list them in `left`. A file whose `by` names this turn's agent and
   another is in `shared`: without `force`, nothing is touched and `applied` is

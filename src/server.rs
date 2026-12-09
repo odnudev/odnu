@@ -1094,6 +1094,9 @@ pub struct Core {
     /// Turns waiting for a second look: the agent's later turn that may answer the
     /// reviewer's ⚑ or ✗ on them.
     review_again: HashMap<(u64, u32), u32>,
+    /// What the layout last held of the three above: the ticker writes them down again
+    /// when they change, so the next server takes them up, even after a crash.
+    reviews_saved: SavedReviews,
     /// The answer to Odnu's Termaxa question, as kept in the state folder.
     termaxa_watch: Option<bool>,
 }
@@ -1101,6 +1104,25 @@ pub struct Core {
 /// One task for the reviewer agent: one agent's turns, typed into the reviewer's
 /// terminal at `sent_ms`.
 struct ReviewTask {
+    reviewer: u64,
+    term: u64,
+    turns: Vec<u32>,
+    sent_ms: u64,
+}
+
+/// What waits for the reviewer agent, as the layout keeps it for the next server: the
+/// queue, the task in its hands, and the turns waiting for a second look (each with the
+/// later turn to read first).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+struct SavedReviews {
+    queue: Vec<(u64, u32)>,
+    task: Option<SavedTask>,
+    again: Vec<(u64, u32, u32)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct SavedTask {
     reviewer: u64,
     term: u64,
     turns: Vec<u32>,
@@ -1153,6 +1175,26 @@ impl Core {
     /// The reviewer agent's terminal, if one is marked.
     fn reviewer_id(&self) -> Option<u64> {
         self.terms.values().find(|t| t.reviewer).map(|t| t.id)
+    }
+
+    /// What waits for the reviewer agent, as the layout keeps it.
+    fn saved_reviews(&self) -> SavedReviews {
+        let mut again: Vec<(u64, u32, u32)> = self
+            .review_again
+            .iter()
+            .map(|((term, n), later)| (*term, *n, *later))
+            .collect();
+        again.sort_unstable();
+        SavedReviews {
+            queue: self.review_queue.iter().copied().collect(),
+            task: self.review_task.as_ref().map(|k| SavedTask {
+                reviewer: k.reviewer,
+                term: k.term,
+                turns: k.turns.clone(),
+                sent_ms: k.sent_ms,
+            }),
+            again,
+        }
     }
 
     fn emit(&mut self, id: u64, kind: &str, changes: Vec<&str>) {
@@ -3653,7 +3695,7 @@ fn listed_runs(state: &Path) -> HashMap<String, String> {
         let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".layout.json")) else {
             continue;
         };
-        for p in read_layout(&entry.path()) {
+        for p in read_layout(&entry.path()).0 {
             if let Some(run) = p.session {
                 listed.insert(run, name.to_string());
             }
@@ -5364,12 +5406,15 @@ impl Kept {
     }
 }
 
-fn read_layout(path: &Path) -> Vec<Placed> {
-    std::fs::read(path)
+fn read_layout(path: &Path) -> (Vec<Placed>, SavedReviews) {
+    let v = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| serde_json::from_value(v["terminals"].clone()).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (
+        serde_json::from_value(v["terminals"].clone()).unwrap_or_default(),
+        serde_json::from_value(v["reviews"].clone()).unwrap_or_default(),
+    )
 }
 
 impl Core {
@@ -5409,7 +5454,11 @@ impl Core {
                 }
             })
             .collect();
-        let bytes = serde_json::to_vec_pretty(&json!({ "terminals": terms })).unwrap_or_default();
+        let bytes = serde_json::to_vec_pretty(&json!({
+            "terminals": terms,
+            "reviews": self.saved_reviews(),
+        }))
+        .unwrap_or_default();
         if let Err(e) = paths::write_private(&self.layout_path, &bytes) {
             eprintln!("layout {}: {e}", self.layout_path.display());
         }
@@ -5479,12 +5528,13 @@ async fn let_go(shared: &Shared) -> usize {
 /// (finished in `finish_adoption`, once the ledger's turns are back); one whose holder
 /// is gone (the machine restarted) comes back stopped. Holders nobody wrote down (a
 /// server that crashed before it could) say what they hold themselves.
-fn adopt(shared: &Shared) -> Vec<(u64, hold::Held)> {
+fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
     let mut core = lock(shared);
     let now = now_ms();
     let mut pending = Vec::new();
     let mut listed = HashSet::new();
-    for p in read_layout(&core.layout_path) {
+    let (placed, reviews) = read_layout(&core.layout_path);
+    for p in placed {
         if p.id == 0 || p.argv.is_empty() || core.terms.contains_key(&p.id) {
             continue;
         }
@@ -5582,7 +5632,7 @@ fn adopt(shared: &Shared) -> Vec<(u64, hold::Held)> {
         core.terms.insert(id, t);
         pending.push((id, held));
     }
-    pending
+    (pending, reviews)
 }
 
 /// A holder that couldn't be taken over: its socket file goes only if the holder is
@@ -5599,8 +5649,9 @@ fn forget_holder(socket: &Path, e: &anyhow::Error) {
 /// shows what it showed when the last server stopped, then what it printed since. One
 /// that comes with nothing carried over (the last server crashed) is asked to draw
 /// itself again. Terminals set to restart always start again.
-fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>) {
+fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>, reviews: SavedReviews) {
     let mut core = lock(shared);
+    take_up_reviews(&mut core, reviews);
     let dir = core.held_dir.clone();
     for (id, held) in pending {
         let kept = Kept::take(&dir, id);
@@ -5638,6 +5689,68 @@ fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>) {
         }
     }
     core.save_layout();
+    core.reviews_saved = core.saved_reviews();
+}
+
+/// What waited for the reviewer agent when the last server stopped (or crashed), taken
+/// up again now that the turns are back: the task in its hands, which its answer still
+/// takes off them, then the queue and the turns waiting for a second look. Only what
+/// still stands comes back: not a turn that is gone or was undone, and nothing at all
+/// with no reviewer marked.
+fn take_up_reviews(core: &mut Core, saved: SavedReviews) {
+    let Some(r) = core.reviewer_id() else {
+        return;
+    };
+    let stands = |core: &Core, term: u64, n: u32| {
+        term != r
+            && core
+                .terms
+                .get(&term)
+                .and_then(|t| t.turns.get((n as usize).checked_sub(1)?))
+                .is_some_and(|tr| tr.ended_ms.is_some() && tr.review != Review::Undone)
+    };
+    let mut back: Vec<(u64, u32)> = Vec::new();
+    if let Some(task) = saved.task {
+        let turns: Vec<u32> = task
+            .turns
+            .iter()
+            .copied()
+            .filter(|n| stands(core, task.term, *n))
+            .collect();
+        back.extend(turns.iter().map(|n| (task.term, *n)));
+        if task.reviewer == r && !turns.is_empty() {
+            core.review_task = Some(ReviewTask {
+                reviewer: r,
+                term: task.term,
+                turns,
+                sent_ms: task.sent_ms,
+            });
+        } else {
+            // Given to another reviewer: first in line for this one.
+            core.review_queue
+                .extend(turns.iter().map(|n| (task.term, *n)));
+        }
+    }
+    for (term, n) in saved.queue {
+        if stands(core, term, n) && !back.contains(&(term, n)) {
+            core.review_queue.push_back((term, n));
+            back.push((term, n));
+        }
+    }
+    for (term, n, later) in saved.again {
+        if back.contains(&(term, n)) {
+            core.review_again.insert((term, n), later);
+        }
+    }
+    for (term, n) in back {
+        if let Some(tr) = core
+            .terms
+            .get_mut(&term)
+            .and_then(|t| t.turns.get_mut((n as usize).checked_sub(1)?))
+        {
+            tr.reviewing = true;
+        }
+    }
 }
 
 fn start_services(shared: &Shared) {
@@ -5766,6 +5879,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         review_queue: VecDeque::new(),
         review_task: None,
         review_again: HashMap::new(),
+        reviews_saved: SavedReviews::default(),
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
     }));
     {
@@ -5778,7 +5892,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     let scratch = dir.to_path_buf();
     // The last server's terminals come back first, then earlier runs' turns (into those
     // terminals where they belong), all before the first request is answered.
-    let pending = {
+    let (pending, reviews) = {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || adopt(&shared)).await?
     };
@@ -5788,7 +5902,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     };
     {
         let shared = shared.clone();
-        tokio::task::spawn_blocking(move || finish_adoption(&shared, pending)).await?;
+        tokio::task::spawn_blocking(move || finish_adoption(&shared, pending, reviews)).await?;
     }
     std::thread::Builder::new()
         .name("ledger".into())
@@ -5869,6 +5983,12 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             if let Some(task) = next_review_task(&mut core, now) {
                 let shared = ticker.clone();
                 tokio::spawn(async move { send_review_task(&shared, task).await });
+            }
+            // What waits for it, written down as it changes, so a crash keeps it too.
+            let reviews = core.saved_reviews();
+            if reviews != core.reviews_saved && !core.stopping {
+                core.save_layout();
+                core.reviews_saved = reviews;
             }
         }
     });

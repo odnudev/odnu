@@ -1958,6 +1958,70 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
 }
 
 #[test]
+fn what_waits_for_the_reviewer_agent_outlives_a_server_and_a_crash() {
+    let s = Server::start("");
+    // A slow reviewer: it reads each task for 8 s, so a turn waits behind the one it has.
+    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
+    let repo = s.repo("app");
+    let alpha = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &alpha, "one", "--wait", "--timeout", "10"]);
+    s.eventually(
+        "turn 1 in the reviewer's hands",
+        Duration::from_secs(10),
+        || {
+            let out = s.ok(&["reviewer"]);
+            (!out.contains(&format!("reviewing: {alpha} turn 1\n"))).then_some(out)
+        },
+    );
+    s.ok(&["send", &alpha, "two", "--wait", "--timeout", "10"]);
+    s.settled_turn(&alpha, 2);
+    let work = format!("reviewer: rev {rev}\nreviewing: {alpha} turn 1\nwaiting: {alpha} turn 2\n");
+    assert_eq!(s.ok(&["reviewer"]), work);
+    // The next server takes the reviewer's work up where it was.
+    s.ok(&["server", "stop"]);
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&["server", "start"]);
+    assert_eq!(s.ok(&["reviewer"]), work);
+    assert_eq!(s.turns(&[&alpha])[1]["reviewing"], true, "still waiting");
+    // So does the one after a crash: the queue is written down as it changes.
+    unsafe { libc_kill(server_pid(&s) as i32, 9) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(s.ok(&["reviewer"]), work);
+    // The answer to the task in hand still takes it off the reviewer's hands, and the
+    // turn that waited goes to it next.
+    s.eventually("both reviews", Duration::from_secs(40), || {
+        let notes = notes_of(&s, &alpha);
+        (notes.iter().filter(|n| !n.is_empty()).count() < 2).then(|| format!("{notes:?}"))
+    });
+    let by = format!("rev {rev}");
+    for notes in notes_of(&s, &alpha) {
+        assert_eq!(
+            notes,
+            [(
+                by.clone(),
+                "ok".to_string(),
+                "read it: NOTES.fake.md looks right".to_string()
+            )]
+        );
+    }
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: rev {rev}\nwaiting: nothing\n")
+    );
+}
+
+#[test]
 fn an_undo_tells_the_turns_it_left_behind() {
     // A worker and a reviewer that writes a file, in one checkout, as in real use.
     let s = Server::start("");
