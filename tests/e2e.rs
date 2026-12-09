@@ -24,10 +24,11 @@ struct Server {
 }
 
 /// Where each test's folder goes. A socket path may be 103 bytes on macOS, and the
-/// per-user temporary folder there takes half of that, so tests use `/tmp`.
+/// per-user temporary folder there takes half of that, so tests use `/tmp`, by its
+/// real name: it links to `/private/tmp`, and the paths Odnu reports are real ones.
 fn scratch_base() -> PathBuf {
     if cfg!(target_os = "macos") {
-        PathBuf::from("/tmp")
+        PathBuf::from("/private/tmp")
     } else {
         std::env::temp_dir()
     }

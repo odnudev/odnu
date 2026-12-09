@@ -202,8 +202,13 @@ def subagent():
 
 def main():
     os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
-    with open(f"/proc/{os.getpid()}/stat") as f:
-        start = f.read().rsplit(")", 1)[1].split()[19]
+    # Linux's start time in clock ticks, as Claude Code writes it there. Elsewhere
+    # (macOS) Odnu goes by startedAt instead.
+    try:
+        with open(f"/proc/{os.getpid()}/stat") as f:
+            start = f.read().rsplit(")", 1)[1].split()[19]
+    except OSError:
+        start = "0"
     with open(PIDFILE, "w") as f:
         json.dump({"pid": os.getpid(), "sessionId": SESSION, "cwd": CWD,
                    "startedAt": int(time.time() * 1000), "procStart": start,
