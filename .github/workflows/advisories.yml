@@ -1,0 +1,39 @@
+name: Advisories
+
+# Every crate in Cargo.lock against the RustSec advisory database. Releases and
+# `cargo install odnu --locked` build exactly those versions, so an advisory
+# published after a release is caught here, not by a user's scanner.
+on:
+  schedule:
+    - cron: "23 2 * * *"      # every night
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, .github/workflows/advisories.yml]
+  pull_request:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, .github/workflows/advisories.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: RustSec advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: cargo-audit
+        run: cargo install cargo-audit --locked
+      # A vulnerability fails it, and so do unsound code and a yanked version,
+      # which `cargo install --locked` warns every user about. An unmaintained
+      # crate is reported without failing.
+      - name: Cargo.lock against the advisories
+        run: cargo audit --deny unsound --deny yanked

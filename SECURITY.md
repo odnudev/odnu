@@ -82,6 +82,14 @@ and undo work, not to prove what happened.
   emulator keeps an OSC sequence until it ends, up to 64 KiB: a longer one is cut
   there and ignored, so printing one can't make Odnu hold more.
 
+## Dependencies
+
+Releases, and `cargo install odnu --locked`, build exactly the versions in
+`Cargo.lock`. Every night, and on each change to it, a workflow checks them against
+the [RustSec advisory database](https://rustsec.org/) with `cargo audit`. A
+vulnerability, unsound code or a yanked version turns it red, and the update goes out
+in a patch release.
+
 ## Reporting a vulnerability
 
 Use [private vulnerability reporting](https://github.com/odnudev/odnu/security/advisories/new):

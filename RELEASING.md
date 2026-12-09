@@ -31,10 +31,12 @@ anyone's machine.
    `v0.14.0: a second opinion on every turn`:
    - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
      both committed;
-   - the README's line counts recounted (below).
+   - the README's line counts recounted (below), and the test counts under "What is
+     tested" set to the totals `cargo test` prints.
 
    Squash-merged, it is one commit on `main` with that title.
-2. Wait for CI on that commit. Never tag a red or unfinished one.
+2. Wait for CI on that commit, and for Advisories, which runs because the version
+   changed in `Cargo.toml`. Never tag a red or unfinished one.
 3. Tag exactly that commit, and push that tag alone (never `--tags`):
 
    ```bash
