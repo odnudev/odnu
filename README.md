@@ -158,9 +158,9 @@ waits for it.
 **Mouse.** On by default. The wheel scrolls back, and over the sidebar or the board
 scrolls them; a click in the sidebar picks a terminal. In the review queue a click
 picks a turn and the wheel scrolls its diff. A
-program that asks for the mouse gets its clicks and its wheel, at its own cells;
-Shift and the wheel still scroll back. To select text, drag with Shift held, or turn
-the mouse off with Ctrl-b `m` and drag as usual.
+program that asks for the mouse gets its clicks, drags and wheel at its own cells, and
+every move if it asks for that; Shift and the wheel still scroll back. To select text,
+drag with Shift held, or turn the mouse off with Ctrl-b `m` and drag as usual.
 
 ### Coming from corral
 
@@ -885,10 +885,14 @@ publishes. What they check:
   the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp` goes a page
   up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
   terminal. A program that asked for the mouse gets clicks and the wheel at its own
-  cells, but not Shift and the wheel. Unit tests cover reading reports (SGR and the
-  old X10 form, one cut off between reads, and the Escape key never held back),
-  writing them in each mode and encoding a program asks for, drawing scrollback in
-  its colours, and mouse reports never ending up in a turn's prompt. Search has unit
+  cells, but not Shift and the wheel. One that asked for every move gets a move with
+  no button held, and the TUI asks its own terminal for every move only while that
+  program is in front: not while the review queue is, nor once another terminal is
+  picked. Unit tests cover reading reports (SGR and the old X10 form, one cut off
+  between reads, and the Escape key never held back), writing them in each mode and
+  encoding a program asks for, asking for every move and back without losing presses
+  and drags, drawing scrollback in its colours, and mouse reports never ending up in a
+  turn's prompt. Search has unit
   tests for lines as plain text (colours dropped, wide characters two cells), both
   ways round past either end, case, counting, and marking the matches on screen.
 - **Notes:** a note from you and one from an agent in another terminal, its colours
@@ -1249,8 +1253,6 @@ repository, and Codex or Gemini CLI with a real model.
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there.
-- **TUI:** a program that asks for every mouse move gets moves only while a button is
-  held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
   multi-machine list yet.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface

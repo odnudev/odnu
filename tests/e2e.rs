@@ -1223,6 +1223,104 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// Reads what a terminal writes, from a connection attached to it, until `want` has
+/// come `times` times.
+fn wait_output(rpc: &mut Rpc, seen: &mut Vec<u8>, want: &str, times: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while String::from_utf8_lossy(seen).matches(want).count() < times {
+        assert!(
+            Instant::now() < deadline,
+            "{want:?} not {times} times in {:?}",
+            String::from_utf8_lossy(seen)
+        );
+        let n = rpc.note("terminal.output");
+        seen.extend(base64_decode(n["params"]["data"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn a_program_that_asks_for_every_move_gets_every_move() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    inner(&["run", "--bg", "--name", "plain", "--", "sleep", "600"]);
+    let hovery = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "hovery",
+        "--",
+        "python3",
+        "-c",
+        &MOUSE_ECHO.replace("?1000h", "?1003h"),
+    ]));
+    let got = || inner(&["read", &hovery]);
+    s.eventually("hovery ready", Duration::from_secs(5), || {
+        let text = got();
+        (!text.contains("ready")).then_some(text)
+    });
+    let tui = tui_on_inner(&s);
+    let header = || {
+        right_of_sidebar(&s.ok(&["read", &tui]))
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    };
+    s.eventually("plain selected", Duration::from_secs(6), || {
+        let h = header();
+        (!h.trim_start().starts_with("plain")).then_some(h)
+    });
+    // What the TUI writes to its own terminal: it asks that terminal for every move
+    // only while the program in front asked for them.
+    let mut rpc = Rpc::connect(&s);
+    let att = rpc.call(
+        "terminal.attach",
+        json!({"id": tui, "rows": 24, "cols": 100}),
+    );
+    let snapshot = base64_decode(att["result"]["snapshot"].as_str().unwrap());
+    let snapshot = String::from_utf8_lossy(&snapshot);
+    assert!(snapshot.contains("\x1b[?1002h"), "{snapshot:?}");
+    assert!(!snapshot.contains("\x1b[?1003h"), "{snapshot:?}");
+    let (on, off) = ("\x1b[?1003h", "\x1b[?1003l\x1b[?1000h\x1b[?1002h");
+    let mut seen = Vec::new();
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;3M\x1b[<0;5;3m"]);
+    s.eventually("hovery selected", Duration::from_secs(5), || {
+        let h = header();
+        (!h.trim_start().starts_with("hovery")).then_some(h)
+    });
+    wait_output(&mut rpc, &mut seen, on, 1);
+    // A move with no button held, at column 41, row 6: column 10, row 5 of its screen.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<35;41;6M"]);
+    s.eventually("the move", Duration::from_secs(5), || {
+        let text = got();
+        (!text.contains("[<35;10;5M")).then_some(text)
+    });
+    // The review queue in front: no moves; back from it, moves again.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "v"]);
+    wait_output(&mut rpc, &mut seen, off, 1);
+    s.ok(&["send", &tui, "--no-enter", "q"]);
+    wait_output(&mut rpc, &mut seen, on, 2);
+    // Another terminal, which didn't ask: no moves.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;1M\x1b[<0;5;1m"]);
+    s.eventually("plain again", Duration::from_secs(5), || {
+        let h = header();
+        (!h.trim_start().starts_with("plain")).then_some(h)
+    });
+    wait_output(&mut rpc, &mut seen, off, 2);
+    assert_eq!(String::from_utf8_lossy(&seen).matches(on).count(), 2);
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+    s.eventually("tui exit", Duration::from_secs(5), || {
+        let t = s.get(&tui);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 fn base64_decode(s: &str) -> Vec<u8> {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();

@@ -12,8 +12,9 @@
 //!
 //! The mouse is on by default: the wheel scrolls back (and the sidebar, over it), a
 //! click in the sidebar picks a terminal, and a program that asked for the mouse gets
-//! its clicks and wheel (Shift and the wheel still scroll back). Shift-drag selects
-//! text; Ctrl-b m turns the mouse off, so a plain drag does.
+//! its clicks, drags and wheel, and every move if it asked for that (Shift and the
+//! wheel still scroll back). Shift-drag selects text; Ctrl-b m turns the mouse off, so
+//! a plain drag does.
 //!
 //! Review mode (Ctrl-b v, or `odnu review`) lists every finished agent turn
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
@@ -60,9 +61,14 @@ const PREFIX: u8 = 0x02; // Ctrl-b
 const SIDEBAR_W: u16 = 30;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// What the TUI asks of the terminal it runs in: presses, releases, drags and the
-/// wheel, as SGR reports. Not every move (1003), which would wake it on each twitch.
+/// wheel, as SGR reports. Every move (1003) only while the program in focus asked for
+/// every move (`MOVES_ON`): otherwise the TUI would wake on each twitch for nothing.
 const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const MOUSE_OFF: &[u8] = b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const MOVES_ON: &[u8] = b"\x1b[?1003h";
+/// Back to `MOUSE_ON`'s presses and drags: xterm and tmux take 1003l as every mouse
+/// mode off, so those go back on after it.
+const MOVES_OFF: &[u8] = b"\x1b[?1003l\x1b[?1000h\x1b[?1002h";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
 const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
@@ -296,6 +302,12 @@ impl Mouse {
         self.code & (64 | 32 | 3) == 32
     }
 
+    /// A move with no button held: the terminal sends those only while the TUI asks
+    /// for every move.
+    fn hover(&self) -> bool {
+        self.code & (64 | 32 | 3) == 32 | 3
+    }
+
     fn shift(&self) -> bool {
         self.code & 4 != 0
     }
@@ -378,6 +390,9 @@ struct Ui {
     last_search: Option<(String, bool)>,
     /// The mouse is ours (on by default); Ctrl-b m hands it back to the terminal.
     mouse: bool,
+    /// The terminal the TUI runs in reports every move (`MOVES_ON`), for the program in
+    /// focus.
+    moves: bool,
     /// A mouse report cut off at the end of the last read.
     pending: Vec<u8>,
     /// The server can give scrollback (a server started before 0.8 can't).
@@ -533,9 +548,14 @@ fn fill(buf: &mut Buffer, area: Rect, style: Style) {
 }
 
 fn set_mouse(on: bool) {
+    write_out(if on { MOUSE_ON } else { MOUSE_OFF });
+}
+
+/// Straight to the terminal the TUI runs in, past the frame being drawn.
+fn write_out(bytes: &[u8]) {
     use std::io::Write;
     let mut out = std::io::stdout();
-    let _ = out.write_all(if on { MOUSE_ON } else { MOUSE_OFF });
+    let _ = out.write_all(bytes);
     let _ = out.flush();
 }
 
@@ -1386,22 +1406,29 @@ impl Ui {
     }
 
     /// What was read from the terminal: keys, and mouse reports while the mouse is ours.
-    async fn on_input(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
+    /// With it, whether there may be something new to draw: not when all of it was the
+    /// pointer moving with no button held, which only goes on to a program that asked
+    /// for every move (and that program draws whatever it does with them).
+    async fn on_input(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<(Flow, bool)> {
+        let mut changed = false;
         for input in split_input(&mut self.pending, bytes) {
             match input {
                 Input::Keys(keys) => {
+                    changed = true;
                     if let Flow::Quit(code) = self.on_keys(&keys, prefix).await? {
-                        return Ok(Flow::Quit(code));
+                        return Ok((Flow::Quit(code), true));
                     }
                 }
                 Input::Mouse(m) => {
+                    changed |= !m.hover();
                     if let Err(e) = self.on_mouse(m).await {
                         self.flash(format!("{e:#}"));
+                        changed = true;
                     }
                 }
             }
         }
-        Ok(Flow::Continue)
+        Ok((Flow::Continue, changed))
     }
 
     async fn on_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
@@ -1753,9 +1780,38 @@ impl Ui {
         }
     }
 
+    /// The program in focus asked for every move, and its live screen is in front: the
+    /// TUI's own terminal should report every move too, for it. Not while the server
+    /// is away, when a move has nowhere to go.
+    fn want_moves(&self) -> bool {
+        self.mouse
+            && self.away.is_none()
+            && self.review.is_none()
+            && self.board.is_none()
+            && self.reading().is_none()
+            && self.current().is_some_and(|t| t.life == "running")
+            && self.view().is_some_and(|v| {
+                v.parser.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion
+            })
+    }
+
+    /// Asks the TUI's terminal for every move, or stops, when that changed: the program
+    /// in focus asked or stopped asking, focus moved, or the review queue, the board or
+    /// scrollback came in front of it.
+    fn sync_moves(&mut self) {
+        let want = self.want_moves();
+        if want != self.moves {
+            self.moves = want;
+            write_out(if want { MOVES_ON } else { MOVES_OFF });
+        }
+    }
+
     fn toggle_mouse(&mut self) {
         self.mouse = !self.mouse;
         set_mouse(self.mouse);
+        // Off took every move with it, and on is presses and drags; the next draw asks
+        // for moves again if the program wants them.
+        self.moves = false;
         self.flash(if self.mouse {
             "mouse on: the wheel scrolls back, a click picks a terminal · Shift-drag selects text"
         } else {
@@ -1799,7 +1855,8 @@ impl Ui {
         // A border: the column between panes side by side, or the title of the lower of
         // two, follows a drag.
         if let Some(path) = self.dragging.clone() {
-            if m.release {
+            // A move with no button: it went up outside the terminal, unseen.
+            if m.release || m.hover() {
                 self.dragging = None;
             } else if m.left_drag() && self.panes.drag(l.main, &path, m.x, m.y) {
                 self.resize_view().await;
@@ -3102,6 +3159,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         scroll: None,
         last_search: None,
         mouse: true,
+        moves: false,
         pending: Vec::new(),
         history,
         away: None,
@@ -3177,6 +3235,7 @@ async fn event_loop(
         if dirty {
             ui.follow_selection();
             ui.save_layout();
+            ui.sync_moves();
             terminal.draw(|f| ui.draw(f))?;
             dirty = false;
         }
@@ -3186,10 +3245,11 @@ async fn event_loop(
                 if n == 0 {
                     return Ok(0);
                 }
-                if let Flow::Quit(code) = ui.on_input(&buf[..n], &mut prefix).await? {
+                let (flow, changed) = ui.on_input(&buf[..n], &mut prefix).await?;
+                if let Flow::Quit(code) = flow {
                     return Ok(code);
                 }
-                dirty = true;
+                dirty |= changed;
             }
             note = notes.recv(), if ui.away.is_none() => {
                 // The server went away. If it ended every terminal, so does this view;
@@ -3356,6 +3416,39 @@ mod tests {
             mouse_for_program(&press, 300, 5, Mode::PressRelease, Enc::Utf8).unwrap(),
             "\x1b[M Ō%".as_bytes()
         );
+    }
+
+    #[test]
+    fn only_a_move_with_no_button_held_is_a_hover() {
+        assert!(mouse(35, 0, 0, false).hover());
+        // With Shift and Ctrl held.
+        assert!(mouse(35 | 4 | 16, 0, 0, false).hover());
+        // Presses, a release, drags with the left and right buttons, the wheel.
+        for code in [0, 2, 32, 34, 64, 65] {
+            assert!(!mouse(code, 0, 0, false).hover(), "{code}");
+        }
+        // The old X10 form's release is button 3 with no move.
+        assert!(!mouse(3, 0, 0, true).hover());
+    }
+
+    #[test]
+    fn every_move_goes_on_and_off_and_presses_and_drags_stay() {
+        // vt100, like xterm and tmux, keeps one mouse mode: after 1003l alone the
+        // terminal would report nothing.
+        let mut p = vt100::Parser::new(nz(5), nz(20), 0);
+        let mode = |p: &vt100::Parser| p.screen().mouse_protocol_mode();
+        p.process(MOUSE_ON);
+        assert_eq!(mode(&p), Mode::ButtonMotion);
+        p.process(MOVES_ON);
+        assert_eq!(mode(&p), Mode::AnyMotion);
+        p.process(MOVES_OFF);
+        assert_eq!(mode(&p), Mode::ButtonMotion);
+        assert_eq!(p.screen().mouse_protocol_encoding(), Enc::Sgr);
+        // Leaving, or Ctrl-b m, turns everything off, every move included.
+        p.process(MOVES_ON);
+        p.process(MOUSE_OFF);
+        assert_eq!(mode(&p), Mode::None);
+        assert_eq!(p.screen().mouse_protocol_encoding(), Enc::Default);
     }
 
     #[test]
