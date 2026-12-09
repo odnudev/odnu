@@ -1,6 +1,6 @@
-//! Other processes, as macOS tells about them: libproc for a process's state and
-//! start, `getsid` for its session, and `sysctl` for its environment. Linux reads the
-//! same from `/proc` where these are used.
+//! Other processes, as macOS tells about them: libproc for a process's state, start
+//! and folder, `getsid` for its session, and `sysctl` for its arguments and
+//! environment. Linux reads the same from `/proc` where these are used.
 
 use std::collections::HashMap;
 
@@ -63,10 +63,49 @@ pub fn all() -> Vec<u32> {
         .collect()
 }
 
+/// The folder a process works in.
+#[cfg(target_os = "macos")]
+pub fn cwd(pid: u32) -> Option<String> {
+    let mut v: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut v as *mut libc::proc_vnodepathinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // A C string in a fixed buffer.
+    let raw: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            v.pvi_cdir.vip_path.as_ptr() as *const u8,
+            std::mem::size_of_val(&v.pvi_cdir.vip_path),
+        )
+    };
+    let path = &raw[..raw.iter().position(|b| *b == 0)?];
+    (!path.is_empty()).then(|| String::from_utf8_lossy(path).into_owned())
+}
+
 /// A process's environment, from `KERN_PROCARGS2`. macOS gives it for the user's own
 /// processes only.
 #[cfg(target_os = "macos")]
 pub fn environ(pid: u32) -> Option<HashMap<String, String>> {
+    procargs_environ(&procargs(pid)?)
+}
+
+/// A process's arguments, from `KERN_PROCARGS2`.
+#[cfg(target_os = "macos")]
+pub fn argv(pid: u32) -> Option<Vec<String>> {
+    procargs_argv(&procargs(pid)?)
+}
+
+#[cfg(target_os = "macos")]
+fn procargs(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
     let asked = unsafe {
@@ -97,23 +136,38 @@ pub fn environ(pid: u32) -> Option<HashMap<String, String>> {
         return None;
     }
     buf.truncate(size);
-    procargs_environ(&buf)
+    Some(buf)
 }
 
-/// The environment in a `KERN_PROCARGS2` answer: the argument count (a C int), the
-/// executable's path, NULs up to the arguments, the arguments, then the environment,
-/// each ended by a NUL, up to an empty string.
-pub fn procargs_environ(buf: &[u8]) -> Option<HashMap<String, String>> {
+/// A `KERN_PROCARGS2` answer: the argument count (a C int), the executable's path,
+/// NULs up to the arguments, the arguments, then the environment, each ended by a
+/// NUL, up to an empty string. Gives the count and the strings after the path.
+fn procargs_parts(buf: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let rest = buf.get(4..)?;
     let rest = &rest[rest.iter().position(|b| *b == 0)?..];
     let rest = &rest[rest.iter().position(|b| *b != 0)?..];
-    let mut parts = rest.split(|b| *b == 0);
-    for _ in 0..argc.max(0) {
-        parts.next()?;
-    }
+    Some((argc.max(0) as usize, rest.split(|b| *b == 0).collect()))
+}
+
+/// The arguments in a `KERN_PROCARGS2` answer.
+pub fn procargs_argv(buf: &[u8]) -> Option<Vec<String>> {
+    let (argc, parts) = procargs_parts(buf)?;
+    let argv: Vec<String> = parts
+        .iter()
+        .take(argc)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (argv.len() == argc).then_some(argv)
+}
+
+/// The environment in a `KERN_PROCARGS2` answer.
+pub fn procargs_environ(buf: &[u8]) -> Option<HashMap<String, String>> {
+    let (argc, parts) = procargs_parts(buf)?;
     Some(
         parts
+            .get(argc..)?
+            .iter()
             .take_while(|p| !p.is_empty())
             .filter_map(|kv| {
                 let (k, v) = std::str::from_utf8(kv).ok()?.split_once('=')?;
@@ -155,6 +209,10 @@ mod tests {
             ],
         );
         let env = procargs_environ(&b).unwrap();
+        assert_eq!(
+            procargs_argv(&b).unwrap(),
+            ["claude", "--permission-mode=acceptEdits"]
+        );
         assert_eq!(env.len(), 3);
         assert_eq!(env["HOME"], "/Users/me");
         assert_eq!(env["CLAUDE_CONFIG_DIR"], "/Users/me/.cc");
@@ -169,6 +227,7 @@ mod tests {
         // Fewer arguments than it counts.
         let b = answer(5, "/bin/sh", 1, &["sh"], &[]);
         assert!(procargs_environ(&b[..b.len() - 24]).is_none());
+        assert!(procargs_argv(&b[..b.len() - 24]).is_none());
         // No environment at all.
         let env = procargs_environ(&answer(1, "/bin/sh", 2, &["sh"], &[])).unwrap();
         assert!(env.is_empty());

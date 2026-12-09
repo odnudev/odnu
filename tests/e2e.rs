@@ -13,6 +13,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_odnu");
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh");
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
+const FAKE_OTHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-other-agent.py");
 const FAKE_REVIEWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-reviewer.sh");
 const FAKE_REVIEWER_AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -2353,6 +2354,115 @@ every_turn = true
         ran.contains("echo hi > notes.txt") && ran.contains("ls /nope"),
         "{text}"
     );
+}
+
+#[test]
+fn codex_and_gemini_turns_get_what_they_ran_from_their_own_logs() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    // The stand-in is Codex or Gemini CLI by the name it runs under.
+    let bin = s.dir.join("agents");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["codex", "gemini"] {
+        std::os::unix::fs::symlink(FAKE_OTHER, bin.join(name)).unwrap();
+    }
+    let start = |name: &str, var: &str, home: &str| {
+        let out = s
+            .cmd()
+            .env(var, s.dir.join(home))
+            .env("FAKE_AGENT_STEP", "0.2")
+            .args([
+                "run",
+                "--bg",
+                "--name",
+                name,
+                "--cwd",
+                repo.to_str().unwrap(),
+                "--",
+            ])
+            .arg(bin.join(if name == "gem" { "gemini" } else { "codex" }))
+            .output()
+            .unwrap();
+        first_field(&String::from_utf8_lossy(&out.stdout))
+    };
+    // Two Codex sessions in one checkout, writing to one CODEX_HOME: each turn finds
+    // its own rollout by its prompt.
+    let (cx1, cx2) = (
+        start("cx1", "CODEX_HOME", "codex-home"),
+        start("cx2", "CODEX_HOME", "codex-home"),
+    );
+    let gem = start("gem", "GEMINI_CLI_HOME", "gemini-home");
+    for id in [&cx1, &cx2, &gem] {
+        s.eventually("ready", Duration::from_secs(5), || {
+            let text = s.ok(&["read", id]);
+            (!text.contains("ready")).then_some(text)
+        });
+    }
+    s.ok(&[
+        "send",
+        &cx1,
+        "first: `echo one` then [write one.txt: hi] then `ls /nope`",
+    ]);
+    s.ok(&["send", &cx2, "second: `echo two`"]);
+    s.ok(&[
+        "send",
+        &gem,
+        "third: `echo three` then [write three.txt: hey] then `exit 3`",
+    ]);
+    let ran = |id: &str| -> Vec<Value> {
+        let mut out = Vec::new();
+        s.eventually("what it ran", Duration::from_secs(10), || {
+            let t = s.settled_turn(id, 1);
+            out = t["ran"].as_array().cloned().unwrap_or_default();
+            out.is_empty().then(|| t.to_string())
+        });
+        out
+    };
+    let brief = |calls: &[Value]| -> Vec<String> {
+        calls
+            .iter()
+            .map(|c| {
+                let mark = if c["ok"] == false { "✗ " } else { "" };
+                format!(
+                    "{mark}{} {}",
+                    c["tool"].as_str().unwrap(),
+                    c["what"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        brief(&ran(&cx1)),
+        [
+            "exec_command echo one",
+            "apply_patch one.txt",
+            "✗ exec_command ls /nope"
+        ]
+    );
+    assert_eq!(brief(&ran(&cx2)), ["exec_command echo two"]);
+    let gem_ran = ran(&gem);
+    assert_eq!(
+        brief(&gem_ran),
+        [
+            "run_shell_command echo three",
+            "write_file three.txt",
+            "✗ run_shell_command exit 3"
+        ]
+    );
+    assert_eq!(gem_ran[2]["error"], "exit code 3");
+    // A second turn stays on the same log, and reads only what came after the first.
+    s.ok(&["send", &cx1, "again: `echo again`"]);
+    s.eventually("the second turn", Duration::from_secs(10), || {
+        let turns = s.turns(&[&cx1]);
+        let t = turns.get(1).cloned().unwrap_or_default();
+        let calls = t["ran"].as_array().cloned().unwrap_or_default();
+        (brief(&calls) != ["exec_command echo again"]).then(|| t.to_string())
+    });
+    // `odnu ran` shows them as it shows Claude Code's.
+    let text = s.ok(&["ran", &gem, "1"]);
+    assert!(text.contains("$ echo three"), "{text}");
+    assert!(text.contains("write three.txt"), "{text}");
+    assert!(text.contains("✗ $ exit 3"), "{text}");
 }
 
 #[test]

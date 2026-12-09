@@ -3914,8 +3914,17 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
     Some((from, tr.started_ms, tr.ended_ms.unwrap_or_else(now_ms)))
 }
 
-/// The tools whose argument is the file they write.
-const EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+/// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, and
+/// Codex's patches, one call per file.
+const EDIT_TOOLS: [&str; 7] = [
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "write_file",
+    "replace",
+    "apply_patch",
+];
 
 /// The files an agent's calls wrote while the turn was open: not calls made before
 /// it, and not calls that failed.
@@ -4074,7 +4083,13 @@ fn termaxa_for(
     dir: &Path,
     (from, to): (u64, u64),
 ) -> Option<TermaxaInfo> {
-    let judged = |tool: &str| matches!(tool, "Bash" | "PowerShell") || EDIT_TOOLS.contains(&tool);
+    // Termaxa watches Claude Code's calls, not Codex's or Gemini CLI's.
+    let judged = |tool: &str| {
+        matches!(
+            tool,
+            "Bash" | "PowerShell" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
+        )
+    };
     if !calls.iter().any(|c| judged(&c.tool)) {
         return None;
     }
@@ -4169,7 +4184,7 @@ fn ledger_worker(
                 if let Some(r) = &repo {
                     save_ledger(&shared, r, &mut known);
                 }
-                let (base, fallback, log, window, name, others) = {
+                let (base, fallback, log, window, name, others, input) = {
                     let core = lock(&shared);
                     let Some(t) = core.terms.get(&term) else {
                         continue;
@@ -4191,10 +4206,21 @@ fn ledger_worker(
                         window,
                         t.name.clone(),
                         others,
+                        tr.map(|x| x.input.clone()).unwrap_or_default(),
                     )
                 };
+                // Claude Code names its log in a session file. Codex and Gemini CLI name
+                // theirs nowhere: theirs is the one written during the turn that holds
+                // its prompt, and their next turns stay on it.
+                let claude = pid.and_then(agentlog::find_log);
+                let other = match (pid, window) {
+                    (Some(p), Some(w)) if claude.is_none() => {
+                        logs.find_other(p, w, &input, log.as_deref())
+                    }
+                    _ => None,
+                };
                 // Not found when the turn opened: the agent may have written it since.
-                let log = log.or_else(|| pid.and_then(agentlog::find_log));
+                let log = other.clone().or(log).or(claude);
                 let ran = match (&log, window) {
                     (Some(l), Some((from, start, end))) => {
                         Some(logs.ran(l, from, start, end, repo.as_ref().map(|r| r.root.as_path())))
@@ -4241,6 +4267,9 @@ fn ledger_worker(
                 let Some(t) = core.terms.get_mut(&term) else {
                     continue;
                 };
+                if other.is_some() {
+                    t.agent_log = other;
+                }
                 // An inferred turn the agent took up again: its next close snapshots it.
                 if t.open_turn == Some(turn as usize - 1) {
                     continue;
@@ -6193,6 +6222,16 @@ mod tests {
                     call("Read", "a.rs"),
                 ],
             ),
+            // Gemini CLI's and Codex's edits count too, and their reads don't.
+            (
+                "gamma".to_string(),
+                vec![
+                    call("write_file", "b.rs"),
+                    call("read_file", "a.rs"),
+                    call("run_shell_command", "cargo update"),
+                ],
+            ),
+            ("delta".to_string(), vec![call("apply_patch", "c.rs")]),
         ];
         credit(&mut files, &who);
         let by: Vec<(&str, Vec<&str>)> = files
@@ -6203,8 +6242,8 @@ mod tests {
             by,
             vec![
                 ("a.rs", vec!["alpha"]),
-                ("b.rs", vec!["beta"]),
-                ("c.rs", vec!["alpha", "beta"]),
+                ("b.rs", vec!["beta", "gamma"]),
+                ("c.rs", vec!["alpha", "beta", "delta"]),
                 ("Cargo.lock", vec![]),
                 ("d.rs", vec![]),
             ]
