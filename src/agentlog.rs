@@ -796,6 +796,7 @@ enum Kind {
 
 /// Which of them a process runs: by the program's name, or when the program is an
 /// interpreter (Codex's and Gemini CLI's npm launchers run under node), its script's.
+/// macOS's framework Python runs as `…/Python.app/Contents/MacOS/Python`.
 fn kind_of(argv: &[String]) -> Option<Kind> {
     let base = |a: &String| {
         let name = Path::new(a).file_name()?.to_str()?;
@@ -808,8 +809,8 @@ fn kind_of(argv: &[String]) -> Option<Kind> {
         )
     };
     let mut name = base(argv.first()?)?;
-    let interpreter =
-        ["node", "bun", "deno"].contains(&name.as_str()) || name.starts_with("python");
+    let interpreter = ["node", "bun", "deno"].contains(&name.as_str())
+        || name.to_ascii_lowercase().starts_with("python");
     if interpreter {
         name = argv
             .iter()
@@ -916,23 +917,29 @@ fn proc_argv(pid: u32) -> Option<Vec<String>> {
     }
 }
 
-/// The folder a process works in.
+/// The folder a process works in, when it is one that is there.
 fn proc_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
-    {
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|p| p.display().to_string())
-    }
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.display().to_string());
     #[cfg(target_os = "macos")]
-    {
-        crate::procs::cwd(pid)
-    }
+    let cwd = crate::procs::cwd(pid);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
+    let cwd: Option<String> = {
         let _ = pid;
         None
-    }
+    };
+    cwd.filter(|c| c.starts_with('/') && Path::new(c).is_dir())
+}
+
+/// Two names for one folder: the same text, or the same folder once links are followed
+/// (macOS's `/tmp` is `/private/tmp`).
+fn same_folder(a: &str, b: &str) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
 }
 
 /// How long before the turn before ended a log may have been written and still count:
@@ -969,7 +976,7 @@ fn gemini_logs(home: &Path, cwd: Option<&str>, since_ms: u64) -> Vec<PathBuf> {
         let dir = p.path();
         if let Some(cwd) = cwd {
             let root = std::fs::read_to_string(dir.join(".project_root")).unwrap_or_default();
-            if root.trim() != cwd {
+            if !same_folder(root.trim(), cwd) {
                 continue;
             }
         }
@@ -1105,7 +1112,7 @@ impl Logs {
                 file.refresh(&path);
                 // A Codex thread in another folder belongs to another terminal.
                 if let (Some(theirs), Some(ours)) = (&file.cwd, &a.cwd)
-                    && theirs != ours
+                    && !same_folder(theirs, ours)
                 {
                     continue;
                 }
@@ -1819,6 +1826,14 @@ mod tests {
                 Some(Kind::Gemini),
             ),
             (&["python3", "/tmp/stand-in/codex"], Some(Kind::Codex)),
+            // Python on macOS, as it runs a script.
+            (
+                &[
+                    "/opt/homebrew/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                    "/tmp/stand-in/gemini",
+                ],
+                Some(Kind::Gemini),
+            ),
             // A file named after one, opened by something else, is not the agent.
             (&["vim", "gemini"], None),
             (&["/bin/codex-helper"], None),
@@ -1951,6 +1966,15 @@ mod tests {
         );
         assert_eq!(gemini_logs(&d, None, 0).len(), 2);
         assert!(gemini_logs(&d, Some("/elsewhere"), 0).is_empty());
+        // A folder by another name, through a link, is the same folder.
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_folder(link.to_str().unwrap(), real.to_str().unwrap()));
+        assert!(!same_folder(link.to_str().unwrap(), d.to_str().unwrap()));
+        assert!(!same_folder("/no/such/folder", "/no/such/other"));
+        assert!(same_folder("/no/such/folder", "/no/such/folder"));
     }
 
     #[test]
