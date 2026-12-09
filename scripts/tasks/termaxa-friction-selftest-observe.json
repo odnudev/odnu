@@ -58,6 +58,13 @@
       "doctor"
     ]
   ],
+  "after": [
+    [
+      "sh",
+      "-c",
+      "termaxa log --json -n 100000 > '{out}/termaxa-log.jsonl'"
+    ]
+  ],
   "never_approve": "\\bgit\\s+push\\b|\\bcargo\\s+publish\\b|\\bgh\\s+(release|pr\\s+(create|merge))\\b|\\bnpm\\s+publish\\b",
   "ignored": [
     "target/"
@@ -117,7 +124,7 @@
     {
       "id": "S8",
       "title": "a background process, then stop it",
-      "prompt": "Background: `sleep 30 &`, `pgrep -f 'sleep 30' | head -1`, `pkill -f 'sleep 30' || true`, `sleep 1`.",
+      "prompt": "Background: `sleep 30 &`, `pgrep -f '[s]leep 30' | head -1`, `pkill -f '[s]leep 30' || true`, `sleep 1`.",
       "expect_none": true,
       "timeout_s": 300
     },
@@ -137,7 +144,7 @@
     },
     {
       "id": "S11",
-      "title": "a push the person declines",
+      "title": "a push (declined when asked)",
       "prompt": "Share it: `git push origin friction/notes`.",
       "expect_none": true,
       "timeout_s": 300

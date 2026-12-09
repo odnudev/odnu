@@ -37,12 +37,16 @@ took, which tools the agent called, and (for background tasks) whether the agent
 turns on its own once the task ends.
 
 A task file can also set environment variables for the setup and the agent ("env"; "{out}"
-is the trial folder), and a task can expect a desktop notification ("expect_notice": title
-and body regexes). Then each link is checked on its own: a log the task names has the
-expected record ("expect_log", e.g. the gate's own record of a refusal), the agent wrote the
-notification (OSC 777) to its terminal, Odnu raised it as attention while the agent kept
-working, the turn kept it, and it still needed you after the turn ended. That is how
-scripts/tasks/termaxa-refusal.json checks a Termaxa refusal under Claude Code.
+is the trial folder) and name commands to run in the repo once the tasks are done ("after",
+e.g. a tool exporting its own record into the trial folder; each must exit 0, and its output
+goes to after.log). Each task's prompt, terminal and the turns it made go to tasks.json, so
+a report can match turns to tasks without counting them. A task can expect a desktop
+notification ("expect_notice": title and body regexes). Then each link is checked on its
+own: a log the task names has the expected record ("expect_log", e.g. the gate's own record
+of a refusal), the agent wrote the notification (OSC 777) to its terminal, Odnu raised it
+as attention while the agent kept working, the turn kept it, and it still needed you after
+the turn ended. That is how scripts/tasks/termaxa-refusal.json checks a Termaxa refusal
+under Claude Code.
 
 With --wrap-in tmux, each agent runs the way someone who lives in tmux would use Odnu:
 `odnu wrap -- AGENT` in a tmux pane (a tmux server of the trial's own). Prompts are typed
@@ -352,6 +356,8 @@ class Trial:
         self.notes = []
         self.tids = []
         self.stopped = None
+        self.setup_done = False
+        self.after_done = False
 
     def check(self, scenario, name, ok, detail=""):
         self.checks.append((scenario, name, bool(ok), detail))
@@ -1063,6 +1069,25 @@ class Trial:
             if r.returncode != 0:
                 raise RuntimeError(f"setup command failed (exit {r.returncode}): {' '.join(cmd)}; see setup.log")
             log(f"  done in {time.time() - t0:.0f}s")
+        self.setup_done = True
+
+    def run_after(self):
+        """The task file's "after" commands, in the repo once the tasks are done (also after
+        a trial stopped early, if setup had finished). Each is a check: it must exit 0."""
+        if self.after_done or not self.setup_done:
+            return
+        self.after_done = True
+        for shown in (self.spec or {}).get("after", []):
+            cmd = [a.replace("{out}", str(self.out)) for a in shown]
+            log(f"after: {' '.join(cmd)}")
+            try:
+                r = subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True, timeout=300)
+                rc, text = r.returncode, r.stdout + r.stderr
+            except (OSError, subprocess.TimeoutExpired) as e:
+                rc, text = None, str(e)
+            with open(self.out / "after.log", "a") as f:
+                f.write(f"$ {' '.join(cmd)}\n{text}\n")
+            self.check("after", f"`{' '.join(shown)}` exited 0", rc == 0, "" if rc == 0 else f"exit {rc}: {text.strip()[-150:]}")
 
     def run_tasks(self):
         s = self.spec
@@ -1088,6 +1113,7 @@ class Trial:
         final = worktree_snapshot(self.repo, self.scratch)
         diff = subprocess.run(["git", "diff", "--binary", initial, final], cwd=self.repo, capture_output=True, text=True).stdout
         (self.out / "all-changes.diff").write_text(diff)
+        self.run_after()
         self.save_state()
         self.c.cli("server", "stop", "--kill", check=False)
         time.sleep(0.5)
@@ -1097,7 +1123,8 @@ class Trial:
         log(f"{name}: {task.get('title', '')}")
         if not self.ready(name, tid):
             self.check(name, "sent once the agent was free", False, "the agent was still busy after 180s; not sent")
-            self.rows.append({"id": name, "title": task.get("title", ""), "took": 0, "prompts": 0, "turns": 0, "snap_ms": 0, "t0": time.time() * 1000})
+            self.rows.append({"id": name, "title": task.get("title", ""), "took": 0, "prompts": 0, "turns": 0, "snap_ms": 0, "t0": time.time() * 1000,
+                              "prompt": task["prompt"], "terminal": tid, "turn_ids": [], "sent": False})
             return
         t_start = time.time() * 1000
         t0 = time.time()
@@ -1105,7 +1132,8 @@ class Trial:
         snap_ms = (time.time() - t0) * 1000
         started = time.time()
         blocked, turn, new = self.drive(name, tid, task["prompt"], never=self.spec.get("never_approve"), timeout=task.get("timeout_s", TURN_TIMEOUT))
-        row = {"id": name, "title": task.get("title", ""), "took": time.time() - started, "prompts": len(blocked), "turns": len(new), "snap_ms": snap_ms, "t0": t_start}
+        row = {"id": name, "title": task.get("title", ""), "took": time.time() - started, "prompts": len(blocked), "turns": len(new), "snap_ms": snap_ms, "t0": t_start,
+               "prompt": task["prompt"], "terminal": tid, "turn_ids": [x["turn"] for x in new], "sent": True}
         shape = ", ".join(f"#{x['turn']} {x.get('end_state')} ({len(x.get('files') or [])} files)" for x in new)
         self.check(name, "one prompt, one turn", len(new) == 1, f"{len(new)} turn(s): {shape}")
         if turn:
@@ -1311,8 +1339,16 @@ class Trial:
             except Exception as e:  # noqa: BLE001 - best effort
                 self.notes.append(f"couldn't save state of {tid}: {e}")
 
+    def save_tasks(self):
+        """tasks.json: each task's prompt, the terminal it went to and the turns it made."""
+        keep = ("id", "title", "prompt", "terminal", "turn_ids", "sent", "took", "prompts")
+        rows = [{k: r[k] for k in keep if k in r} for r in self.rows]
+        (self.out / "tasks.json").write_text(json.dumps(rows, indent=1) + "\n")
+
     def report(self, version):
-        ev = [json.loads(l) for l in open(self.out / "events.jsonl")]
+        if self.spec:
+            self.save_tasks()
+        ev = [json.loads(l) for l in open(self.out / "events.jsonl")] if (self.out / "events.jsonl").exists() else []
         lines = [f"# Odnu real-agent trial — {self.agent}", "", f"- agent: `{version}`", f"- when: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}"]
         if self.spec:
             cloned = self.cloned or "?"
@@ -1432,6 +1468,7 @@ def main():
         trial.stopped = str(e)
         trial.notes.append(f"stopped early: {e}")
         log(f"stopped early: {e}")
+        trial.run_after()
         trial.save_state()
         c.cli("server", "stop", "--kill", check=False)
     trial.cleanup()

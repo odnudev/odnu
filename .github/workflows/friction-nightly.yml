@@ -15,10 +15,17 @@
 # arms need ANTHROPIC_API_KEY and cost what Claude Code costs for ten chores, twice, so
 # they run only when started by hand (Run workflow, with "real" ticked).
 #
-# Each run uploads the trial folders, FRICTION.md, friction.json and
-# corpus-candidates.yaml (the commands the agent ran that the corpus doesn't hold yet).
-# Merging candidates into termaxa's friction/corpus/ordinary.yaml is a human's call: that
-# is how the corpus keeps up with what agents actually do.
+# The container runs as uid 1000 (node) and the runner's workspace belongs to another
+# user, so the output folder is opened to everyone before the arms run; the container
+# makes everything it copies out readable again (Termaxa keeps its logs private).
+# Each arm runs whether or not the other passed its checks: a failed check in one arm
+# is a result, and the report needs both.
+#
+# Each run uploads FRICTION.md, friction.json, corpus-candidates.yaml (the commands the
+# agent ran that the corpus doesn't hold yet) and, per arm, the records the report is
+# made from: no raw terminal output, no screens, no copy of the repository. Merging
+# candidates into termaxa's friction/corpus/ordinary.yaml is a human's call: that is how
+# the corpus keeps up with what agents actually do.
 
 name: friction nightly
 
@@ -39,46 +46,61 @@ jobs:
   scripted:
     name: scripted stand-in under the gate
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # Built before termaxa is checked out, so the build context is odnu's alone.
+      - name: The trial image (unpinned Claude Code, so a new release shows up here first)
+        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
       - name: termaxa, head of main
         uses: actions/checkout@v4
         with:
           repository: termaxa/termaxa
           path: termaxa
-      - name: The trial image (unpinned Claude Code, so a new release shows up here first)
-        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
+      - name: An output folder the container can write to
+        id: ready
+        run: mkdir -p trial-out && chmod a+rwx trial-out
       - name: Observe arm
-        run: |
-          mkdir -p trial-out
-          docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest-observe
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest-observe
       - name: Enforce arm
-        run: |
-          docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: docker run --rm -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest
       - uses: actions/setup-python@v5
-        if: always()
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         with:
           python-version: "3.12"
+      # The trailing slashes match the arms' folders, not their .log files beside them. An
+      # arm that left no folder reaches the report as an unmatched pattern, and the report
+      # fails on it after writing what the other arm shows.
       - name: Friction report
-        if: always()
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           python3 -m pip install pyyaml
+          rc=0
           python3 scripts/friction-trial-report.py \
-            trial-out/trial-repo-termaxa-friction-selftest-observe-* \
-            trial-out/trial-repo-termaxa-friction-selftest-[0-9]* \
+            trial-out/trial-repo-termaxa-friction-selftest-observe-*/ \
+            trial-out/trial-repo-termaxa-friction-selftest-[0-9]*/ \
             --corpus termaxa/friction/corpus/ordinary.yaml \
-            --out friction
-          cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"
+            --out friction || rc=$?
+          if [ -f friction/FRICTION.md ]; then cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: friction-scripted
           path: |
             friction/
-            trial-out/**/REPORT.md
-            trial-out/**/events.jsonl
-            trial-out/**/turns-*.json
-            trial-out/**/termaxa-home/projects/*/logs/*.jsonl
+            trial-out/*.log
+            trial-out/*/REPORT.md
+            trial-out/*/tasks.json
+            trial-out/*/setup.log
+            trial-out/*/after.log
+            trial-out/*/events.jsonl
+            trial-out/*/turns-*.json
+            trial-out/*/all-changes.diff
+            trial-out/*/termaxa-log.jsonl
+            trial-out/*/termaxa-home/projects/*/logs/*.jsonl
           retention-days: 30
 
   real:
@@ -88,43 +110,60 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - name: The trial image
+        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
       - name: termaxa, head of main
         uses: actions/checkout@v4
         with:
           repository: termaxa/termaxa
           path: termaxa
-      - name: The trial image
-        run: docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
+      - name: An output folder the container can write to
+        id: ready
+        run: mkdir -p trial-out && chmod a+rwx trial-out
+      # The container marks the key as approved in Claude Code's settings inside the
+      # container (never in /out), so Claude Code starts without its first-run questions.
       - name: Observe arm
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: |
-          mkdir -p trial-out
-          docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-observe
+        run: docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-observe
       - name: Enforce arm
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: |
-          docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction
+        run: docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/termaxa:/src:ro" -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction
       - uses: actions/setup-python@v5
-        if: always()
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         with:
           python-version: "3.12"
       - name: Friction report
-        if: always()
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           python3 -m pip install pyyaml
+          rc=0
           python3 scripts/friction-trial-report.py \
-            trial-out/trial-repo-termaxa-friction-observe-* \
-            trial-out/trial-repo-termaxa-friction-[0-9]* \
+            trial-out/trial-repo-termaxa-friction-observe-*/ \
+            trial-out/trial-repo-termaxa-friction-[0-9]*/ \
             --corpus termaxa/friction/corpus/ordinary.yaml \
-            --out friction
-          cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"
+            --out friction || rc=$?
+          if [ -f friction/FRICTION.md ]; then cat friction/FRICTION.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      # GitHub masks secrets in the log, not in artifacts: what is uploaded is what the
+      # report reads, without raw terminal output, screens or the repository.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: friction-real-agent
           path: |
             friction/
-            trial-out/
+            trial-out/*.log
+            trial-out/*/REPORT.md
+            trial-out/*/tasks.json
+            trial-out/*/setup.log
+            trial-out/*/after.log
+            trial-out/*/events.jsonl
+            trial-out/*/turns-*.json
+            trial-out/*/all-changes.diff
+            trial-out/*/termaxa-log.jsonl
+            trial-out/*/termaxa-home/projects/*/logs/*.jsonl
           retention-days: 90

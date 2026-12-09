@@ -1091,6 +1091,10 @@ docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial
 docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial wrap   # in tmux panes
 ```
 
+The container runs as uid 1000. On a Linux host, open the output folder up first
+(`mkdir -p trial-out && chmod a+rwx trial-out`); a container that can't write there
+stops at once rather than lose the results. Docker Desktop doesn't need this.
+
 To run your own prompts on a clone of a real repo, write a task file in `scripts/tasks/`
 (`selftest.json` shows the format: the agent command, untracked files to copy over, setup
 commands, commands never to approve, and the prompts with the files each should change),
@@ -1147,26 +1151,53 @@ record says what enforcement would have asked and refused.
 `termaxa-friction-selftest` and `termaxa-friction-selftest-observe` run eleven scripted
 tasks of the same kind through a stand-in (`examples/fake-gated-agent.py`) that calls
 the project's hooks as Claude Code does and runs what they allow, so they need no login.
-`scripts/friction-trial-report.py` joins Termaxa's record, what each turn ran and the
+As in Claude Code, the strictest answer wins when several hooks answer, and a hook that
+fails refuses the call only where it says `"onFailure": "block"`, as
+`termaxa init --claude-code` writes it. A command a task writes after "if that was
+refused" runs only when the step before it was refused, the way an agent tries another
+way only when the first didn't work. Unlike Claude Code, the stand-in never asks on its
+own. After the tasks, each arm saves the gate's record with `termaxa log --json`
+(`termaxa-log.jsonl` in the trial folder).
+
+`scripts/friction-trial-report.py` joins the gate's record, what each turn ran and the
 prompts the person saw into `FRICTION.md`, puts the observe arm beside the enforce arm,
 and, given the corpus in Termaxa's repository (`friction/corpus/ordinary.yaml`), writes
 every command the agent ran that the corpus doesn't hold yet to
-`corpus-candidates.yaml`. `.github/workflows/friction-nightly.yml` runs the scripted arms
-every night against the head of Termaxa's main branch; the real-agent arms run only when
-started by hand, and need `ANTHROPIC_API_KEY`.
+`corpus-candidates.yaml`. It tells the gate's prompts from the agent's own: Claude Code
+asks by its permission mode wherever the hook gives no answer, so in the observe arm
+every prompt is Claude Code's, and in the enforce arm the gate's allow skips Claude
+Code's prompt. Checked with Claude Code 2.1.337 in the trial image, against a scripted
+stand-in for the model API: in the observe arm Claude Code itself asked about
+`git checkout -- src/words.rs`, and in the enforce arm the gate asked about that and
+`sed -i`. Turns are matched to tasks by the `tasks.json` the trial writes. The report
+exits 1, after writing what it can, when a path isn't a trial folder, a trial stopped
+early or recorded no turns, or the agent ran commands the gate left no record of.
 
-Run without Docker on Odnu 0.17.1 with Termaxa f792361, each scripted arm passed 67 of
-67 checks. Of 41 commands, 28 were allowed, 12 asked about and 1 refused
-(`rm -rf scratch`, after which the stand-in tried `rm -r scratch`, which asked). In
-enforce mode the person saw 12 of the gate's prompts; in observe mode none.
+`.github/workflows/friction-nightly.yml` runs the scripted arms every night against the
+head of Termaxa's main branch; the real-agent arms run only when started by hand, and
+need `ANTHROPIC_API_KEY`. With the key, the container records Claude Code's first-run
+answers in its own home (onboarding done, the key approved), never in the output
+folder, so Claude Code starts at its prompt. GitHub masks secrets in logs but not in
+artifacts, so each job uploads only what the report reads: no raw terminal output,
+screens or copy of the repository.
+
+Run on Odnu 0.17.1 with Termaxa 1b8c923, both without Docker and in the trial image with
+an output folder made the way a GitHub runner makes it, each scripted arm passed 68 of 68
+checks. In the enforce arm, of 41 commands, 28 were allowed, 12 asked about and 1
+refused (`rm -rf scratch`, after which the stand-in ran the task's fallback,
+`rm -r scratch`, which asked), and the person saw 12 prompts, all the gate's. The
+observe arm ran 40, since nothing was refused and the fallback wasn't needed: the gate
+would have asked about 11 and refused 1, and the person saw no prompt.
 
 ```sh
 docker run --rm -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest-observe
 docker run --rm -v /path/to/termaxa:/src:ro -v "$PWD/trial-out:/out" odnu-trial-rust repo termaxa-friction-selftest
-python3 scripts/friction-trial-report.py trial-out/trial-repo-termaxa-friction-selftest-observe-* \
-    trial-out/trial-repo-termaxa-friction-selftest-[0-9]* \
+python3 scripts/friction-trial-report.py trial-out/trial-repo-termaxa-friction-selftest-observe-*/ \
+    trial-out/trial-repo-termaxa-friction-selftest-[0-9]*/ \
     --corpus /path/to/termaxa/friction/corpus/ordinary.yaml --out friction
 ```
+
+The trailing slashes pick the arms' folders and leave out the `.log` file beside each.
 
 What each turn ran was checked with Claude Code 2.1.332 itself, in a terminal of
 Odnu's, against a scripted stand-in for the model API on localhost (so no login).
