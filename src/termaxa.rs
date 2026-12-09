@@ -947,7 +947,11 @@ mod tests {
 
     #[test]
     fn termaxas_record_is_read_in_the_project_with_the_programs_environment() {
-        let dir = std::env::temp_dir().join(format!("odnu-record-{}", std::process::id()));
+        // By its real name: macOS's temporary folder is reached through a link, and the
+        // stand-in's `pwd` says where it really is.
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("odnu-record-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("project")).unwrap();
         let bin = dir.join("termaxa");

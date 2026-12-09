@@ -128,6 +128,33 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     std::fs::rename(&tmp, path)
 }
 
+/// The longest path a Unix socket can have here, in bytes: 107 on Linux, 103 on macOS.
+pub fn socket_path_max() -> usize {
+    let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_path.len() - 1
+}
+
+/// Room for a session's socket and for its holders' (`<stem>.held/t<id>.<ms>.sock`, at
+/// most 29 bytes for the last part). macOS's per-user temporary folder takes half of
+/// what a socket path may be, so a deep runtime folder or a long session name can run
+/// out: say so when the server starts, rather than at each terminal.
+pub fn check_socket_room(socket: &std::path::Path) -> std::io::Result<()> {
+    let stem = socket.file_stem().map(|s| s.len()).unwrap_or(0);
+    let parent = socket.parent().map(|p| p.as_os_str().len()).unwrap_or(0);
+    let longest = (socket.as_os_str().len()).max(parent + 1 + stem + ".held/".len() + 29);
+    let max = socket_path_max();
+    if longest > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} leaves too little room for the sockets this session needs ({longest} bytes, at most {max} here): set ODNU_RUNTIME_DIR to a shorter folder, or use a shorter session name",
+                socket.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The user at the other end of a Unix socket.
 pub fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -179,6 +206,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_runtime_folder_too_deep_for_holders_sockets_is_refused_up_front() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket_path_max(), 107);
+        #[cfg(target_os = "macos")]
+        assert_eq!(socket_path_max(), 103);
+        check_socket_room(std::path::Path::new("/tmp/odnu-501/default.sock")).unwrap();
+        // macOS's own temporary folder, with the default session.
+        check_socket_room(std::path::Path::new(
+            "/var/folders/7z/abcdefghijklmnopqrstuvwxyz12/T/odnu-501/default.sock",
+        ))
+        .unwrap();
+        let deep = format!("/tmp/{}/default.sock", "d".repeat(70));
+        let err = check_socket_room(std::path::Path::new(&deep))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ODNU_RUNTIME_DIR"), "{err}");
     }
 
     #[test]

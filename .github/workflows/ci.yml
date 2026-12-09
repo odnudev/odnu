@@ -36,6 +36,26 @@ jobs:
       - name: Tests
         run: cargo test --release --locked --target ${{ matrix.target }}
 
+  # GitHub's Mac runners are Apple silicon: the Intel build is built, not run.
+  macos:
+    name: test (aarch64-apple-darwin)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target aarch64-apple-darwin,x86_64-apple-darwin --no-self-update
+          rustup default stable
+      - name: tmux, which some tests drive
+        run: brew list tmux >/dev/null 2>&1 || brew install tmux
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets --target aarch64-apple-darwin -- -D warnings
+      # Every test runs even after one fails, so one run shows all that macOS does differently.
+      - name: Tests
+        run: cargo test --release --locked --no-fail-fast --target aarch64-apple-darwin
+      - name: The Intel build
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
   package:
     name: the crate
     runs-on: ubuntu-latest

@@ -47,17 +47,20 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 
 ## Install
 
-Odnu runs on Linux, WSL included.
+Odnu runs on Linux, WSL included, and on macOS.
 
 ```sh
 cargo install odnu --locked       # from crates.io
-brew install odnudev/tap/odnu     # Homebrew on Linux
+brew install odnudev/tap/odnu     # Homebrew on Linux and macOS
 ```
 
-Or download `odnu-linux-x86_64` from [Releases](https://github.com/odnudev/odnu/releases):
-a static build that runs on any distribution, with its checksum in `SHA256SUMS`, and
-attested by GitHub (`gh release verify-asset`). From a clone,
-`cargo install --path . --locked`. It's one binary, `odnu`.
+Or download it from [Releases](https://github.com/odnudev/odnu/releases):
+`odnu-linux-x86_64`, a static build that runs on any distribution, or for a Mac
+`odnu-macos-arm64` (Apple silicon) or `odnu-macos-x86_64` (Intel). Each has its
+checksum in `SHA256SUMS` and is attested by GitHub (`gh release verify-asset`). macOS
+won't open a file a browser downloaded until it's let out of quarantine
+(`xattr -d com.apple.quarantine odnu-macos-arm64`); Homebrew and cargo need no such
+step. From a clone, `cargo install --path . --locked`. It's one binary, `odnu`.
 
 ## Quick start
 
@@ -832,7 +835,7 @@ publishes. What they check:
   new server as one turn, with the file written before the restart and the one after,
   and both calls.
 - **Stop with `--kill`:** ends every process in each terminal's session, including
-  `nohup` jobs (Linux), and nothing comes back.
+  `nohup` jobs (Linux and macOS), and nothing comes back.
 - **Services:** start from config, labelled and supervised.
 - **Attach and events:** a snapshot, then ordered output; events are sequenced.
 - **A reader that stops reading:** `ls`, `get`, `read`, `methods`, `server status`
@@ -1240,9 +1243,11 @@ repository, and Codex or Gemini CLI with a real model.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
   and with Codex 0.172.0 and Gemini CLI 0.71.1 against a stand-in model (above). What
   a turn ran comes only from Claude Code's session log.
-- **Platforms:** Linux is tested. macOS should work (it uses the process group where
-  Linux uses the session) but is untested. Windows is not supported natively; the
-  Docker image runs it there.
+- **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
+  Apple silicon runners; the Intel Mac build is built but not run, and nobody has
+  used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
+  process the agent's name, which herdr goes by on Linux. Windows is not supported
+  natively; the Docker image runs it there.
 - **TUI:** a program that asks for every mouse move gets moves only while a button is
   held.
 - **Remote:** `--via` is a transport for one machine at a time. There is no combined
@@ -1276,6 +1281,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
+| `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |
@@ -1288,7 +1294,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
-| `.github/workflows/` | CI on every change, and the release: tests, then the static Linux binary on GitHub |
+| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub |
 | `RELEASING.md` | How a release is cut, checked and published |
 
 ## License
