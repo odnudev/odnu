@@ -1285,7 +1285,16 @@ impl Ui {
                 .await?;
             self.flash(format!("ending {} ({})", t.name, t.id));
         } else {
-            self.client.call("terminal.rm", json!({"id": t.id})).await?;
+            let v = self.client.call("terminal.rm", json!({"id": t.id})).await?;
+            let w = &v["worktree"];
+            if w["removed"] == true {
+                self.flash(format!(
+                    "{} removed, and its worktree and branch, all of it merged",
+                    t.name
+                ));
+            } else if let Some(why) = w["kept"].as_str() {
+                self.flash(format!("{} removed; its worktree stays ({why})", t.name));
+            }
             self.terms.retain(|x| x.id != t.id);
             self.gone(&t.id).await?;
         }

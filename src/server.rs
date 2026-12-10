@@ -2076,6 +2076,8 @@ async fn dispatch(
             return None;
         }
         "terminal.run" => run(shared, p).await,
+        "terminal.merge" => merge(shared, p).await,
+        "terminal.rm" => rm(shared, p).await,
         "termaxa.status" => termaxa_status(shared, p).await,
         "termaxa.answer" => termaxa_answer(shared, p).await,
         "termaxa.argv" => termaxa_argv(shared, p).await,
@@ -2253,23 +2255,6 @@ async fn dispatch(
                 }
             }
             Ok(json!(core.terms[&id].info()))
-        }),
-        "terminal.rm" => params::<IdParams>(p).and_then(|q| {
-            let mut core = lock(shared);
-            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
-            if core.terms[&id].pid().is_some() {
-                if !q.force {
-                    return Err((code::NOT_RUNNING, format!("t{id} is running; kill it first or pass force")));
-                }
-                kill_term(&mut core, id);
-            }
-            if core.terms[&id].reviewer {
-                set_reviewer(&mut core, None);
-            }
-            core.emit(id, "removed", vec![]);
-            let t = core.terms.remove(&id).unwrap();
-            core.save_layout();
-            Ok(json!(t.info()))
         }),
         "terminal.rename" => params::<RenameParams>(p).and_then(|q| {
             let mut core = lock(shared);
@@ -2522,6 +2507,192 @@ fn base_name(name: Option<&str>, argv: &[String]) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "term".into())
     })
+}
+
+/// Forget a terminal, ending its program first with `force`. Its worktree goes too, with
+/// its branch, when nothing in them would be lost: nothing uncommitted, and the branch
+/// merged (by `terminal.merge`, or already in the branch it came from). Git runs
+/// without the lock.
+async fn rm(shared: &Shared, p: Value) -> Reply {
+    let q: IdParams = params(p)?;
+    let (t, shared_worktree) = {
+        let mut core = lock(shared);
+        let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+        if core.terms[&id].pid().is_some() {
+            if !q.force {
+                return Err((
+                    code::NOT_RUNNING,
+                    format!("t{id} is running; kill it first or pass force"),
+                ));
+            }
+            kill_term(&mut core, id);
+        }
+        if core.terms[&id].reviewer {
+            set_reviewer(&mut core, None);
+        }
+        core.emit(id, "removed", vec![]);
+        let t = core.terms.remove(&id).unwrap();
+        core.save_layout();
+        // Another terminal is there still: started in it, or with it as its own.
+        let shared_worktree = t.worktree.as_ref().and_then(|w| {
+            core.terms
+                .values()
+                .find(|o| {
+                    o.worktree.as_ref().is_some_and(|x| x.path == w.path)
+                        || o.spec.cwd.starts_with(&w.path)
+                })
+                .map(|o| format!("t{} is in it too", o.id))
+        });
+        (t, shared_worktree)
+    };
+    let mut v = json!(t.info());
+    let Some(w) = t.worktree.clone() else {
+        return Ok(v);
+    };
+    // Killed just now: its program lets go of the folder first.
+    if q.force {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let kept = match shared_worktree {
+        Some(why) => Some(why),
+        None => tokio::task::spawn_blocking(move || {
+            // Not while a merge of it runs.
+            let _one = MERGING.lock().unwrap_or_else(|e| e.into_inner());
+            let wt = PathBuf::from(&w.path);
+            let repo = match w.repo.is_empty() {
+                true => worktree::main_checkout(&wt),
+                false => Some(PathBuf::from(&w.repo)),
+            };
+            match repo {
+                Some(repo) => {
+                    worktree::remove_if_merged(&wt, &repo, &w.branch, w.merged.as_deref())
+                        .unwrap_or_else(Some)
+                }
+                None => Some("its repository is gone".to_string()),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Some(e.to_string())),
+    };
+    v["worktree"]["removed"] = json!(kept.is_none());
+    if let Some(why) = kept {
+        v["worktree"]["kept"] = json!(why);
+    }
+    Ok(v)
+}
+
+/// Held while `terminal.merge` runs git.
+static MERGING: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MergeParams {
+    id: String,
+    message: Option<String>,
+}
+
+/// What a squash of an agent's work says: its first prompt since the last merge, then
+/// each turn's, and where it came from.
+fn merge_message(t: &Term, w: &WorktreeInfo) -> String {
+    let turns: Vec<(usize, String)> = t
+        .turns
+        .iter()
+        .enumerate()
+        .skip(w.merged_turn as usize)
+        .map(|(i, tr)| (i + 1, proto::first_line(&tr.input, proto::BRIEF_MAX)))
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+    let subject = match turns.first() {
+        Some((_, p)) => p.clone(),
+        None => format!("{}: the work on {}", t.name, w.branch),
+    };
+    let mut body = format!("From {} (t{}), on {}.", t.name, t.id, w.branch);
+    if turns.len() > 1
+        || turns
+            .first()
+            .is_some_and(|(_, p)| p.chars().count() >= proto::BRIEF_MAX)
+    {
+        body.push('\n');
+        for (n, p) in turns.iter().take(30) {
+            body.push_str(&format!("\n- turn {n}: {p}"));
+        }
+        if turns.len() > 30 {
+            body.push_str(&format!("\n- and {} more", turns.len() - 30));
+        }
+    }
+    format!("{subject}\n\n{body}\n")
+}
+
+/// Squash a terminal's worktree branch into the branch of the checkout it was made
+/// from, as one commit: what its agent left uncommitted is committed first. Refused
+/// while one of its turns is open. Git runs without the lock.
+async fn merge(shared: &Shared, p: Value) -> Reply {
+    let q: MergeParams = params(p)?;
+    let (id, w, message, wip, last_turn) = {
+        let core = lock(shared);
+        let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+        let t = &core.terms[&id];
+        let Some(w) = t.worktree.clone() else {
+            return Err((
+                code::PARAMS,
+                format!(
+                    "t{id} works in no worktree of its own: odnu merge is for a terminal started with --worktree"
+                ),
+            ));
+        };
+        if t.reviewer {
+            return Err((
+                code::PARAMS,
+                format!(
+                    "t{id} is the reviewer: its worktree holds copies of the turns it checks, nothing of its own to merge"
+                ),
+            ));
+        }
+        if let Some(i) = t.open_turn {
+            return Err((
+                code::MERGE,
+                format!(
+                    "t{id} is in the middle of turn {}: merge once it ends",
+                    i + 1
+                ),
+            ));
+        }
+        let message = match q.message.as_deref().map(str::trim) {
+            Some(m) if !m.is_empty() => format!("{m}\n"),
+            _ => merge_message(t, &w),
+        };
+        let wip = format!("odnu: what {} left uncommitted, for odnu merge", t.name);
+        (id, w, message, wip, t.turns.len() as u32)
+    };
+    let (wt, repo, since) = (PathBuf::from(&w.path), w.repo.clone(), w.merged.clone());
+    let msg = message.clone();
+    let merged = tokio::task::spawn_blocking(move || {
+        // One merge at a time: two into one branch would race for it.
+        let _one = MERGING.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = match repo.is_empty() {
+            true => worktree::main_checkout(&wt).ok_or("its repository is gone")?,
+            false => PathBuf::from(repo),
+        };
+        worktree::merge(&wt, &repo, &msg, &wip, since.as_deref())
+    })
+    .await
+    .map_err(|e| (code::SPAWN, e.to_string()))?
+    .map_err(|e| (code::MERGE, e))?;
+    let mut core = lock(shared);
+    if let Some(w) = core.terms.get_mut(&id).and_then(|t| t.worktree.as_mut()) {
+        w.merged = Some(merged.tip.clone());
+        w.merged_turn = last_turn;
+    }
+    core.save_layout();
+    Ok(json!({
+        "id": format!("t{id}"),
+        "branch": merged.from,
+        "into": merged.into,
+        "commit": merged.commit,
+        "files": merged.files,
+        "committed": merged.committed,
+        "message": message,
+    }))
 }
 
 /// Start a program in a new terminal. Its worktree, when it asks for one, is made (or
@@ -2795,6 +2966,8 @@ fn start(
     t.worktree = made.as_ref().map(|m| WorktreeInfo {
         path: m.root.display().to_string(),
         branch: m.branch.clone(),
+        repo: m.repo.display().to_string(),
+        ..WorktreeInfo::default()
     });
     t.checkout = checkout;
     core.terms.insert(id, t);
@@ -2804,7 +2977,6 @@ fn start(
             let mut v = json!(core.terms[&id].info());
             if let Some(m) = &made {
                 let w = &mut v["worktree"];
-                w["repo"] = json!(m.repo.display().to_string());
                 w["created"] = json!(m.created);
                 if m.created {
                     w["from"] = json!(m.from);
@@ -6218,8 +6390,8 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Saved, Spec, Term, Turn, TurnRecord,
-        capture_input, clean_input, credit, infers_by_default, is_agent, listed_runs, merged,
-        own_output, owner, quiet_close, review_task_text, save_due, typed,
+        WorktreeInfo, capture_input, clean_input, credit, infers_by_default, is_agent, listed_runs,
+        merge_message, merged, own_output, owner, quiet_close, review_task_text, save_due, typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -6862,6 +7034,44 @@ mod tests {
         );
         assert!(!typed(&mut t, &jobs, 1, b"go on\r", 9_000));
         assert_eq!(t.turns.len(), 1);
+    }
+
+    #[test]
+    fn a_merges_message_is_its_first_prompt_then_each_turns_since_the_last_merge() {
+        let (mut t, _rx, jobs) = quiet_agent();
+        assert!(typed(&mut t, &jobs, 1, b"fix the build\r", 1_000));
+        busy(&mut t, 1_200, 2_000);
+        assert!(quiet_close(&mut t, &jobs, 1, 4_000));
+        assert!(typed(&mut t, &jobs, 1, b"and the tests\r", 5_000));
+        busy(&mut t, 5_200, 6_000);
+        assert!(quiet_close(&mut t, &jobs, 1, 8_000));
+        let w = WorktreeInfo {
+            path: "/code/app.worktrees/gemini".into(),
+            branch: "odnu/gemini".into(),
+            ..WorktreeInfo::default()
+        };
+        assert_eq!(
+            merge_message(&t, &w),
+            "fix the build\n\nFrom gemini (t1), on odnu/gemini.\n\n- turn 1: fix the build\n- turn 2: and the tests\n"
+        );
+        // A merge took turn 1 in: the next one starts at turn 2.
+        let after = WorktreeInfo {
+            merged_turn: 1,
+            ..w.clone()
+        };
+        assert_eq!(
+            merge_message(&t, &after),
+            "and the tests\n\nFrom gemini (t1), on odnu/gemini.\n"
+        );
+        // No prompt at all.
+        let none = WorktreeInfo {
+            merged_turn: 2,
+            ..w
+        };
+        assert_eq!(
+            merge_message(&t, &none),
+            "gemini: the work on odnu/gemini\n\nFrom gemini (t1), on odnu/gemini.\n"
+        );
     }
 
     #[test]

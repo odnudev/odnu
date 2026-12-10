@@ -4688,6 +4688,107 @@ fn terminals_outlive_a_crashed_server_too() {
 }
 
 #[test]
+fn an_agents_worktree_is_merged_as_one_commit_and_goes_with_its_terminal() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&repo, &["config", "user.name", "Me"]);
+    git(&repo, &["config", "user.email", "me@example.com"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let before = git(&repo, &["rev-parse", "HEAD"]);
+    // It commits one change, and leaves another uncommitted.
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree",
+        "--",
+        "sh",
+        "-c",
+        "echo one > one.txt && git add one.txt && git commit -qm one && echo two > two.txt; exec sleep 600",
+    ]));
+    let wt = s.dir.join("app.worktrees/agent");
+    s.eventually("its work", Duration::from_secs(5), || {
+        (!wt.join("two.txt").exists()).then(|| "not yet".to_string())
+    });
+    let merged = s.ok(&["merge", &id]);
+    assert!(
+        merged.contains(&format!("odnu/agent merged into {branch} as ")),
+        "{merged}"
+    );
+    assert!(merged.contains(": 2 files."), "{merged}");
+    assert!(merged.contains("left uncommitted is committed"), "{merged}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("two.txt")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD~1"]), before, "one commit");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s"]),
+        "agent: the work on odnu/agent"
+    );
+    assert_eq!(
+        s.get(&id)["worktree"]["merged"],
+        git(&wt, &["rev-parse", "HEAD"])
+    );
+    // Nothing new since: refused, and nothing changes.
+    let again = s.cli(&["merge", &id]);
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("nothing to merge"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    // Its worktree and branch go with its terminal, all of it merged.
+    let rm = s.ok(&["rm", "--force", &id]);
+    assert!(rm.contains("are removed, all of it merged"), "{rm}");
+    assert!(!wt.exists());
+    assert_eq!(git(&repo, &["branch", "--list", "odnu/agent"]), "");
+    // One with work not merged stays, and rm says so.
+    let other = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "other",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree",
+        "--",
+        "sh",
+        "-c",
+        "echo three > three.txt; exec sleep 600",
+    ]));
+    let wt2 = s.dir.join("app.worktrees/other");
+    s.eventually("its work", Duration::from_secs(5), || {
+        (!wt2.join("three.txt").exists()).then(|| "not yet".to_string())
+    });
+    let rm = s.ok(&["rm", "--force", &other]);
+    assert!(rm.contains("(it has changes not committed)"), "{rm}");
+    assert!(wt2.join("three.txt").exists());
+    // A terminal with no worktree of its own has nothing to merge.
+    let plain = first_field(&s.ok(&["run", "--bg", "--", "sleep", "600"]));
+    let refused = s.cli(&["merge", &plain]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("works in no worktree of its own"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[test]
 fn a_crashed_server_leaves_each_screen_and_its_scrollback_for_the_next() {
     let s = Server::start("");
     // Most of it scrolled off a 24-row screen, then nothing more: a program that has
@@ -5378,7 +5479,11 @@ fn an_agent_started_with_a_worktree_works_in_a_checkout_of_its_own() {
     assert_eq!(t["cwd"], json!(alpha_wt.display().to_string()));
     assert_eq!(
         t["worktree"],
-        json!({"path": alpha_wt.display().to_string(), "branch": "odnu/alpha"})
+        json!({
+            "path": alpha_wt.display().to_string(),
+            "branch": "odnu/alpha",
+            "repo": checkout.display().to_string(),
+        })
     );
     assert_eq!(
         std::fs::read_to_string(alpha_wt.join("README.md")).unwrap(),
@@ -5477,13 +5582,14 @@ fn an_agent_started_with_a_worktree_works_in_a_checkout_of_its_own() {
     s.ok(&["server", "stop"]);
     s.ok(&["server", "start"]);
     assert_eq!(s.get(&beta)["worktree"]["branch"], "odnu/beta");
-    // Removing its terminal leaves it, and says how to remove it.
+    // Removing its terminal leaves it, with work not committed, and says why and how
+    // to remove it.
     let out = s.ok(&["rm", "--force", &alpha]);
     assert_eq!(
         out.lines().skip(1).collect::<Vec<_>>(),
         [
             format!(
-                "Its worktree stays, with all it changed, on the branch odnu/alpha: {}",
+                "Its worktree stays, with all it changed, on the branch odnu/alpha (it has changes not committed): {}",
                 alpha_wt.display()
             ),
             format!(
@@ -5628,6 +5734,14 @@ fn a_reviewer_in_a_worktree_checks_each_turn_in_a_copy_of_its_own() {
     assert_eq!(mine[1]["gap"], json!(false), "{}", mine[1]);
     // The worker's checkout has none of it.
     assert!(!repo.join("check.log").exists() && !repo.join("target").exists());
+    // Its worktree holds copies of others' turns: nothing of its own to merge.
+    let merge = s.cli(&["merge", &rev]);
+    assert!(!merge.status.success());
+    assert!(
+        String::from_utf8_lossy(&merge.stderr).contains("is the reviewer"),
+        "{}",
+        String::from_utf8_lossy(&merge.stderr)
+    );
     // Another agent working in its folder: no copy then, and the task says so.
     let beta = first_field(&s.ok(&[
         "run",

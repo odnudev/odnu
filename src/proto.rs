@@ -32,6 +32,7 @@ pub const FEATURES: &[&str] = &[
     "turns.ask",
     "turns.reviewer",
     "worktrees",
+    "worktrees.merge",
     "termaxa",
     "turns.termaxa",
 ];
@@ -119,7 +120,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "terminal.rm",
-        "Forget a finished terminal (force: kill first).",
+        "Forget a finished terminal (force: kill first); its worktree and branch go too once merged.",
+    ),
+    (
+        "terminal.merge",
+        "Squash a terminal's worktree branch into the branch of the checkout it came from, as one commit (message).",
     ),
     ("terminal.rename", "Give a terminal a new name."),
     ("terminal.label", "Set or remove labels."),
@@ -210,6 +215,9 @@ pub mod code {
     pub const NOT_RUNNING: i64 = 2;
     pub const SPAWN: i64 = 3;
     pub const STOPPING: i64 = 4;
+    /// `terminal.merge` refused: a turn open, nothing to merge, or it doesn't merge
+    /// cleanly.
+    pub const MERGE: i64 = 5;
 }
 
 /// A status record as clients see it.
@@ -388,6 +396,16 @@ pub struct TerminalInfo {
 pub struct WorktreeInfo {
     pub path: String,
     pub branch: String,
+    /// The checkout it was made from, whose branch `terminal.merge` merges into. Empty
+    /// for one made before Odnu 0.20, where the repository's main checkout is used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// The branch as `terminal.merge` last took it in: its last commit then, in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<String>,
+    /// The last turn that merge took in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub merged_turn: u32,
 }
 
 /// A turn in a few words, for a board: its prompt's first line and how far it got.

@@ -178,11 +178,19 @@ pub enum Cmd {
     Restart {
         id: String,
     },
-    /// Forget a finished terminal.
+    /// Forget a finished terminal. Its worktree and branch go too, once merged.
     Rm {
         id: String,
         #[arg(long)]
         force: bool,
+    },
+    /// Squash an agent's worktree branch into the branch you started it from, as one
+    /// commit, committing what it left uncommitted first.
+    Merge {
+        id: String,
+        /// The commit's message, instead of one made from the turns' prompts.
+        #[arg(short, long)]
+        message: Option<String>,
     },
     /// Mark as looked at (clears notice/done/error/bell attention).
     Ack {

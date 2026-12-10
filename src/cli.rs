@@ -347,23 +347,64 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Restart { id } => simple(open().await?, "terminal.restart", json!({"id": id})).await,
         Cmd::Rm { id, force } => {
             let client = open().await?;
-            let t = info(
-                client
-                    .call("terminal.rm", json!({"id": id, "force": force}))
-                    .await?,
-            )?;
+            let v = client
+                .call("terminal.rm", json!({"id": id, "force": force}))
+                .await?;
+            let removed = v["worktree"]["removed"] == true;
+            let kept = v["worktree"]["kept"].as_str().unwrap_or("").to_string();
+            let t = info(v)?;
             outln!("{} {} {}", t.id, t.name, t.summary);
             if let Some(w) = &t.worktree {
+                if removed {
+                    outln!(
+                        "Its worktree and the branch {} are removed, all of it merged: {}",
+                        w.branch,
+                        w.path
+                    );
+                } else {
+                    let why = match kept.is_empty() {
+                        true => String::new(),
+                        false => format!(" ({kept})"),
+                    };
+                    outln!(
+                        "Its worktree stays, with all it changed, on the branch {}{why}: {}",
+                        w.branch,
+                        w.path
+                    );
+                    outln!(
+                        "Once you have what you want from it: git -C {} worktree remove .",
+                        sh_word(&w.path)
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Cmd::Merge { id, message } => {
+            let client = open().await?;
+            let v = client
+                .call("terminal.merge", json!({"id": id, "message": message}))
+                .await?;
+            let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+            if v["committed"] == true {
                 outln!(
-                    "Its worktree stays, with all it changed, on the branch {}: {}",
-                    w.branch,
-                    w.path
-                );
-                outln!(
-                    "Once you have what you want from it: git -C {} worktree remove .",
-                    sh_word(&w.path)
+                    "What {} left uncommitted is committed on {} first.",
+                    s("id"),
+                    s("branch")
                 );
             }
+            let files = v["files"].as_u64().unwrap_or(0);
+            outln!(
+                "{} merged into {} as {}: {} file{}.",
+                s("branch"),
+                s("into"),
+                s("commit"),
+                files,
+                if files == 1 { "" } else { "s" }
+            );
+            outln!(
+                "Its worktree and branch stay while it works on; odnu rm {} removes them, once merged.",
+                s("id")
+            );
             Ok(0)
         }
         Cmd::Ack { id } => simple(open().await?, "terminal.ack", json!({"id": id})).await,

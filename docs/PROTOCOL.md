@@ -33,6 +33,7 @@ what is described here; there is no private client channel.
 | 2 | terminal not running |
 | 3 | spawn failed |
 | 4 | server stopping |
+| 5 | merge refused (`terminal.merge`): a turn is open, there is nothing to merge, or it doesn't merge cleanly |
 
 Terminals are addressed by id (`t3`) or by name.
 
@@ -66,7 +67,8 @@ Terminals are addressed by id (`t3`) or by name.
 | `terminal.ack` | `id` | TerminalInfo |
 | `terminal.kill` | `id` | TerminalInfo |
 | `terminal.restart` | `id` | TerminalInfo |
-| `terminal.rm` | `id`, `force?` | TerminalInfo (the last one) |
+| `terminal.rm` | `id`, `force?` | TerminalInfo (the last one); with a worktree, its `removed` and `kept` (below) |
+| `terminal.merge` | `id`, `message?` | `id, branch, into, commit, files, committed, message` (below) |
 | `terminal.rename` | `id`, `name` | TerminalInfo |
 | `terminal.label` | `id`, `set?`, `unset?` | TerminalInfo |
 
@@ -88,10 +90,39 @@ Notes:
   the same folder inside it as `cwd` is in the checkout, or the nearest folder above
   it there. It is refused (`-32602`) when `cwd` isn't in a git repository, the
   repository has no commit yet, or the folder is there and isn't one of its
-  worktrees. Git hooks don't run. The result's `worktree` adds `repo` (the checkout
-  it was made from) and `created`, and when it was made now, `from` (the commit,
-  short) and `dirty` (the checkout had changes not committed, which aren't in it).
-  `terminal.rm` leaves the worktree and its branch where they are.
+  worktrees. Git hooks don't run. The result's `worktree` adds `created`, and when it
+  was made now, `from` (the commit, short) and `dirty` (the checkout had changes not
+  committed, which aren't in it).
+- **`merge`** (feature `worktrees.merge`) squashes the work on a terminal's worktree
+  branch into the branch checked out in the checkout it was made from (`worktree.repo`;
+  for a worktree from before 0.20, the repository's main checkout), as one new commit
+  whose only parent is that branch's last commit. What isn't committed in the worktree
+  (untracked files included, ignored ones not) is committed on its branch first, and
+  `committed` says so. The work is what came after `worktree.merged`, the tip the last
+  merge took in, when the branch goes on from it; else all of it since the branches
+  met. `message` is the commit's message; without one, it is the first prompt of the
+  turns since the last merge, then where the work came from and, for more than one
+  turn, each one's prompt. The checkout moves to the commit as a fast-forward would:
+  its own uncommitted changes stay, unless the commit changes the same files, and then
+  nothing moves. With git 2.38 or later the merge is worked out without touching the
+  checkout; with an older git it is done in the checkout, which must then have nothing
+  uncommitted, and taken back whole on a conflict. Commits are signed when
+  `commit.gpgsign` says so, and git hooks don't run. The result has the worktree's
+  `branch`, the branch it went `into`, the `commit` (short), how many `files` it
+  changes, and the `message`. Refused with `-32602` for a terminal with no worktree
+  and for the reviewer, and with `5` while one of its turns is open, when the worktree
+  or the checkout has no branch checked out, when the checkout's branch has all of it
+  already (`nothing to merge`), when it doesn't merge cleanly (the files in conflict
+  are named), and when the checkout's uncommitted changes are in the way. After a
+  merge, the worktree's `merged` and `merged_turn` record it. One merge runs at a time.
+- **`rm` of a terminal with a worktree** also removes the worktree, and its branch,
+  (and `REPO.worktrees` once it holds no other) when nothing in them would be lost: nothing uncommitted in it, and its last commit
+  either the one `merge` took in or already in the checkout's branch. The branch goes
+  only when it is still at that commit. Otherwise both stay. The result's `worktree`
+  has `removed` (`true` or `false`) and, when it stays, `kept`: why, in a few words
+  (`it has changes not committed`, `odnu/NAME has work not merged`, `t5 is in it
+  too` for another terminal started in it). In a worktree at a copy Odnu made (the
+  reviewer's), what changed in the copy doesn't count: only its branch must be merged.
 - **`run` and Termaxa** (feature `termaxa`): while Termaxa is to watch the Claude Code
   sessions Odnu starts (`termaxa.answer`, or `[termaxa] watch` in the config, which
   decides over it), a `run` of Claude Code (`claude`, or its npm package, past a
@@ -445,7 +476,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
-| `worktree` | `{path, branch}`: the git worktree it was started in (`terminal.run` with `worktree`); absent otherwise |
+| `worktree` | `{path, branch, repo, merged?, merged_turn?}`: the git worktree it was started in (`terminal.run` with `worktree`), the checkout it was made from (absent for one from before 0.20), and from `terminal.merge`, the branch's last commit as the last merge took it in (full) and that merge's last turn; absent otherwise |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 | `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest verdict among its notes (`ok`, `look`, `problem`), else `note` when none has one; absent when the turn has no notes. |
 
