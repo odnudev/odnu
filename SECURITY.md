@@ -22,7 +22,10 @@ screen, type into any terminal, start programs, and keep or undo turns. That inc
 terminal gets `ODNU_SOCKET` so that agents can drive Odnu on purpose. So an agent in
 one terminal can type into another one, a root shell included. `--via` carries the
 same protocol over a command such as `ssh`, so whoever can run that command can drive
-Odnu on the other machine.
+Odnu on the other machine. The machines in the config (`[[machine]]`) are commands of
+the same kind: the CLI runs one with `sh` when you name it, and every one for
+`odnu ls --all` and `odnu machines`, so keep the config writable by you alone. The
+server never runs them.
 
 **A review is a second opinion, not a guarantee.** A review command or a reviewer
 agent reads what the agent under review wrote, and that can carry text aimed at the

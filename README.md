@@ -782,12 +782,47 @@ announces every terminal that starts needing you. Swap its `print` for
 
 ## Other machines
 
-The protocol runs over any byte stream:
+The protocol runs over any byte stream, so a command that reaches another machine's
+server will do:
 
 ```sh
 odnu --via "ssh box odnu connect" ls
 odnu --via "ssh box odnu connect"        # the TUI, for box's terminals
 ```
+
+The machines you use go in `~/.config/odnu/config.toml`, each with a name. The CLI
+reads them there each time, so no server needs a restart for them:
+
+```toml
+[[machine]]
+name = "box"
+via = "ssh -o BatchMode=yes box odnu connect"
+```
+
+```console
+$ odnu ls --all
+ID     NAME             STATUS       WHAT
+t1     claude           working      Fixing the parser
+box:t1 codex            idle         codex
+box:t2 build            exited       cargo build --release
+lab    can't reach it: ssh: Could not resolve hostname lab: Name or service not known
+$ odnu send box:t1 "and the tests"
+```
+
+- **`odnu ls --all`** lists this machine's terminals, then every machine's, asked at
+  once, as `NAME:ID`. One that doesn't answer within 10 seconds, or whose command
+  fails, gets a line saying why. `--json` adds each one's `machine`.
+- **`NAME:ID` names a terminal there** for any command that takes one: `odnu diff
+  box:t1`, `odnu attach box:t2`. An id whose part before the `:` isn't a machine's
+  name is this machine's.
+- **`--machine box`** is `--via` with box's command: `odnu --machine box run -- claude`
+  starts one there, `odnu --machine box` opens the TUI on box's terminals.
+- **`odnu machines`** checks them: each one's Odnu version and how many terminals it
+  has, or why it didn't answer.
+
+The command must not ask for anything, so with ssh use a key (`BatchMode` makes ssh
+fail instead of asking for a password). The other machine needs Odnu, and if ssh
+doesn't find it there, give its path: `ssh box ~/.cargo/bin/odnu connect`.
 
 ## The protocol
 
@@ -1046,6 +1081,14 @@ publishes. What they check:
   a change in the way leaving everything as it was, a checkout or worktree at no
   branch, the squash done in the checkout for a git older than 2.38, signing, and
   which worktrees go.
+- **Other machines:** a second server stands in for another machine, reached through
+  a command. `odnu ls --all` lists its terminals after this machine's, as `NAME:ID`,
+  and says why a machine whose command fails didn't answer; `NAME:ID` and `--machine`
+  reach a terminal there, start one and read it; `odnu machines` gives each one's
+  version and terminals; a machine not in the config, and two servers named at once,
+  are refused. Unit tests cover the names a machine can have, `NAME:ID`, and machines
+  asked at once: one that answers, one whose command fails (its last words are why),
+  one whose server refuses, and one too slow.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -1305,8 +1348,9 @@ repository, and Codex or Gemini CLI with a real model.
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there.
-- **Remote:** `--via` is a transport for one machine at a time. There is no combined
-  multi-machine list yet.
+- **Remote:** `odnu ls --all` lists every machine's terminals, but the TUI shows one
+  machine's at a time (`--machine`). Each machine's turns are reviewed on that
+  machine: `odnu --machine box review`.
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
   in a tmux window rather than a terminal app.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
@@ -1341,6 +1385,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
+| `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |
 | `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository or found again, merged back as one commit, removed once merged |
 | `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
