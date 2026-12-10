@@ -4687,6 +4687,49 @@ fn terminals_outlive_a_crashed_server_too() {
     });
 }
 
+#[test]
+fn a_crashed_server_leaves_each_screen_and_its_scrollback_for_the_next() {
+    let s = Server::start("");
+    // Most of it scrolled off a 24-row screen, then nothing more: a program that has
+    // nothing to draw again.
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "lines",
+        "--",
+        "sh",
+        "-c",
+        "seq 1 300; echo last line; exec sleep 600",
+    ]));
+    s.eventually("printed", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("last line")).then_some(text)
+    });
+    // Quiet a moment, its screen is written down.
+    let saved = s.dir.join("default.held").join(format!("{id}.saved.json"));
+    s.eventually("written down", Duration::from_secs(5), || {
+        (!saved.exists()).then(|| "not yet".to_string())
+    });
+    unsafe { libc_kill(server_pid(&s) as i32, 9) };
+    std::thread::sleep(Duration::from_millis(500));
+    // The next server shows it, scrollback and all.
+    let lines = lines_of(&s, &id);
+    for line in ["1", "150", "300", "last line"] {
+        assert!(lines.iter().any(|l| l == line), "{line:?} in {lines:?}");
+    }
+    assert_eq!(s.get(&id)["life"], "running");
+    // And writes it down again, for the one after.
+    s.eventually("written down again", Duration::from_secs(5), || {
+        (!saved.exists()).then(|| "not yet".to_string())
+    });
+    // A program that ends takes it away.
+    s.ok(&["kill", &id]);
+    s.eventually("gone", Duration::from_secs(5), || {
+        saved.exists().then(|| "still there".to_string())
+    });
+}
+
 unsafe extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;

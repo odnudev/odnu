@@ -639,6 +639,10 @@ struct Term {
     /// status.report records, keyed by (source, record id).
     external: BTreeMap<(String, String), Ext>,
     last_output_ms: u64,
+    /// The screen changed since it was last written down for a crash (`Saved`), and
+    /// when that was.
+    unsaved: bool,
+    saved_ms: u64,
     active: bool,
     bell: bool,
     /// The latest desktop notification (OSC 777); it needs you while newer than `seen_ms`.
@@ -746,6 +750,8 @@ impl Term {
             status: Table::default(),
             external: BTreeMap::new(),
             last_output_ms: 0,
+            unsaved: false,
+            saved_ms: 0,
             active: false,
             bell: false,
             notice: None,
@@ -1264,6 +1270,7 @@ impl Core {
         }
         let effects = t.emu.feed(data);
         t.last_output_ms = now;
+        t.unsaved = true;
         let _ = t.output.send(Out::Data(Arc::from(data)));
         let mut changes: Vec<&str> = Vec::new();
         if !t.active {
@@ -1374,6 +1381,10 @@ impl Core {
             signal: signal.clone(),
             at_ms: now,
         };
+        // Nothing to take over after a crash now.
+        if !stopping {
+            Saved::forget(&self.held_dir, id);
+        }
         t.input = None;
         // The reader goes on to the end of what the program printed.
         t.pty = None;
@@ -5435,6 +5446,59 @@ impl Kept {
     }
 }
 
+/// A running terminal's screen as this server last wrote it down (`t<id>.saved.json`),
+/// for the next server should this one crash before it can leave a `Kept`: the screen,
+/// its scrollback and modes, and the title. Not the status, which the agent says again.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    screen: crate::term::Carried,
+    title: String,
+}
+
+/// A screen is written down once it has been quiet this long after it changed, or this
+/// often while it keeps changing.
+const SAVE_QUIET_MS: u64 = 2_000;
+const SAVE_EVERY_MS: u64 = 30_000;
+
+/// Written one at a time, so two writes of one screen never cross.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Saved {
+    fn path(dir: &Path, id: u64) -> PathBuf {
+        dir.join(format!("t{id}.saved.json"))
+    }
+
+    /// What was written down for terminal `id`, if anything (read once).
+    fn take(dir: &Path, id: u64) -> Option<Saved> {
+        let _one = SAVING.lock();
+        let path = Saved::path(dir, id);
+        let saved = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let _ = std::fs::remove_file(&path);
+        saved
+    }
+
+    fn forget(dir: &Path, id: u64) {
+        let _one = SAVING.lock();
+        let _ = std::fs::remove_file(Saved::path(dir, id));
+    }
+
+    fn apply(self, t: &mut Term) {
+        t.emu = Emulator::restored(&self.screen);
+        t.title = self.title;
+    }
+}
+
+/// A screen is due to be written down: it changed since, and has been quiet a moment
+/// or kept changing a while.
+fn save_due(unsaved: bool, last_output_ms: u64, saved_ms: u64, now: u64) -> bool {
+    unsaved
+        && (now.saturating_sub(last_output_ms) >= SAVE_QUIET_MS
+            || now.saturating_sub(saved_ms) >= SAVE_EVERY_MS)
+}
+
 fn read_layout(path: &Path) -> (Vec<Placed>, SavedReviews) {
     let v = std::fs::read(path)
         .ok()
@@ -5684,18 +5748,28 @@ fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>, reviews: Sa
     let dir = core.held_dir.clone();
     for (id, held) in pending {
         let kept = Kept::take(&dir, id);
+        let saved = Saved::take(&dir, id);
         let Some(t) = core.terms.get_mut(&id) else {
             continue;
         };
-        let carried = match kept {
-            // Unless the holder had to drop output since: what it kept starts somewhere
-            // in the middle, and the program's next redraw is the better start.
-            Some(k) if held.dropped == 0 => {
+        // Unless the holder had to drop output since: what it kept starts somewhere in
+        // the middle, and the program's next redraw is the better start.
+        let carried = match (kept, saved) {
+            (Some(k), _) if held.dropped == 0 => {
                 k.apply(t);
                 true
             }
+            // The last server crashed: the screen as it last wrote it down, then what
+            // came after the crash. What came between is lost, so the program is
+            // still asked to draw itself again.
+            (None, Some(s)) if held.dropped == 0 => {
+                s.apply(t);
+                false
+            }
             _ => false,
         };
+        // Written down again by this server, for the next.
+        t.unsaved = true;
         let (rows, cols) = t.emu.size();
         if !carried {
             hold::set_size(held.pty.as_raw_fd(), rows, cols.saturating_sub(1).max(2));
@@ -5703,6 +5777,18 @@ fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>, reviews: Sa
         hold::set_size(held.pty.as_raw_fd(), rows, cols);
         if let Err(e) = take_held(shared, &mut core, id, held) {
             eprintln!("t{id}: taking it over: {e:#}");
+        }
+    }
+    // Screens written down for programs that ended while no server had them.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('t')
+                && (name.ends_with(".saved.json") || name.ends_with(".saved.tmp"))
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
     let again: Vec<u64> = core
@@ -6019,6 +6105,36 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
                 core.save_layout();
                 core.reviews_saved = reviews;
             }
+            // Each held terminal's screen, so the next server shows it if this one
+            // crashes; one a tick, the one waiting longest, so the lock is never held
+            // long. A server that stops leaves `Kept` instead.
+            if !core.stopping {
+                let dir = core.held_dir.clone();
+                let due = core
+                    .terms
+                    .values_mut()
+                    .filter(|t| {
+                        t.holder.is_some()
+                            && matches!(t.life, Life::Running { .. })
+                            && save_due(t.unsaved, t.last_output_ms, t.saved_ms, now)
+                    })
+                    .min_by_key(|t| t.saved_ms);
+                if let Some(t) = due {
+                    t.unsaved = false;
+                    t.saved_ms = now;
+                    let path = Saved::path(&dir, t.id);
+                    let saved = Saved {
+                        screen: t.emu.carry(),
+                        title: t.title.clone(),
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let _one = SAVING.lock();
+                        if let Ok(bytes) = serde_json::to_vec(&saved) {
+                            let _ = paths::write_private(&path, &bytes);
+                        }
+                    });
+                }
+            }
         }
     });
 
@@ -6101,11 +6217,13 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Spec, Term, Turn, TurnRecord,
+        Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Review, Saved, Spec, Term, Turn, TurnRecord,
         capture_input, clean_input, credit, infers_by_default, is_agent, listed_runs, merged,
-        own_output, owner, quiet_close, review_task_text, typed,
+        own_output, owner, quiet_close, review_task_text, save_due, typed,
     };
     use crate::ledger::FileChange;
+    use crate::paths;
+    use crate::term::Emulator;
 
     #[test]
     fn a_review_task_is_one_line_that_names_each_turn() {
@@ -6744,5 +6862,40 @@ mod tests {
         );
         assert!(!typed(&mut t, &jobs, 1, b"go on\r", 9_000));
         assert_eq!(t.turns.len(), 1);
+    }
+
+    #[test]
+    fn a_screen_is_written_down_once_quiet_and_now_and_then_while_it_keeps_changing() {
+        // Nothing new since: never.
+        assert!(!save_due(false, 0, 0, 100_000));
+        // Changed, then quiet for a moment.
+        assert!(save_due(true, 10_000, 5_000, 12_000));
+        assert!(!save_due(true, 10_000, 5_000, 11_999));
+        // Still changing: every 30 seconds.
+        assert!(save_due(true, 39_500, 10_000, 40_000));
+        assert!(!save_due(true, 39_500, 10_001, 40_000));
+    }
+
+    #[test]
+    fn a_saved_screen_comes_back_with_its_scrollback_and_title() {
+        let dir = std::env::temp_dir().join(format!("odnu-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut emu = Emulator::new(5, 20);
+        for i in 1..=12 {
+            emu.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let saved = Saved {
+            screen: emu.carry(),
+            title: "build".into(),
+        };
+        paths::write_private(&Saved::path(&dir, 7), &serde_json::to_vec(&saved).unwrap()).unwrap();
+        let back = Saved::take(&dir, 7).unwrap();
+        assert!(Saved::take(&dir, 7).is_none(), "read once");
+        let mut restored = Emulator::restored(&back.screen);
+        let history = restored.history(100).join("\n");
+        assert!(history.contains("line 1\n"), "{history}");
+        assert!(history.contains("line 12"), "{history}");
+        assert_eq!(back.title, "build");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
