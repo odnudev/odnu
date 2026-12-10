@@ -248,8 +248,9 @@ How it stays safe and honest:
   count the undo as its own change. `--force` (`U` in the queue) undoes anyway.
 - **Shared checkouts are flagged, and each change is credited.** When two agents'
   turns overlap in time in the same checkout, each turn says so, because their
-  changes can mix. For agents with a session log (Claude Code), each changed file is
-  credited to the agents whose edit calls wrote it while the turn was open. Undo then
+  changes can mix. For agents whose log Odnu reads (Claude Code, Codex and Gemini
+  CLI), each changed file is credited to the agents whose edit calls wrote it while
+  the turn was open. Undo then
   leaves alone the files that only another agent wrote, and asks for `--force` before
   it touches a file both wrote. A file no call wrote (a formatter's output, say) can't
   be credited, and undo treats it as before. A worktree for each agent still gives
@@ -355,9 +356,9 @@ that reports:
 ### What each turn ran
 
 A diff shows what changed, not the commands that ran, what was only read, or what
-failed. For Claude Code, each turn also lists its agent's tool calls, read from
-Claude Code's own session log: every command, edit, read, fetch and subagent, and
-what failed with what came back.
+failed. For Claude Code, Codex and Gemini CLI, each turn also lists its agent's tool
+calls, read from the agent's own log: every command, edit, read, fetch and subagent,
+and what failed with what came back.
 
 ```console
 $ odnu turns
@@ -386,6 +387,15 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](docs/PROTOCOL.
   takes the session of the terminal's program, or of one it started (from a shell,
   say), and reads `<config>/projects/<folder>/<session>.jsonl` and the logs of its
   subagents.
+- **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
+  while the turn ran that took the turn's prompt. Codex writes
+  `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the
+  folder it works in; Gemini CLI writes `<home>/.gemini/tmp/<project>/chats/*.jsonl`,
+  `<home>` being `$GEMINI_CLI_HOME` or `~`. Odnu goes by the Codex or Gemini CLI it
+  finds running in the terminal's process session, and its environment and folder.
+  Two sessions of one agent in one folder are told apart by their prompts. When no
+  prompt matches (an answer typed at an approval menu opened Gemini CLI's turn, say),
+  the turn reads the log the terminal's turns came from so far.
 - **What a turn gets.** The calls made while it was open, plus any made after the
   turn before ended (by a subagent left running, say), marked as made before the
   turn. Up to 400 calls, each argument up to 1,000 characters on one line, and each
@@ -394,9 +404,9 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](docs/PROTOCOL.
   writes its log about a tenth of a second after the fact.
 - **It is saved with the turn**, in the ledger. Commands are kept as they were run,
   so a secret on a command line is kept too, as in shell history.
-- **It is not an interface.** The session log is Claude Code's own and undocumented
-  (checked with 2.1.332). If it changes, turns lose this list and nothing else.
-  Other agents don't get one yet.
+- **It is not an interface.** Each log is its agent's own and undocumented (checked
+  with Claude Code 2.1.332, Codex 0.175.0 and Gemini CLI 0.73.0). If one changes,
+  that agent's turns lose this list and nothing else. Other agents don't get one yet.
 
 Measured on herdr's repository (3,113 tracked files): a snapshot takes about
 22 ms with nothing changed, and 32–42 ms with five files changed. A cold first
@@ -1233,8 +1243,13 @@ content. `/help` came out as an empty turn of its own, and a prompt sent again f
 history (Up, Enter) as a turn of its own. A menu answered with Down and Enter after
 the turn had ended there split it in two, as described above. The same stand-in ran
 under `odnu wrap --infer-turns` in tmux, where what was typed in tmux opened the
-turn. What each turn ran is read only from Claude Code's session log, so Codex's and
-Gemini's turns list no calls.
+turn.
+
+What each turn ran was checked with Codex 0.175.0 and Gemini CLI 0.73.0 the same way:
+each listed the commands a scripted turn ran, a file written, and a command that
+failed, with its exit code. Codex's model stand-in wasn't offered `apply_patch`, so
+Codex wrote files through shell commands; a patch, as Codex logs one, is covered by
+the stand-in agent and unit tests only.
 
 Not covered yet: long turns with compaction, several agents in one checkout on a real
 repository, and Codex or Gemini CLI with a real model.
@@ -1246,8 +1261,9 @@ repository, and Codex or Gemini CLI with a real model.
   scrollback are gone: its program draws its screen again. A holder whose program
   ended waits for a server to hear it.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
-  and with Codex 0.172.0 and Gemini CLI 0.71.1 against a stand-in model (above). What
-  a turn ran comes only from Claude Code's session log.
+  and with Codex 0.175.0 and Gemini CLI 0.73.0 against a stand-in model (above). What
+  a Codex turn ran hasn't been read with a real model, whose patches the stand-in
+  couldn't make.
 - **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
   Apple silicon runners; the Intel Mac build is built but not run, and nobody has
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
@@ -1271,8 +1287,7 @@ repository, and Codex or Gemini CLI with a real model.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
   typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
   holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's
-  sessions with a new Odnu. Termaxa's verdicts show on Claude Code's turns only: Odnu
-  knows its session from its log, and no other agent's yet.
+  sessions with a new Odnu. Termaxa's verdicts show on Claude Code's turns only.
 
 ## Layout
 
@@ -1280,7 +1295,7 @@ repository, and Codex or Gemini CLI with a real model.
 |---|---|
 | `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
-| `src/agentlog.rs` | What each turn ran, from the agent's own session log |
+| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's or Gemini CLI's |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
@@ -1296,7 +1311,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
-| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
 | `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories |
 | `RELEASING.md` | How a release is cut, checked and published |
 

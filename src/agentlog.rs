@@ -10,6 +10,21 @@
 //! `<config>/sessions/<pid>.json`, which names that process's session: that is how a
 //! terminal finds its log.
 //!
+//! Codex (0.175) keeps a rollout per thread, `<home>/sessions/YYYY/MM/DD/
+//! rollout-<time>-<thread>.jsonl`, `<home>` being `$CODEX_HOME` or `~/.codex`. Its
+//! app-server daemon writes it, outside the terminal's process session. Each line has a
+//! `timestamp`, a `type` and a `payload`: a call is a `function_call` (or
+//! `custom_tool_call`, `local_shell_call`) `response_item`, a command's end an
+//! `item_completed` `event_msg` with its exit code, and the prompt an
+//! `item_completed` `UserMessage`; the first line, `session_meta`, has the folder.
+//! Gemini CLI (0.73) keeps a chat per session, `<home>/.gemini/tmp/<project>/chats/
+//! session-<time>-<id>.jsonl`, `<home>` being `$GEMINI_CLI_HOME` or `~`, and
+//! `<project>/.project_root` names the folder. Its `user` and `gemini` messages each
+//! have a `timestamp`; a message's calls are in its `toolCalls`, written again each
+//! time a call's status changes. Neither agent names its log anywhere a terminal could
+//! look, so a turn's log is the one written while the turn ran, by the agent in the
+//! terminal's process session, that holds the turn's prompt.
+//!
 //! None of this is a documented interface. If it changes, turns lose the list of what
 //! they ran, and nothing else.
 
@@ -234,6 +249,11 @@ struct File {
     results: HashMap<String, Option<String>>,
     /// A subagent's task, for a subagent's log.
     task: Option<String>,
+    /// The prompts typed at the agent, and when (Codex and Gemini CLI: how a turn finds
+    /// its log).
+    prompts: Vec<(u64, String)>,
+    /// The folder the session works in, when the log says (Codex).
+    cwd: Option<String>,
 }
 
 /// The parts of a log entry that matter here.
@@ -291,9 +311,12 @@ impl File {
     }
 
     fn take(&mut self, line: &[u8]) {
-        // Most entries hold neither; skip them without parsing.
+        // Most entries hold no call, result or prompt; skip them without parsing.
         let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
         if !has(b"\"tool_use\"") && !has(b"\"tool_result\"") {
+            if OTHER_NEEDLES.iter().any(|n| has(n)) {
+                self.take_other(line);
+            }
             return;
         }
         let Ok(e) = serde_json::from_slice::<Entry>(line) else {
@@ -341,6 +364,296 @@ impl File {
     }
 }
 
+/// What a Codex or Gemini CLI line holds that matters here.
+const OTHER_NEEDLES: [&[u8]; 8] = [
+    b"\"function_call",
+    b"\"custom_tool_call",
+    b"\"local_shell_call\"",
+    b"\"item_completed\"",
+    b"\"session_meta\"",
+    b"\"user_message\"",
+    b"\"toolCalls\"",
+    b"\"type\":\"user\"",
+];
+
+impl File {
+    /// A line of a Codex rollout or a Gemini CLI chat.
+    fn take_other(&mut self, line: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let at_ms = v["timestamp"].as_str().and_then(parse_time).unwrap_or(0);
+        match v["type"].as_str() {
+            Some("session_meta") => {
+                self.cwd = v["payload"]["cwd"].as_str().map(String::from);
+            }
+            Some("response_item") => self.codex_item(&v["payload"], at_ms),
+            Some("event_msg") => self.codex_event(&v["payload"], at_ms),
+            Some("gemini") => self.gemini_calls(&v["toolCalls"], at_ms),
+            // Claude Code's prompts are `user` entries too, with a `message`.
+            Some("user") if v.get("message").is_none() => self.gemini_user(&v["content"], at_ms),
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, key: String, id: &str, tool: &str, what: String, at_ms: u64) {
+        if self.seen.insert(key) {
+            self.calls.push(Call {
+                id: id.to_string(),
+                tool: shown(tool.as_bytes(), 100),
+                what,
+                at_ms,
+                by: None,
+            });
+        }
+    }
+
+    fn codex_item(&mut self, p: &Value, at_ms: u64) {
+        let id = p["call_id"].as_str().unwrap_or("");
+        let name = p["name"].as_str().unwrap_or("?");
+        let input = match p["type"].as_str() {
+            Some("function_call") => p["arguments"]
+                .as_str()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .unwrap_or(Value::Null),
+            Some("custom_tool_call") => serde_json::json!({ "input": p["input"] }),
+            Some("local_shell_call") => serde_json::json!({ "command": p["action"]["command"] }),
+            Some("function_call_output" | "custom_tool_call_output") => {
+                // The command's own end (`item_completed`) comes first and says it better.
+                if !self.results.contains_key(id) {
+                    let out = match &p["output"] {
+                        Value::String(s) => s.clone(),
+                        v => v["output"].as_str().unwrap_or("").to_string(),
+                    };
+                    self.results.insert(id.to_string(), exit_error(&out));
+                }
+                return;
+            }
+            _ => return,
+        };
+        if id.is_empty() {
+            return;
+        }
+        let name = if p["type"] == "local_shell_call" {
+            "shell"
+        } else {
+            name
+        };
+        // A patch, as a tool or through the shell: one call per file it writes.
+        if let Some(files) = patch_files(&input) {
+            for f in files {
+                self.call(format!("{id}\0{f}"), id, "apply_patch", f, at_ms);
+            }
+            return;
+        }
+        let what = what_of(name, &input);
+        self.call(id.to_string(), id, name, what, at_ms);
+    }
+
+    fn codex_event(&mut self, p: &Value, at_ms: u64) {
+        match p["type"].as_str() {
+            Some("item_completed") => {
+                let item = &p["item"];
+                match item["type"].as_str() {
+                    Some("CommandExecution") => {
+                        let Some(id) = item["id"].as_str() else {
+                            return;
+                        };
+                        let code = item["exit_code"].as_i64();
+                        let status = item["status"].as_str().unwrap_or("");
+                        let failed =
+                            matches!(status, "failed" | "declined") || code.is_some_and(|c| c != 0);
+                        let error = failed.then(|| {
+                            let head = match code {
+                                Some(c) if c != 0 => format!("exit code {c}"),
+                                _ => status.to_string(),
+                            };
+                            with_output(&head, &result_text(&item["aggregated_output"]))
+                        });
+                        self.results.insert(id.to_string(), error);
+                    }
+                    Some("UserMessage") => {
+                        if let Some(text) = first_text(&item["content"]) {
+                            self.prompts.push((at_ms, text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Before `UserMessage` items, Codex logged a prompt this way.
+            Some("user_message") => {
+                if let Some(text) = p["message"].as_str() {
+                    self.prompts.push((at_ms, text.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A Gemini CLI message's calls. The message is written again each time a call's
+    /// status changes: the first time adds the call, the last says how it ended.
+    fn gemini_calls(&mut self, calls: &Value, at_ms: u64) {
+        let Some(calls) = calls.as_array() else {
+            return;
+        };
+        for c in calls {
+            let (Some(id), Some(name)) = (c["id"].as_str(), c["name"].as_str()) else {
+                continue;
+            };
+            let at = c["timestamp"]
+                .as_str()
+                .and_then(parse_time)
+                .unwrap_or(at_ms);
+            self.call(id.to_string(), id, name, what_of(name, &c["args"]), at);
+            let response = &c["result"][0]["functionResponse"]["response"];
+            match c["status"].as_str() {
+                Some("success") => {
+                    let error = match name {
+                        "run_shell_command" => {
+                            exit_error(response["output"].as_str().unwrap_or(""))
+                        }
+                        _ => None,
+                    };
+                    self.results.insert(id.to_string(), error);
+                }
+                Some("error" | "cancelled") => {
+                    let why = response["error"]
+                        .as_str()
+                        .or(response["output"].as_str())
+                        .map(|t| result_text(&Value::String(t.to_string())))
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| c["status"].as_str().unwrap_or("").to_string());
+                    self.results.insert(id.to_string(), Some(why));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A Gemini CLI `user` message: a prompt, or what calls gave back.
+    fn gemini_user(&mut self, content: &Value, at_ms: u64) {
+        let Some(parts) = content.as_array() else {
+            return;
+        };
+        for part in parts {
+            if let Some(r) = part.get("functionResponse") {
+                // Calls whose message never said how they ended.
+                if let Some(id) = r["id"].as_str()
+                    && !self.results.contains_key(id)
+                {
+                    let response = &r["response"];
+                    let error = match response["error"].as_str() {
+                        Some(e) => Some(result_text(&Value::String(e.to_string()))),
+                        None if r["name"] == "run_shell_command" => {
+                            exit_error(response["output"].as_str().unwrap_or(""))
+                        }
+                        None => None,
+                    };
+                    self.results.insert(id.to_string(), error);
+                }
+            }
+        }
+        if let Some(text) = parts.iter().find_map(|p| p["text"].as_str())
+            && !text.starts_with("<session_context>")
+        {
+            self.prompts.push((at_ms, text.to_string()));
+        }
+    }
+}
+
+/// The first text in a list of content parts.
+fn first_text(content: &Value) -> Option<String> {
+    content
+        .as_array()?
+        .iter()
+        .find_map(|p| p["text"].as_str())
+        .map(String::from)
+}
+
+/// A shell command's failure, from what a tool gave back: Codex's "Process exited with
+/// code N" or Gemini CLI's "Exit Code: N", other than 0.
+fn exit_error(out: &str) -> Option<String> {
+    let code = out.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("Process exited with code ")
+            .or_else(|| l.strip_prefix("Exit Code: "))
+            .and_then(|c| c.trim().parse::<i64>().ok())
+    })?;
+    if code == 0 {
+        return None;
+    }
+    // What the command printed, without the lines about how it ran. Gemini CLI puts
+    // the first printed line after "Output: ".
+    const ABOUT: [&str; 6] = [
+        "Chunk ID:",
+        "Wall time:",
+        "Process exited with code",
+        "Original token count:",
+        "Exit Code:",
+        "Process Group PGID:",
+    ];
+    let printed: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| match l.strip_prefix("Output:").map(str::trim) {
+            Some(rest) => (!rest.is_empty() && rest != "(empty)").then_some(rest),
+            None => {
+                let about =
+                    l.is_empty() || l.starts_with('<') || ABOUT.iter().any(|p| l.starts_with(p));
+                (!about).then_some(l)
+            }
+        })
+        .collect();
+    let text = result_text(&Value::String(printed.join("\n")));
+    Some(with_output(&format!("exit code {code}"), &text))
+}
+
+/// How a command ended, then what it printed, if anything, within the length an error
+/// keeps.
+fn with_output(head: &str, out: &str) -> String {
+    match out.is_empty() {
+        true => head.to_string(),
+        false => shown(format!("{head} · {out}").as_bytes(), ERROR_MAX),
+    }
+}
+
+/// The files a Codex patch writes, when a call carries one: as `apply_patch`'s input,
+/// or in a command that runs `apply_patch`.
+fn patch_files(input: &Value) -> Option<Vec<String>> {
+    let text = ["input", "cmd", "command", "patch"]
+        .iter()
+        .find_map(|k| match &input[*k] {
+            Value::String(s) => Some(s.clone()),
+            Value::Array(a) => Some(
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })?;
+    if !text.contains("*** Begin Patch") {
+        return None;
+    }
+    let mut files = Vec::new();
+    for l in text.lines() {
+        for head in [
+            "*** Add File: ",
+            "*** Update File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(f) = l.strip_prefix(head) {
+                let f = shown(f.trim().as_bytes(), WHAT_MAX);
+                if !f.is_empty() && !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+        }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
 /// The argument that says what a call did, on one line.
 fn what_of(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
@@ -355,6 +668,52 @@ fn what_of(tool: &str, input: &Value) -> String {
         },
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
+        // Codex: a command as one string, or as the words to run.
+        "exec_command" | "shell" | "shell_command" | "local_shell" => {
+            let command = match (&input["cmd"], &input["command"]) {
+                (Value::String(c), _) | (_, Value::String(c)) => c.clone(),
+                (_, Value::Array(words)) => {
+                    let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+                    // `bash -lc "…"`: the "…" is the command.
+                    match words.as_slice() {
+                        [sh, flag, c]
+                            if sh.ends_with("sh")
+                                && flag.starts_with('-')
+                                && flag.ends_with('c') =>
+                        {
+                            c.to_string()
+                        }
+                        w => w.join(" "),
+                    }
+                }
+                _ => String::new(),
+            };
+            command.trim().replace('\n', " ⏎ ")
+        }
+        // Gemini CLI.
+        "run_shell_command" => s("command").trim().replace('\n', " ⏎ "),
+        "write_file" | "replace" | "read_file" => ["file_path", "absolute_path", "path"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .unwrap_or("")
+            .to_string(),
+        "list_directory" => ["dir_path", "path"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .unwrap_or("")
+            .to_string(),
+        "glob" | "grep_search" | "search_file_content" => {
+            match ["dir_path", "path"]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .filter(|p| !p.is_empty())
+            {
+                Some(path) => format!("{} in {path}", s("pattern")),
+                None => s("pattern"),
+            }
+        }
+        "web_fetch" => s("prompt"),
+        "google_web_search" => s("query"),
         "Agent" | "Task" => s("description"),
         "Skill" => ["skill", "name", "command"]
             .iter()
@@ -407,7 +766,16 @@ fn subagent_task(log: &Path) -> Option<String> {
 fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
     let file_tool = matches!(
         tool,
-        "Edit" | "MultiEdit" | "Write" | "Read" | "NotebookEdit" | "NotebookRead"
+        "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "Read"
+            | "NotebookEdit"
+            | "NotebookRead"
+            | "write_file"
+            | "replace"
+            | "read_file"
+            | "apply_patch"
     );
     if let Some(rest) = root
         .filter(|_| file_tool)
@@ -419,6 +787,294 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
     what.to_string()
 }
 
+/// The agent CLIs that keep a log Odnu can read but name it nowhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Codex,
+    Gemini,
+}
+
+/// Which of them a process runs: by the program's name, or when the program is an
+/// interpreter (Codex's and Gemini CLI's npm launchers run under node), its script's.
+/// macOS's framework Python runs as `…/Python.app/Contents/MacOS/Python`.
+fn kind_of(argv: &[String]) -> Option<Kind> {
+    let base = |a: &String| {
+        let name = Path::new(a).file_name()?.to_str()?;
+        Some(
+            [".js", ".mjs", ".cjs", ".py"]
+                .iter()
+                .find_map(|ext| name.strip_suffix(ext))
+                .unwrap_or(name)
+                .to_string(),
+        )
+    };
+    let mut name = base(argv.first()?)?;
+    let interpreter = ["node", "bun", "deno"].contains(&name.as_str())
+        || name.to_ascii_lowercase().starts_with("python");
+    if interpreter {
+        name = argv
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .and_then(base)?;
+    }
+    match name.as_str() {
+        "codex" => Some(Kind::Codex),
+        "gemini" => Some(Kind::Gemini),
+        _ => None,
+    }
+}
+
+/// A Codex or Gemini CLI running in a terminal's process session: where it keeps its
+/// files, and the folder it works in.
+#[derive(Debug, PartialEq)]
+struct Agent {
+    kind: Kind,
+    home: PathBuf,
+    cwd: Option<String>,
+}
+
+fn agent(argv: &[String], env: &HashMap<String, String>, cwd: Option<String>) -> Option<Agent> {
+    let kind = kind_of(argv)?;
+    let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = match kind {
+        Kind::Codex => var("CODEX_HOME").or_else(|| Some(var("HOME")?.join(".codex")))?,
+        Kind::Gemini => var("GEMINI_CLI_HOME")
+            .or_else(|| var("HOME"))?
+            .join(".gemini"),
+    };
+    Some(Agent { kind, home, cwd })
+}
+
+/// The Codex and Gemini CLIs running in `leader`'s process session.
+fn session_agents(leader: u32) -> Vec<Agent> {
+    let mut agents: Vec<Agent> = Vec::new();
+    for pid in session_pids(leader) {
+        let Some(argv) = proc_argv(pid).filter(|a| kind_of(a).is_some()) else {
+            continue;
+        };
+        let Some(a) = agent(&argv, &proc_environ(pid).unwrap_or_default(), proc_cwd(pid)) else {
+            continue;
+        };
+        // Gemini CLI starts itself again as a child: one agent all the same.
+        if !agents.contains(&a) {
+            agents.push(a);
+        }
+    }
+    agents
+}
+
+/// The live processes in `leader`'s process session, the leader too.
+#[cfg(target_os = "linux")]
+fn session_pids(leader: u32) -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            proc_stat(*pid).is_some_and(|(state, session, _)| {
+                state != 'Z' && (*pid == leader || session == leader)
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn session_pids(leader: u32) -> Vec<u32> {
+    crate::procs::all()
+        .into_iter()
+        .filter(|pid| *pid == leader || crate::procs::session(*pid) == Some(leader))
+        .filter(|pid| crate::procs::info(*pid).is_some_and(|p| !p.zombie))
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn session_pids(_: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+/// A process's arguments.
+fn proc_argv(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            raw.split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::procs::argv(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The folder a process works in, when it is one that is there.
+fn proc_cwd(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.display().to_string());
+    #[cfg(target_os = "macos")]
+    let cwd = crate::procs::cwd(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let cwd: Option<String> = {
+        let _ = pid;
+        None
+    };
+    cwd.filter(|c| c.starts_with('/') && Path::new(c).is_dir())
+}
+
+/// Two names for one folder: the same text, or the same folder once links are followed
+/// (macOS's `/tmp` is `/private/tmp`).
+fn same_folder(a: &str, b: &str) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
+}
+
+/// How long before the turn before ended a log may have been written and still count:
+/// clocks and flushes are not exact.
+const FIND_SLACK_MS: u64 = 2000;
+const DAY_MS: u64 = 86_400_000;
+
+/// Codex's rollouts written since `since_ms`, in the day folders they can be in up to
+/// `to_ms`: a day either side, since Codex names them by its own clock and zone.
+fn codex_logs(home: &Path, since_ms: u64, to_ms: u64) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut day = since_ms.saturating_sub(DAY_MS) / DAY_MS;
+    while day <= to_ms / DAY_MS + 1 {
+        let (y, m, d) = civil(day);
+        let dir = home
+            .join("sessions")
+            .join(format!("{y:04}"))
+            .join(format!("{m:02}"))
+            .join(format!("{d:02}"));
+        out.extend(written_since(&dir, "rollout-", since_ms));
+        day += 1;
+    }
+    out
+}
+
+/// Gemini CLI's chats written since `since_ms`, in the project for `cwd` when it is
+/// known.
+fn gemini_logs(home: &Path, cwd: Option<&str>, since_ms: u64) -> Vec<PathBuf> {
+    let Ok(projects) = std::fs::read_dir(home.join("tmp")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in projects.flatten() {
+        let dir = p.path();
+        if let Some(cwd) = cwd {
+            let root = std::fs::read_to_string(dir.join(".project_root")).unwrap_or_default();
+            if !same_folder(root.trim(), cwd) {
+                continue;
+            }
+        }
+        out.extend(written_since(&dir.join("chats"), "session-", since_ms));
+    }
+    out
+}
+
+/// The `.jsonl` files in `dir` named `<prefix>…` and changed since `since_ms`.
+fn written_since(dir: &Path, prefix: &str, since_ms: u64) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(prefix) && name.ends_with(".jsonl")
+        })
+        .filter(|e| {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_millis() as u64 >= since_ms)
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The year, month and day of a day counted from 1970-01-01 (Howard Hinnant's
+/// algorithm, the other way from `parse_time`).
+fn civil(day: u64) -> (i64, u32, u32) {
+    let z = day as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// The prompt a turn was typed with and the one its agent logged are the same: equal
+/// but for spacing, or the agent's ending with what Odnu kept of a long one, which
+/// starts with `…` where it was cut.
+fn same_prompt(typed: &str, logged: &str) -> bool {
+    let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (typed, logged) = (squeeze(typed), squeeze(logged));
+    if typed.is_empty() {
+        return false;
+    }
+    typed == logged
+        || typed
+            .strip_prefix('…')
+            .map(str::trim)
+            .is_some_and(|end| !end.is_empty() && logged.ends_with(end))
+}
+
+/// Of the logs written during a turn, each with the prompts it took then: the one that
+/// took the turn's prompt, closest to the turn's start if several did. If none did and
+/// the terminal's agent has no log yet, the only one that took a prompt at all. None
+/// leaves the terminal on the log it had.
+fn pick(
+    written: &[(PathBuf, Vec<(u64, String)>)],
+    input: &str,
+    start_ms: u64,
+    current: Option<&Path>,
+) -> Option<PathBuf> {
+    let matched = written
+        .iter()
+        .filter_map(|(path, prompts)| {
+            let at = prompts
+                .iter()
+                .filter(|(_, text)| same_prompt(input, text))
+                .map(|(at, _)| at.abs_diff(start_ms))
+                .min()?;
+            Some((at, path))
+        })
+        .min_by_key(|(gap, _)| *gap);
+    if let Some((_, path)) = matched {
+        return Some(path.clone());
+    }
+    if current.is_some() {
+        return None;
+    }
+    let mut prompted = written.iter().filter(|(_, prompts)| !prompts.is_empty());
+    match (prompted.next(), prompted.next()) {
+        (Some((path, _)), None) => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// Logs read so far, so a turn reads only what was added since the turn before.
 #[derive(Default)]
 pub struct Logs {
@@ -426,6 +1082,52 @@ pub struct Logs {
 }
 
 impl Logs {
+    /// The log of a Codex or Gemini CLI in `leader`'s process session, for a turn
+    /// that started at `start_ms` and ended at `to_ms`, the turn before it having ended
+    /// at `from_ms`, typed as `input`. `current` is the log its turns came from so far.
+    /// None when no such agent runs there or no log can be told for the turn; the
+    /// terminal keeps its log then.
+    pub fn find_other(
+        &mut self,
+        leader: u32,
+        (from_ms, start_ms, to_ms): (u64, u64, u64),
+        input: &str,
+        current: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if leader == 0 {
+            return None;
+        }
+        let since = from_ms.saturating_sub(FIND_SLACK_MS);
+        let mut written: Vec<(PathBuf, Vec<(u64, String)>)> = Vec::new();
+        for a in session_agents(leader) {
+            let paths = match a.kind {
+                Kind::Codex => codex_logs(&a.home, since, to_ms),
+                Kind::Gemini => gemini_logs(&a.home, a.cwd.as_deref(), since),
+            };
+            for path in paths {
+                if written.iter().any(|(p, _)| *p == path) {
+                    continue;
+                }
+                let file = self.files.entry(path.clone()).or_default();
+                file.refresh(&path);
+                // A Codex thread in another folder belongs to another terminal.
+                if let (Some(theirs), Some(ours)) = (&file.cwd, &a.cwd)
+                    && !same_folder(theirs, ours)
+                {
+                    continue;
+                }
+                let prompts = file
+                    .prompts
+                    .iter()
+                    .filter(|(at, _)| *at >= since && *at <= to_ms)
+                    .cloned()
+                    .collect();
+                written.push((path, prompts));
+            }
+        }
+        pick(&written, input, start_ms, current)
+    }
+
     /// The calls made after `from_ms` and up to `to_ms`, in a session's log and its
     /// subagents' logs, in order. Calls before `start_ms` (the turn's start) are
     /// marked as made between turns, and file paths inside `root` are shown relative
@@ -842,5 +1544,461 @@ mod tests {
         // A session id is a file name, never a path.
         session(me, "../../etc/passwd", &live);
         assert_eq!(find_in(&d, me), None);
+    }
+
+    fn codex(ms: u64, payload: Value, kind: &str) -> Value {
+        json!({"timestamp": at(ms), "type": kind, "payload": payload})
+    }
+
+    fn codex_call(ms: u64, id: &str, cmd: &str) -> Value {
+        let args = json!({ "cmd": cmd }).to_string();
+        codex(
+            ms,
+            json!({"type": "function_call", "name": "exec_command", "arguments": args, "call_id": id}),
+            "response_item",
+        )
+    }
+
+    fn codex_ended(ms: u64, id: &str, code: i64, out: &str) -> Value {
+        let status = if code == 0 { "completed" } else { "failed" };
+        codex(
+            ms,
+            json!({"type": "item_completed", "item": {"type": "CommandExecution", "id": id,
+                   "status": status, "exit_code": code, "aggregated_output": out}}),
+            "event_msg",
+        )
+    }
+
+    /// The calls a turn shows: `✗ tool what` for one that failed.
+    fn shown_calls(calls: &[RanInfo]) -> Vec<String> {
+        calls
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}{} {}",
+                    if c.ok == Some(false) { "✗ " } else { "" },
+                    c.tool,
+                    c.what
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_codex_rollout_gives_calls_results_prompts_and_its_folder() {
+        let d = dir();
+        let root = d.join("repo");
+        let log = d.join("rollout-2026-11-29T19-48-00-thread.jsonl");
+        let patch = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** Add File: notes.md\n+hi\n*** End Patch\n";
+        append(
+            &log,
+            &[
+                codex(
+                    0,
+                    json!({"id": "thread", "cwd": root.display().to_string()}),
+                    "session_meta",
+                ),
+                codex(
+                    1000,
+                    json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "fix the build"}]}}),
+                    "event_msg",
+                ),
+                // Codex's own context, sent as user messages, isn't a prompt.
+                codex(
+                    1001,
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>…"}]}),
+                    "response_item",
+                ),
+                codex_call(1100, "c1", "cargo build"),
+                codex_ended(1200, "c1", 101, "error[E0425]: cannot find value\n"),
+                // The output that follows says the same, and doesn't undo it.
+                codex(
+                    1201,
+                    json!({"type": "function_call_output", "call_id": "c1", "output": "Process exited with code 101\nOutput:\nerror"}),
+                    "response_item",
+                ),
+                codex(
+                    1300,
+                    json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch, "call_id": "c2"}),
+                    "response_item",
+                ),
+                codex(
+                    1301,
+                    json!({"type": "custom_tool_call_output", "call_id": "c2", "output": "Success."}),
+                    "response_item",
+                ),
+                // A patch through the shell, and a command as words.
+                codex_call(1400, "c3", &format!("apply_patch <<'EOF'\n{patch}EOF")),
+                codex(
+                    1500,
+                    json!({"type": "local_shell_call", "call_id": "c4", "action": {"type": "exec", "command": ["bash", "-lc", "ls -a"]}}),
+                    "response_item",
+                ),
+                // A command with no `item_completed`: its output says how it ended.
+                codex_call(1600, "c5", "false"),
+                codex(
+                    1601,
+                    json!({"type": "function_call_output", "call_id": "c5", "output": "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}),
+                    "response_item",
+                ),
+                codex(
+                    1700,
+                    json!({"type": "user_message", "message": "and test it"}),
+                    "event_msg",
+                ),
+            ],
+        );
+        let mut logs = Logs::default();
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            [
+                "✗ exec_command cargo build",
+                "apply_patch src/main.rs",
+                "apply_patch notes.md",
+                "apply_patch src/main.rs",
+                "apply_patch notes.md",
+                "shell ls -a",
+                "✗ exec_command false",
+            ]
+        );
+        assert_eq!(
+            calls[0].error.as_deref(),
+            Some("exit code 101 · error[E0425]: cannot find value")
+        );
+        assert_eq!(calls[6].error.as_deref(), Some("exit code 1"));
+        assert_eq!(calls[1].ok, Some(true));
+        let file = &logs.files[&log];
+        assert_eq!(file.cwd.as_deref(), Some(root.to_str().unwrap()));
+        assert_eq!(
+            file.prompts,
+            [
+                (T0 + 1000, "fix the build".to_string()),
+                (T0 + 1700, "and test it".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gemini_chat_gives_each_call_once_with_how_it_ended() {
+        let d = dir();
+        let root = d.join("repo");
+        let log = d.join("session-2026-11-29T19-48-abcd1234.jsonl");
+        let tool = |ms: u64,
+                    id: &str,
+                    name: &str,
+                    args: Value,
+                    status: &str,
+                    output: Option<&str>| {
+            let mut c = json!({"id": id, "name": name, "args": args, "status": status, "timestamp": at(ms)});
+            if let Some(o) = output {
+                c["result"] = json!([{"functionResponse": {"id": id, "name": name, "response": {"output": o}}}]);
+            }
+            json!({"id": format!("m-{id}"), "timestamp": at(ms), "type": "gemini", "content": "", "toolCalls": [c]})
+        };
+        let file = root.join("notes.txt").display().to_string();
+        append(
+            &log,
+            &[
+                json!({"sessionId": "s1", "projectHash": "h", "startTime": at(0), "kind": "main"}),
+                json!({"id": "u0", "timestamp": at(500), "type": "user", "content": [{"text": "<session_context>\nset up\n</session_context>"}]}),
+                json!({"id": "u1", "timestamp": at(1000), "type": "user", "content": [{"text": "write the notes"}]}),
+                tool(
+                    1100,
+                    "g1",
+                    "run_shell_command",
+                    json!({"command": "echo hi"}),
+                    "scheduled",
+                    None,
+                ),
+                tool(
+                    1150,
+                    "g1",
+                    "run_shell_command",
+                    json!({"command": "echo hi"}),
+                    "success",
+                    Some(
+                        "<untrusted_context>\nOutput: hi\nProcess Group PGID: 7\n</untrusted_context>",
+                    ),
+                ),
+                tool(
+                    1200,
+                    "g2",
+                    "write_file",
+                    json!({"file_path": file, "content": "x"}),
+                    "scheduled",
+                    None,
+                ),
+                tool(
+                    1250,
+                    "g2",
+                    "write_file",
+                    json!({"file_path": file, "content": "x"}),
+                    "success",
+                    Some("Successfully wrote"),
+                ),
+                tool(
+                    1300,
+                    "g3",
+                    "run_shell_command",
+                    json!({"command": "exit 3"}),
+                    "scheduled",
+                    None,
+                ),
+                tool(
+                    1350,
+                    "g3",
+                    "run_shell_command",
+                    json!({"command": "exit 3"}),
+                    "success",
+                    Some(
+                        "<untrusted_context>\nOutput: (empty)\nExit Code: 3\nProcess Group PGID: 8\n</untrusted_context>",
+                    ),
+                ),
+                tool(
+                    1400,
+                    "g4",
+                    "replace",
+                    json!({"file_path": file}),
+                    "error",
+                    None,
+                ),
+                json!({"$set": {"lastUpdated": at(1400)}}),
+                // A call its message never ended: what came back says.
+                tool(
+                    1500,
+                    "g5",
+                    "read_file",
+                    json!({"file_path": "missing.txt"}),
+                    "scheduled",
+                    None,
+                ),
+                json!({"id": "u2", "timestamp": at(1550), "type": "user", "content": [{"functionResponse": {"id": "g5", "name": "read_file", "response": {"error": "File not found: missing.txt"}}}]}),
+            ],
+        );
+        let mut logs = Logs::default();
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            [
+                "run_shell_command echo hi",
+                "write_file notes.txt",
+                "✗ run_shell_command exit 3",
+                "✗ replace notes.txt",
+                "✗ read_file missing.txt",
+            ]
+        );
+        assert_eq!(calls[0].at_ms, T0 + 1100, "when it was first written");
+        assert_eq!(calls[2].error.as_deref(), Some("exit code 3"));
+        assert_eq!(calls[3].error.as_deref(), Some("error"));
+        assert_eq!(
+            calls[4].error.as_deref(),
+            Some("File not found: missing.txt")
+        );
+        assert_eq!(
+            logs.files[&log].prompts,
+            [(T0 + 1000, "write the notes".to_string())]
+        );
+    }
+
+    #[test]
+    fn codex_and_gemini_are_told_by_their_program_or_their_script() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (a, kind) in [
+            (
+                &["/usr/lib/node_modules/@openai/codex/vendor/bin/codex"][..],
+                Some(Kind::Codex),
+            ),
+            (
+                &["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"],
+                Some(Kind::Codex),
+            ),
+            (
+                &["node", "/home/me/.npm-global/bin/gemini"],
+                Some(Kind::Gemini),
+            ),
+            (
+                &[
+                    "/usr/bin/node",
+                    "--max-old-space-size=4011",
+                    "/usr/bin/gemini",
+                ],
+                Some(Kind::Gemini),
+            ),
+            (&["python3", "/tmp/stand-in/codex"], Some(Kind::Codex)),
+            // Python on macOS, as it runs a script.
+            (
+                &[
+                    "/opt/homebrew/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                    "/tmp/stand-in/gemini",
+                ],
+                Some(Kind::Gemini),
+            ),
+            // A file named after one, opened by something else, is not the agent.
+            (&["vim", "gemini"], None),
+            (&["/bin/codex-helper"], None),
+            (&["node", "server.js"], None),
+            (&[], None),
+        ] {
+            assert_eq!(kind_of(&argv(a)), kind, "{a:?}");
+        }
+        let env: HashMap<String, String> = [("HOME", "/home/me"), ("CODEX_HOME", "")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let a = agent(&argv(&["codex"]), &env, Some("/w".into())).unwrap();
+        assert_eq!(a.home, Path::new("/home/me/.codex"));
+        let a = agent(&argv(&["gemini"]), &env, None).unwrap();
+        assert_eq!(a.home, Path::new("/home/me/.gemini"));
+        let mut env = env;
+        env.insert("CODEX_HOME".into(), "/codex".into());
+        env.insert("GEMINI_CLI_HOME".into(), "/g".into());
+        assert_eq!(
+            agent(&argv(&["codex"]), &env, None).unwrap().home,
+            Path::new("/codex")
+        );
+        assert_eq!(
+            agent(&argv(&["gemini"]), &env, None).unwrap().home,
+            Path::new("/g/.gemini")
+        );
+    }
+
+    #[test]
+    fn a_turn_finds_the_log_that_took_its_prompt() {
+        let p = |s: &str| PathBuf::from(s);
+        let log = |path: &str, prompts: &[(u64, &str)]| {
+            (
+                p(path),
+                prompts
+                    .iter()
+                    .map(|(at, t)| (*at, t.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let written = [
+            log("a", &[(1000, "fix the build")]),
+            log("b", &[(1100, "write the docs")]),
+            log("c", &[]),
+        ];
+        assert_eq!(
+            pick(&written, "write  the docs\n", 1000, None),
+            Some(p("b"))
+        );
+        assert_eq!(
+            pick(&written, "fix the build", 1000, Some(&p("b"))),
+            Some(p("a"))
+        );
+        // The same prompt twice: the one nearer the turn's start.
+        let twice = [log("a", &[(900, "go")]), log("b", &[(5000, "go")])];
+        assert_eq!(pick(&twice, "go", 4800, None), Some(p("b")));
+        // What Odnu kept of a long prompt: its end.
+        let long = [log("a", &[(1000, "a long preamble, then: ship it")])];
+        assert_eq!(pick(&long, "…then: ship it", 1000, None), Some(p("a")));
+        // No prompt matches: the only log that took one, unless the terminal has a log.
+        assert_eq!(
+            pick(&written[..1], "something else", 1000, None),
+            Some(p("a"))
+        );
+        assert_eq!(
+            pick(&written[..1], "something else", 1000, Some(&p("z"))),
+            None
+        );
+        assert_eq!(pick(&written, "something else", 1000, None), None);
+        assert_eq!(pick(&[], "fix the build", 1000, None), None);
+        assert!(!same_prompt("", "anything"));
+        assert!(!same_prompt("…", "anything"));
+    }
+
+    #[test]
+    fn codex_rollouts_are_looked_for_in_the_days_around_the_turn() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(T0 / DAY_MS), (2026, 11, 29));
+        assert_eq!(
+            civil(parse_time("2024-02-29T12:00:00Z").unwrap() / DAY_MS),
+            (2024, 2, 29)
+        );
+        assert_eq!(
+            civil(parse_time("2027-01-01T00:00:00Z").unwrap() / DAY_MS),
+            (2027, 1, 1)
+        );
+        let d = dir();
+        let day = |name: &str| d.join("sessions").join(name);
+        for (folder, file) in [
+            ("2026/11/28", "rollout-2026-11-28T23-59-00-a.jsonl"),
+            ("2026/11/29", "rollout-2026-11-29T19-48-00-b.jsonl"),
+            ("2026/11/29", "notes.jsonl"),
+            ("2026/11/26", "rollout-2026-11-26T10-00-00-c.jsonl"),
+        ] {
+            std::fs::create_dir_all(day(folder)).unwrap();
+            std::fs::write(day(folder).join(file), "{}\n").unwrap();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Written now, so all are new enough: the days either side of the turn count,
+        // a day further off doesn't, and only rollouts do.
+        let found = codex_logs(&d, T0.min(now - 60_000), T0);
+        assert_eq!(
+            found,
+            [
+                day("2026/11/28").join("rollout-2026-11-28T23-59-00-a.jsonl"),
+                day("2026/11/29").join("rollout-2026-11-29T19-48-00-b.jsonl"),
+            ]
+        );
+        // None written since the turn before ended.
+        assert!(codex_logs(&d, now + 60_000, now + 60_000).is_empty() || T0 > now);
+    }
+
+    #[test]
+    fn gemini_chats_are_looked_for_in_the_project_of_the_agents_folder() {
+        let d = dir();
+        for (project, root) in [("app", "/work/app"), ("other", "/work/other")] {
+            let chats = d.join("tmp").join(project).join("chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            std::fs::write(d.join("tmp").join(project).join(".project_root"), root).unwrap();
+            std::fs::write(chats.join("session-2026-11-29T19-48-x.jsonl"), "{}\n").unwrap();
+        }
+        let found = gemini_logs(&d, Some("/work/app"), 0);
+        assert_eq!(
+            found,
+            [d.join("tmp/app/chats/session-2026-11-29T19-48-x.jsonl")]
+        );
+        assert_eq!(gemini_logs(&d, None, 0).len(), 2);
+        assert!(gemini_logs(&d, Some("/elsewhere"), 0).is_empty());
+        // A folder by another name, through a link, is the same folder.
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_folder(link.to_str().unwrap(), real.to_str().unwrap()));
+        assert!(!same_folder(link.to_str().unwrap(), d.to_str().unwrap()));
+        assert!(!same_folder("/no/such/folder", "/no/such/other"));
+        assert!(same_folder("/no/such/folder", "/no/such/folder"));
+    }
+
+    #[test]
+    fn a_failed_command_says_its_exit_code_and_what_it_printed() {
+        assert_eq!(
+            exit_error("Process exited with code 0\nOutput:\nfine"),
+            None
+        );
+        assert_eq!(
+            exit_error(
+                "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nno such file\n"
+            ),
+            Some("exit code 2 · no such file".to_string())
+        );
+        assert_eq!(
+            exit_error("<untrusted_context>\nOutput: (empty)\nExit Code: 1\n</untrusted_context>"),
+            Some("exit code 1".to_string())
+        );
+        assert_eq!(
+            exit_error(
+                "<untrusted_context>\nOutput: boom\nand more\nExit Code: 2\nProcess Group PGID: 9\n</untrusted_context>"
+            ),
+            Some("exit code 2 · boom · and more".to_string())
+        );
+        assert_eq!(exit_error("no code here"), None);
     }
 }

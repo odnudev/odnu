@@ -318,7 +318,7 @@ TurnInfo:
 | `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, `quiet` for an inferred turn, or `stopped`: the server stopped during it) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |
-| `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files), and `by[]`: the agents, by terminal name, whose edit calls (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) wrote the file while the turn was open, this turn's own and others' in the same checkout. `by` is absent when no call wrote the file or no session log could be read |
+| `files[]` | `path, status` (A/M/D/T), `added?, removed?` (absent for binary files), and `by[]`: the agents, by terminal name, whose edit calls (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI's `write_file` and `replace`; Codex's `apply_patch`, one call per file) wrote the file while the turn was open, this turn's own and others' in the same checkout. `by` is absent when no call wrote the file or no session log could be read |
 | `added`, `removed` | line totals |
 | `skipped[]` | untracked files over 5 MB that were left out |
 | `overlaps[]` | other terminals' turns that overlapped in time in the same checkout |
@@ -338,7 +338,7 @@ RanInfo:
 
 | field | meaning |
 |---|---|
-| `tool` | `Bash`, `Edit`, `Write`, `Read`, `Grep`, `Glob`, `Agent`, `WebFetch`, an MCP tool's name... |
+| `tool` | the agent's own name for it: `Bash`, `Edit`, `Write`, `Read`, `Grep`, `Glob`, `Agent`, `WebFetch`, an MCP tool's name... for Claude Code; `exec_command`, `apply_patch` (one call per file the patch writes), `shell`... for Codex; `run_shell_command`, `write_file`, `replace`, `read_file`... for Gemini CLI |
 | `what` | what it was given, on one line, at most 1,000 characters: the command (a newline shown as `⏎`), the file (relative to the repository when inside it), the pattern, the URL, a subagent's task |
 | `at_ms` | when the agent made the call, by the log's clock |
 | `ok` | `true` or `false`; absent when the log has no result for it (interrupted, or still running when the turn ended) |
@@ -352,9 +352,18 @@ and while it runs, `<config>/sessions/<pid>.json` names the session of that proc
 the session of the terminal's program, or of a process it started, and reads
 `<config>/projects/<folder>/<session>.jsonl` and its subagents' logs. A turn's calls
 are read when it ends, and again 2 s later, since Claude Code writes its log a moment
-after the fact. A turn event (`turns`) follows when they change. The log's format is
-Claude Code's own and undocumented: if it changes, `ran` is empty and nothing else is
-affected.
+after the fact. A turn event (`turns`) follows when they change.
+
+Codex and Gemini CLI name their logs nowhere a terminal could look. When a turn ends,
+the server looks for a Codex or Gemini CLI process in the terminal's process session,
+and among the logs that agent wrote while the turn ran (Codex's
+`$CODEX_HOME/sessions/<day>/rollout-*.jsonl` for the folder it works in, Gemini CLI's
+`<home>/.gemini/tmp/<project>/chats/*.jsonl` for its project) takes the one that took
+the turn's prompt, the same but for spacing. With none, it keeps the log the
+terminal's turns came from so far, or takes the only log that took a prompt at all.
+
+Each log's format is its agent's own and undocumented: if one changes, `ran` is empty
+for that agent's turns and nothing else is affected.
 
 TermaxaInfo:
 

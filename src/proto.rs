@@ -688,14 +688,16 @@ impl RanInfo {
     /// during the turn.
     pub fn line(&self) -> String {
         let verb = match self.tool.as_str() {
-            "Bash" => "$",
-            "Edit" | "MultiEdit" | "NotebookEdit" => "edit",
-            "Write" => "write",
-            "Read" | "NotebookRead" => "read",
-            "Grep" => "grep",
-            "Glob" => "glob",
-            "WebFetch" => "fetch",
-            "WebSearch" => "search",
+            t if is_command(t) => "$",
+            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" => "edit",
+            "Write" | "write_file" => "write",
+            "apply_patch" => "patch",
+            "Read" | "NotebookRead" | "read_file" | "read_many_files" => "read",
+            "list_directory" => "ls",
+            "Grep" | "grep_search" | "search_file_content" => "grep",
+            "Glob" | "glob" => "glob",
+            "WebFetch" | "web_fetch" => "fetch",
+            "WebSearch" | "google_web_search" | "web_search" => "search",
             "Agent" | "Task" => "agent",
             other => other,
         };
@@ -719,14 +721,32 @@ impl RanInfo {
     }
 }
 
+/// A tool that runs a shell command: Claude Code's, Codex's and Gemini CLI's.
+fn is_command(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Bash" | "exec_command" | "shell" | "shell_command" | "local_shell" | "run_shell_command"
+    )
+}
+
 /// Counts for a list row: "3 commands · 2 edits · 5 reads · 1 other · 1 failed".
 pub fn ran_summary(ran: &[RanInfo]) -> String {
     let (mut commands, mut edits, mut reads, mut other, mut failed) = (0, 0, 0, 0, 0);
     for r in ran {
         match r.tool.as_str() {
-            "Bash" => commands += 1,
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => edits += 1,
-            "Read" | "NotebookRead" | "Grep" | "Glob" => reads += 1,
+            t if is_command(t) => commands += 1,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "write_file" | "replace"
+            | "apply_patch" => edits += 1,
+            "Read"
+            | "NotebookRead"
+            | "Grep"
+            | "Glob"
+            | "read_file"
+            | "read_many_files"
+            | "list_directory"
+            | "glob"
+            | "grep_search"
+            | "search_file_content" => reads += 1,
             _ => other += 1,
         }
         if r.ok == Some(false) {
