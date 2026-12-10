@@ -314,9 +314,37 @@ codex t2 works in a worktree of its own: /home/me/code/app.worktrees/docs, on th
   names the agents already working in that checkout (Claude Code, Codex, Gemini CLI
   and other agents it knows by name, and any program that reports its status; a
   shell or a dev server doesn't count).
-- **It stays when its terminal goes.** `odnu rm` says where it is and how to remove
-  it: `git -C PATH worktree remove .`, which refuses while anything in it isn't
-  committed. Its branch stays too, to merge or delete.
+
+`odnu merge` brings an agent's work back as one commit on your branch:
+
+```console
+~/code/app$ odnu merge claude
+What t1 left uncommitted is committed on odnu/claude first.
+odnu/claude merged into main as 4d5e6f7: 3 files.
+Its worktree and branch stay while it works on; odnu rm t1 removes them, once merged.
+```
+
+- **One commit, on the branch you started it from.** What the agent did on its
+  branch since the last merge is squashed into one new commit on the branch checked
+  out where you ran `odnu run`. What it left uncommitted is committed on its branch
+  first. The message is the first prompt since the last merge, then where it came
+  from and, for more than one turn, each one's prompt; `-m` gives your own. Commits
+  are signed when yours are (`commit.gpgsign`), and git hooks don't run.
+- **Again later, only what is new.** The agent can work on, and the next merge brings
+  what came after the last one. What you changed in the meantime in its earlier work
+  doesn't conflict with it, unless its new work changes the same lines.
+- **Nothing changes unless it merges cleanly.** A conflict names the files, to merge
+  yourself. What you have uncommitted in your checkout stays, unless the commit
+  changes the same files, and then nothing moves. With a git older than 2.38 the
+  squash is done in your checkout itself, so there it needs nothing uncommitted.
+- **Between turns.** It is refused while the agent's turn is open: merge once it
+  ends. The reviewer's worktree holds copies of other agents' turns, so it has
+  nothing to merge.
+- **It goes with its terminal, once merged.** `odnu rm` removes the worktree and its
+  branch when nothing in them would be lost: nothing uncommitted, and its work
+  merged, by `odnu merge` or by hand. Otherwise both stay, and `odnu rm` says why and
+  how to remove it: `git -C PATH worktree remove .`, which refuses while anything in
+  it isn't committed. So does one that another terminal is in.
 
 ### Agents that report nothing
 
@@ -1008,10 +1036,16 @@ publishes. What they check:
   works there. An agent started by name in a checkout where another works hears of
   it; one in a worktree, a shell and `sh -c` don't count. Outside a repository, or
   with a folder of that name that isn't a worktree, it is refused. The worktree is
-  kept through a server restart and shown in its pane's title, and `odnu rm` leaves
-  it and says how to remove it. Unit tests cover the names, starting in the same
-  folder inside it, finding one again, git hooks not running, and which programs
-  count as agents.
+  kept through a server restart and shown in its pane's title. `odnu merge` squashes
+  what it committed and what it left uncommitted into the branch it came from as one
+  commit, and refuses a second time with nothing new, the reviewer, and a terminal
+  with no worktree. `odnu rm` then removes the worktree and its branch, and keeps one
+  holding work not committed. Unit tests cover the names, starting in the same folder
+  inside it, finding one again, git hooks not running, which programs count as
+  agents, a merge's message, a second merge bringing only what is new, a conflict or
+  a change in the way leaving everything as it was, a checkout or worktree at no
+  branch, the squash done in the checkout for a git older than 2.38, signing, and
+  which worktrees go.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -1284,8 +1318,9 @@ repository, and Codex or Gemini CLI with a real model.
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). A review the review command hasn't finished when the
   server stops is lost: ask again with `odnu ask`.
-- **Worktrees:** Odnu makes them and leaves them: merging an agent's branch, and
-  removing its worktree, are yours. `odnu wrap` doesn't make one.
+- **Worktrees:** `odnu merge` only squashes: a merge commit or a rebase is yours to
+  make, and so is a conflict to resolve. The TUI has no key for it yet, and
+  `odnu wrap` doesn't make a worktree.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
   typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
   holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's
@@ -1306,7 +1341,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
-| `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository, or found again |
+| `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository or found again, merged back as one commit, removed once merged |
 | `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
