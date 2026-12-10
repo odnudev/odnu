@@ -819,6 +819,12 @@ $ odnu send box:t1 "and the tests"
   starts one there, `odnu --machine box` opens the TUI on box's terminals.
 - **`odnu machines`** checks them: each one's Odnu version and how many terminals it
   has, or why it didn't answer.
+- **The TUI shows them all.** `odnu ui` lists every machine's terminals after this
+  machine's, each marked with its machine. Picking one shows it, what you type goes to
+  it, and Ctrl-b c starts a shell on the machine of the terminal you're on. The board
+  and the review queue have every machine's too. A machine that goes away takes its
+  terminals out of the list, says so, and is tried again: after 15 seconds, then less
+  and less often, at most every 5 minutes.
 
 The command must not ask for anything, so with ssh use a key (`BatchMode` makes ssh
 fail instead of asking for a password). The other machine needs Odnu, and if ssh
@@ -1082,7 +1088,10 @@ publishes. What they check:
   branch, the squash done in the checkout for a git older than 2.38, signing, and
   which worktrees go.
 - **Other machines:** a second server stands in for another machine, reached through
-  a command. `odnu ls --all` lists its terminals after this machine's, as `NAME:ID`,
+  a command. The TUI lists its terminals after this machine's, each marked with its
+  machine; one picked from there shows in the pane as `NAME:ID`, takes what is typed,
+  and Ctrl-b c there starts a shell on that machine; when its server stops, its
+  terminals leave the list and the TUI says so. `odnu ls --all` lists its terminals after this machine's, as `NAME:ID`,
   and says why a machine whose command fails didn't answer; `NAME:ID` and `--machine`
   reach a terminal there, start one and read it; `odnu machines` gives each one's
   version and terminals; a machine not in the config, and two servers named at once,
@@ -1348,9 +1357,9 @@ repository, and Codex or Gemini CLI with a real model.
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there.
-- **Remote:** `odnu ls --all` lists every machine's terminals, but the TUI shows one
-  machine's at a time (`--machine`). Each machine's turns are reviewed on that
-  machine: `odnu --machine box review`.
+- **Remote:** other machines are reached by the CLI and the TUI, not by the server:
+  `odnu events`, services and `odnu turns` see one machine's terminals (`--machine`
+  for another's).
 - **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
   in a tmux window rather than a terminal app.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
@@ -1390,6 +1399,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
+| `src/tui/far.rs` | The other machines in the TUI: a connection to each, their ids named `NAME:ID` |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
