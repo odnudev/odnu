@@ -62,9 +62,14 @@ and undo work, not to prove what happened.
   secrets in ignored files.
 - **Notes.** What reviews find is saved with the turn in the ledger, as its prompt
   and the commands it ran are: a reviewer that quotes a secret keeps it there too.
-- **Screens.** A server that stops and leaves its terminals running writes each
-  terminal's screen, and anything typed but not yet sent, to files only you can read
-  in its runtime folder. The next server reads them and deletes them.
+- **Screens.** While a program runs under a holder, the server writes its terminal's
+  screen and scrollback down, two seconds after its output stops and every 30 seconds
+  while it keeps going, to a file only you can read in its runtime folder, so the next
+  server shows it if this one crashes. A server that stops and leaves its terminals
+  running writes each screen, and anything typed but not yet sent, there too. The
+  next server reads them and deletes them, and a terminal's file goes when its
+  program ends. On Linux the runtime folder is usually `$XDG_RUNTIME_DIR`, kept in
+  memory; elsewhere it is a folder under the system's temporary folder.
 - **The layout.** Each terminal's name, folder and command are kept in a file only you
   can read in Odnu's state folder (`~/.local/state/odnu`), so terminals come back after
   a reboot. With `restore_env = "saved"`, that file holds each terminal's environment

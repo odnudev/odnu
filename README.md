@@ -829,8 +829,9 @@ publishes. What they check:
   colours included, and still take input. A program printing all along loses not one
   line, and one that prints far more than a terminal holds unread never blocks while
   no server reads it. A program that ends while no server is there is reported with
-  its exit code by the next. A crashed server (`kill -9`) loses no terminal either.
-  An agent's open turn stays open across the restart and ends with every file and
+  its exit code by the next. A crashed server (`kill -9`) loses no terminal either,
+  and the next shows each screen with its scrollback as the crashed one last wrote it
+  down. An agent's open turn stays open across the restart and ends with every file and
   every call it made, before the restart and after. An agent run through
   `odnu wrap` comes back to the next server with its turn, after a stop and after a
   crash, and lets go after `--kill`. The TUI waits for the next server and comes back
@@ -1257,9 +1258,10 @@ repository, and Codex or Gemini CLI with a real model.
 ## Not yet
 
 - **Persistence:** terminals survive a server restart, an upgrade and a crash, and
-  come back stopped after a reboot. After a crash, a terminal's earlier screen and
-  scrollback are gone: its program draws its screen again. A holder whose program
-  ended waits for a server to hear it.
+  come back stopped after a reboot. A crash loses what a terminal printed after its
+  screen was last written down: two seconds after its output stops, or every 30
+  seconds while it keeps going. Its program is asked to draw its screen again. A
+  holder whose program ended waits for a server to hear it.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
   and with Codex 0.175.0 and Gemini CLI 0.73.0 against a stand-in model (above). What
   a Codex turn ran hasn't been read with a real model, whose patches the stand-in
