@@ -1195,6 +1195,10 @@ publishes. What they check:
   off. Unit tests cover the names a machine can have, `NAME:ID`, and machines asked
   at once: one that answers, one whose command fails (its last words are why), one
   whose server refuses, and one too slow.
+- **The one-line install:** CI runs `install.sh` on Linux and on macOS, once for a
+  pinned release and once for the latest, read from standard input as `curl … | sh`
+  reads it, and checks that the `odnu` it installs runs; `shellcheck` checks the
+  script too.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -1510,9 +1514,12 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/far.rs` | The other machines, followed by the TUI, `odnu events --all` and notifications: a connection to each, their ids named `NAME:ID` |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
+| `scripts/demo/` | The session on odnu.dev: a small project and a stand-in agent whose second turn breaks it, run by `session.sh` |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
-| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories |
+| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, published from `site/` |
+| `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
+| `site/` | odnu.dev, one page, served with `install.sh` beside it by GitHub Pages |
 | `RELEASING.md` | How a release is cut, checked and published |
 
 ## License

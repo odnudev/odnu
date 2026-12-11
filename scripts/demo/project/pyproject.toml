@@ -1,0 +1,10 @@
+[project]
+name = "tasks"
+version = "0.1.0"
+description = "A small to-do list for the terminal"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+addopts = "-q --tb=no -rN"
+console_output_style = "classic"

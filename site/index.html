@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Odnu: undo for every agent turn</title>
+<meta name="description" content="Odnu runs Claude Code, Codex and Gemini CLI and records each turn as a diff you can keep or undo, shell commands included.">
+<meta property="og:title" content="Odnu: undo for every agent turn">
+<meta property="og:description" content="Odnu runs Claude Code, Codex and Gemini CLI and records each turn as a diff you can keep or undo, shell commands included.">
+<meta property="og:url" content="https://odnu.dev/">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/martian-mono.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face {
+  font-family: "Martian Mono";
+  src: url("fonts/martian-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("fonts/instrument-sans.woff2") format("woff2");
+  font-weight: 400 700;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+
+:root {
+  --paper: #fcfcfd;
+  --ink: #1f2328;
+  --muted: #5a6370;
+  --rule: #d5dbe2;
+  --well: #f2f4f7;
+  --del-band: #fdeced;
+  --del-ink: #9f1d2b;
+  --ins-band: #e2f5e7;
+  --ins-ink: #145a32;
+  --mono: "Martian Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --text: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #15181d;
+    --ink: #e8ecf0;
+    --muted: #9ba5b0;
+    --rule: #2f363f;
+    --well: #1c2026;
+    --del-band: #3a1b20;
+    --del-ink: #ffa3a8;
+    --ins-band: #16331f;
+    --ins-ink: #8fe3a8;
+  }
+}
+
+* { box-sizing: border-box; }
+html { background: var(--paper); color: var(--ink); }
+body {
+  margin: 0;
+  font-family: var(--text);
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--ins-ink); outline-offset: 3px; border-radius: 2px; }
+code, pre, .mono { font-family: var(--mono); font-stretch: 87.5%; }
+
+.page { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1.5rem 4rem; }
+
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.mark { font-family: var(--mono); font-weight: 600; font-size: 1.05rem; text-decoration: none; }
+
+/* The headline is a diff: the way it is now, then the line Odnu puts in its place. */
+.hunk {
+  margin: clamp(3.5rem, 14vh, 8rem) 0 2rem;
+  font-family: var(--mono);
+  font-stretch: 87.5%;
+  font-size: clamp(1.45rem, 4.6vw, 2.55rem);
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.hunk p, .hunk h1 { margin: 0; max-width: none; font-size: inherit; font-weight: inherit; }
+.line {
+  display: grid;
+  grid-template-columns: 1.6ch 1fr;
+  padding: 0.32em 0.5em 0.36em 0.4em;
+}
+.line .sign { user-select: none; }
+.line.del { background: var(--del-band); color: var(--del-ink); font-weight: 400; }
+.line.ins { background: var(--ins-band); color: var(--ins-ink); font-weight: 700; }
+del, ins { text-decoration: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .line.ins { animation: write 0.75s cubic-bezier(0.3, 0.7, 0.2, 1) 0.45s both; }
+}
+@keyframes write {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+
+.lead { font-size: 1.2rem; line-height: 1.55; max-width: 38rem; margin: 0 0 2.5rem; }
+
+.install {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 0.75rem 0.75rem 0.75rem 1rem;
+}
+.install code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 0.92rem; }
+.install code::before { content: "$ "; color: var(--muted); user-select: none; }
+.copy {
+  font: 600 0.9rem var(--text);
+  color: var(--ink);
+  background: var(--well);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0.35rem 0.8rem;
+  cursor: pointer;
+}
+.copy:hover { border-color: var(--muted); }
+.or { color: var(--muted); margin: 0.9rem 0 0; font-size: 0.98rem; }
+.or code { font-size: 0.86rem; color: var(--ink); }
+
+h2 { font-size: 1.15rem; font-weight: 700; margin: 3.5rem 0 0.75rem; line-height: 1.3; }
+pre {
+  margin: 0;
+  background: var(--well);
+  border-radius: 6px;
+  padding: 1rem 1.1rem;
+  overflow-x: auto;
+  font-size: 0.78rem;
+  font-stretch: 75%;
+  line-height: 1.65;
+}
+pre .cmd { color: var(--ink); font-weight: 600; }
+pre .out { color: var(--muted); }
+pre .ok { color: var(--ins-ink); }
+pre .bad { color: var(--del-ink); }
+.after { margin-top: 1rem; }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+p { margin: 0 0 1rem; max-width: 40rem; }
+p code { font-size: 0.86em; }
+
+footer { margin-top: 4.5rem; color: var(--muted); font-size: 0.95rem; }
+
+@media (max-width: 34rem) {
+  .install { flex-wrap: wrap; }
+  .install code { flex-basis: 100%; white-space: normal; font-size: 0.8rem; font-stretch: 75%; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <a class="mark" href="/">odnu</a>
+    <a href="https://github.com/odnudev/odnu">GitHub</a>
+  </header>
+
+  <main>
+    <div class="hunk">
+      <p class="line del"><span class="sign" aria-hidden="true">-</span><del>Which turn broke it? Hard to say.</del></p>
+      <h1 class="line ins"><span class="sign" aria-hidden="true">+</span><ins>Undo for every agent turn.</ins></h1>
+    </div>
+
+    <p class="lead">Odnu runs Claude Code, Codex and Gemini CLI, and records each turn as a diff you can keep or undo, shell commands included, even with two agents in one checkout.</p>
+
+    <div class="install">
+      <code id="install">curl -fsSL https://odnu.dev/install.sh | sh</code>
+      <button class="copy" type="button" data-copy="install">Copy</button>
+    </div>
+    <p class="or">For Linux on x86_64, WSL included, and for macOS. It checks the download against the release's checksums and puts <code>odnu</code> in <code>~/.local/bin</code>: <a href="https://github.com/odnudev/odnu/blob/main/install.sh">read the script</a>. Or use Homebrew, <code>brew install odnudev/tap/odnu</code>, or Rust, <code>cargo install odnu --locked</code>.</p>
+    <p class="visually-hidden" id="copied" aria-live="polite"></p>
+
+    <h2>Keep a turn, or take it back</h2>
+<pre><span class="cmd">$ pytest</span>
+<span class="bad">FF
+2 failed in 0.01s</span>
+<span class="cmd">$ odnu turns</span>
+<span class="out">t1   agent          turn 1   unreviewed  2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   unreviewed  2 files  +0    -10   Removed the config module</span>
+<span class="cmd">$ odnu undo agent 2</span>
+<span class="out">t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path&gt;</span>
+<span class="cmd">$ pytest</span>
+<span class="ok">..
+2 passed in 0.01s</span>
+<span class="cmd">$ odnu keep agent 1</span>
+<span class="out">t1 turn 1 kept</span></pre>
+    <p class="after">Each turn is snapshotted when it starts and when it ends, so it holds exactly what that agent changed, whatever ran the change. In the TUI, the review queue shows every turn's diff, across agents: <code>y</code> keeps it, <code>u</code> undoes it.</p>
+
+    <h2>Where you already work</h2>
+    <p>Odnu has a TUI of its own, or it runs inside the terminal you have: <code>odnu wrap -- claude</code> in a tmux or herdr pane records that agent where it runs. It tells your desktop when an agent needs you, its agents keep running when Odnu restarts, and every machine you work on shows in one list.</p>
+    <p><a href="https://github.com/odnudev/odnu#readme">Read how it works</a></p>
+  </main>
+
+  <footer>
+    <p>Open source, under MIT or Apache-2.0. Odnu is undo, backwards.</p>
+  </footer>
+</div>
+<script>
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  button.addEventListener("click", function () {
+    var text = document.getElementById(button.dataset.copy).textContent;
+    var said = document.getElementById("copied");
+    var done = function () {
+      button.textContent = "Copied";
+      said.textContent = "Copied the install command";
+      setTimeout(function () { button.textContent = "Copy"; said.textContent = ""; }, 2000);
+    };
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(done, function () {});
+    }
+  });
+});
+</script>
+</body>
+</html>

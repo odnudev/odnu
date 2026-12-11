@@ -56,6 +56,30 @@ jobs:
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
 
+  # The one-line install, as curl -fsSL https://odnu.dev/install.sh | sh runs it.
+  install:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+          shellcheck install.sh scripts/demo/*.sh
+      - name: A release named
+        run: |
+          ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh
+          test "$("$RUNNER_TEMP/named/odnu" --version)" = "odnu 0.21.0"
+      - name: The latest, read from standard input
+        run: |
+          ODNU_INSTALL_DIR="$RUNNER_TEMP/latest" sh < install.sh
+          "$RUNNER_TEMP/latest/odnu" --version
+
   package:
     name: the crate
     runs-on: ubuntu-latest
