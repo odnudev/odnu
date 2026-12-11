@@ -904,7 +904,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md). In short: connect to the socket, send
 
 ## What is tested
 
-`cargo test` runs 187 unit tests and 93 end-to-end tests against a real server process.
+`cargo test` runs 188 unit tests and 93 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -969,8 +969,9 @@ publishes. What they check:
   text, for the reasons the config names only. Stand-ins for notify-send, osascript
   and Windows' PowerShell come first on every test server's PATH, so no test shows
   one on the desktop of whoever runs it. Unit tests check that a program's words
-  reach each tool as arguments or in its environment, never inside a script, and
-  that Windows is reached through a WSL session still open.
+  reach each tool as arguments or in its environment, never inside a script, that
+  each way sends them one at a time in the order things happened, however long one
+  takes, and that Windows is reached through a WSL session still open.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,
