@@ -356,6 +356,9 @@ pub struct TerminalInfo {
     pub created_ms: u64,
     #[serde(default)]
     pub last_output_ms: u64,
+    /// When someone last typed into it, by the server's clock; absent if no one has.
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub last_input_ms: u64,
     /// Finished turns that changed files and wait for review.
     #[serde(default)]
     pub turns_unreviewed: u32,
@@ -669,6 +672,10 @@ pub fn note_text(raw: &str) -> String {
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_ms(n: &u64) -> bool {
     *n == 0
 }
 

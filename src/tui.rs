@@ -26,6 +26,7 @@
 //! this machine's, and every call about one goes to its machine.
 
 use crate::client::{Client, Note};
+use crate::far;
 use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
 use crate::term::OscGuard;
 use anyhow::{Result, anyhow};
@@ -44,7 +45,6 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 mod board;
-mod far;
 mod panes;
 
 pub struct Options {
@@ -418,6 +418,8 @@ struct Ui {
     far: HashMap<String, Arc<Client>>,
     /// Where what happens with them comes, for reaching one again.
     far_tx: tokio::sync::mpsc::UnboundedSender<far::FarEvent>,
+    /// What each connection to them is for: this machine's server, to know it again.
+    far_follow: far::Follow,
     /// For each machine that went away or couldn't be reached: the tries since.
     far_tries: HashMap<String, u32>,
 }
@@ -1229,6 +1231,7 @@ impl Ui {
                 machine,
                 client,
                 terms,
+                ..
             } => {
                 let back = self.far_tries.remove(&machine).is_some();
                 self.far.insert(machine.clone(), client);
@@ -1278,11 +1281,23 @@ impl Ui {
                 }
                 self.far_tries.insert(machine.clone(), tries + 1);
                 if let Some(m) = self.machines.iter().find(|m| m.name == machine) {
-                    far::reach(m.clone(), far::again_after(tries), self.far_tx.clone());
+                    far::reach(
+                        m.clone(),
+                        far::again_after(tries),
+                        self.far_follow.clone(),
+                        self.far_tx.clone(),
+                    );
                 }
                 if self.review.is_some() {
                     self.refresh_review().await?;
                 }
+            }
+            // Its terminals are this machine's, listed already: once is enough.
+            far::FarEvent::Itself { machine } => {
+                self.far_tries.remove(&machine);
+                self.flash(format!(
+                    "{machine} is this machine: its terminals are listed once"
+                ));
             }
         }
         Ok(Flow::Continue)
@@ -3212,8 +3227,9 @@ impl Ui {
     }
 }
 
-/// Greet a server and take its terminals: whether it gives scrollback, and the list.
-async fn greet(client: &Client) -> Result<(bool, Vec<TerminalInfo>)> {
+/// Greet a server and take its terminals: whether it gives scrollback, its instance,
+/// and the list.
+async fn greet(client: &Client) -> Result<(bool, Option<String>, Vec<TerminalInfo>)> {
     let hello = client.call("hello", json!({"client": "odnu-tui"})).await?;
     if hello["protocol"].as_u64() != Some(crate::proto::PROTOCOL as u64) {
         return Err(anyhow!(
@@ -3223,10 +3239,11 @@ async fn greet(client: &Client) -> Result<(bool, Vec<TerminalInfo>)> {
         ));
     }
     let history = strings(&hello["features"]).iter().any(|f| f == "history");
+    let instance = hello["instance"].as_str().map(String::from);
     let snap = client.call("events.subscribe", json!({})).await?;
     let mut terms: Vec<TerminalInfo> = serde_json::from_value(snap["terminals"].clone())?;
     terms.sort_by_key(|t| sort_key(&t.id));
-    Ok((history, terms))
+    Ok((history, instance, terms))
 }
 
 impl Ui {
@@ -3237,9 +3254,10 @@ impl Ui {
             .await
             .ok()?;
         let notes = client.take_notes();
-        let (history, terms) = greet(&client).await.ok()?;
+        let (history, instance, terms) = greet(&client).await.ok()?;
         self.client = client;
         self.history = history;
+        self.far_follow.own = instance;
         // The other machines' terminals stay: only this machine's server restarted.
         self.terms.retain(|t| far::machine_of(&t.id).is_some());
         self.terms.extend(terms);
@@ -3293,7 +3311,7 @@ impl Ui {
 
 pub async fn run(client: Client, opts: Options) -> Result<i32> {
     let mut notes = client.take_notes();
-    let (history, terms) = greet(&client).await?;
+    let (history, instance, terms) = greet(&client).await?;
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     let (far_tx, mut far_rx) = tokio::sync::mpsc::unbounded_channel();
     let (machines, unread) = match opts.machines {
@@ -3303,8 +3321,18 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         },
         false => (Vec::new(), None),
     };
+    let far_follow = far::Follow {
+        client: "odnu-tui",
+        subscribe: json!({}),
+        own: instance,
+    };
     for m in &machines {
-        far::reach(m.clone(), Duration::ZERO, far_tx.clone());
+        far::reach(
+            m.clone(),
+            Duration::ZERO,
+            far_follow.clone(),
+            far_tx.clone(),
+        );
     }
     let mut ui = Ui {
         client,
@@ -3345,6 +3373,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         machines,
         far: HashMap::new(),
         far_tx,
+        far_follow,
         far_tries: HashMap::new(),
     };
     if let Some(e) = unread {
@@ -3358,7 +3387,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         let Ok(Some(ev)) = tokio::time::timeout_at(until, far_rx.recv()).await else {
             break;
         };
-        if matches!(ev, far::FarEvent::Up { .. } | far::FarEvent::Down { .. }) {
+        if !matches!(ev, far::FarEvent::Note(_)) {
             heard += 1;
         }
         ui.on_far(ev).await?;

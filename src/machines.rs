@@ -32,7 +32,7 @@ pub fn load() -> Result<Vec<Machine>> {
     Ok(config.machines)
 }
 
-fn check(list: &[Machine]) -> Result<(), String> {
+pub fn check(list: &[Machine]) -> Result<(), String> {
     for (i, m) in list.iter().enumerate() {
         let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
         if m.name.is_empty() || !m.name.chars().all(fits) {

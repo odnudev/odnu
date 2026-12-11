@@ -24,8 +24,9 @@ one terminal can type into another one, a root shell included. `--via` carries t
 same protocol over a command such as `ssh`, so whoever can run that command can drive
 Odnu on the other machine. The machines in the config (`[[machine]]`) are commands of
 the same kind: the CLI runs one with `sh` when you name it, and every one for
-`odnu ls --all` and `odnu machines`, so keep the config writable by you alone. The
-server never runs them.
+`odnu ls --all`, `odnu events --all` and `odnu machines`, and the server runs every one
+while it runs, to notify you of the terminals there (not with `machines = false` under
+`[notify]`). So keep the config writable by you alone.
 
 **A review is a second opinion, not a guarantee.** A review command or a reviewer
 agent reads what the agent under review wrote, and that can carry text aimed at the

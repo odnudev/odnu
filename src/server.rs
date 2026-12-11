@@ -1002,6 +1002,7 @@ impl Term {
             turn: self.status.turn,
             created_ms: self.created_ms,
             last_output_ms: self.last_output_ms,
+            last_input_ms: self.last_input_ms,
             turns_unreviewed: self
                 .turns
                 .iter()
@@ -1098,6 +1099,9 @@ pub struct Core {
     /// to hear its program's end is recorded, so none waits for a server after.
     links: Arc<std::sync::atomic::AtomicUsize>,
     started_ms: u64,
+    /// This server process's own name, for `hello`: a client that reaches it as another
+    /// machine knows it is this one.
+    instance: String,
     rt: tokio::runtime::Handle,
     jobs: std::sync::mpsc::Sender<Job>,
     /// Turns for the review thread, one review at a time: terminal, turn, and
@@ -1118,22 +1122,24 @@ pub struct Core {
     /// Sends a notification when a terminal starts needing you. None until the
     /// terminals the last server left are taken up, and none with nowhere to send one.
     notifier: Option<crate::notify::Notifier>,
-    /// What each terminal needed you for at its last event: a notification goes when
-    /// that changes.
-    needs: HashMap<u64, Option<Need>>,
-    /// When each terminal was last notified of each reason and kind.
-    notified: HashMap<(u64, String, Option<&'static str>), u64>,
+    /// When this machine's terminals get one.
+    notify_rules: crate::notify::Rules,
 }
 
-/// What a terminal needs you for: reason, kind and message.
-type Need = (String, Option<Kind>, Option<String>);
-
-/// No notification that a program ended or finished within this long of someone typing
-/// into it: they're there.
-const JUST_TYPED_MS: u64 = 3_000;
-/// No notification for the same reason again so soon after the last: whoever answered
-/// that one is there.
-const NOTIFY_AGAIN_MS: u64 = 10_000;
+/// A name for this server process alone, unlike any other's: from the random keys the
+/// standard library seeds its hash maps with, the process id and the time.
+fn new_instance() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    format!("{:016x}", h.finish())
+}
 
 /// One task for the reviewer agent: one agent's turns, typed into the reviewer's
 /// terminal at `sent_ms`.
@@ -1241,66 +1247,54 @@ impl Core {
             terminal: t.info(),
         });
         if kind == "removed" {
-            self.needs.remove(&id);
-            self.notified.retain(|(term, _, _), _| *term != id);
+            let label = t.label();
+            self.notify_rules.forget(&label);
         } else {
             self.notify_if_new(id);
         }
     }
 
     /// A notification if terminal `id` has just started needing you, or needs you for
-    /// something else now: once for each. Not again for the same reason within
-    /// `NOTIFY_AGAIN_MS`, whatever came between, and not for an end or a finish right
-    /// after someone typed into it, the reviewer agent finishing (its answers come as
-    /// notes), or the window an `odnu wrap` ran in being closed.
+    /// something else now, as `notify::Rules` decides.
     fn notify_if_new(&mut self, id: u64) {
         let Some(t) = self.terms.get(&id) else { return };
-        let a = t.need();
-        let need = a
-            .as_ref()
-            .map(|a| (a.reason.clone(), a.kind, a.msg.clone()));
-        let before = self.needs.insert(id, need.clone()).flatten();
-        let (Some(a), Some(notifier)) = (a, &self.notifier) else {
-            return;
+        let label = t.label();
+        let moment = crate::notify::Moment {
+            id: &label,
+            name: &t.name,
+            machine: None,
+            attention: t.need(),
+            last_input_ms: t.last_input_ms,
+            reviewer: t.reviewer,
+            closed: t.wrapped
+                && matches!(&t.life, Life::Exited { signal: Some(s), .. } if crate::notify::hung_up(s)),
         };
-        if before == need || !self.config.notify.wants(&a.reason) {
-            return;
+        let note = self
+            .notify_rules
+            .check(&self.config.notify, moment, now_ms());
+        if let (Some(note), Some(notifier)) = (note, &self.notifier) {
+            notifier.send(note);
         }
-        let now = now_ms();
-        let ended = matches!(a.reason.as_str(), "done" | "exited");
-        // A wrapper that's gone was closed, nearly always by whoever it ran in front of.
-        let closed =
-            t.wrapped && matches!(&t.life, Life::Exited { signal: Some(s), .. } if s == "Hangup");
-        if (ended && now.saturating_sub(t.last_input_ms) < JUST_TYPED_MS)
-            || (t.reviewer && a.reason == "done")
-            || closed
-        {
-            return;
-        }
-        let key = (id, a.reason.clone(), a.kind.map(Kind::as_str));
-        if self
-            .notified
-            .get(&key)
-            .is_some_and(|at| now.saturating_sub(*at) < NOTIFY_AGAIN_MS)
-        {
-            return;
-        }
-        notifier.send(crate::notify::Note::new(t.label(), &t.name, &a));
-        self.notified.insert(key, now);
     }
 
     /// From now on, a notification whenever a terminal starts needing you; for what
-    /// needs you already, none.
+    /// needs you already, none. The other machines' terminals too, unless the config
+    /// says not.
     fn start_notifying(&mut self) {
-        self.needs = self
-            .terms
-            .iter()
-            .map(|(id, t)| {
-                let need = t.need().map(|a| (a.reason, a.kind, a.msg));
-                (*id, need)
-            })
-            .collect();
+        for t in self.terms.values() {
+            self.notify_rules.know(&t.label(), t.need().as_ref());
+        }
         self.notifier = crate::notify::Notifier::start(&self.config.notify, self.login_env.clone());
+        if let Some(notifier) = &self.notifier
+            && self.config.notify.machines != Some(false)
+        {
+            crate::notify::follow_machines(
+                &self.config.machines,
+                &self.config.notify,
+                notifier,
+                &self.instance,
+            );
+        }
     }
 
     fn find(&self, key: &str) -> Option<u64> {
@@ -2135,6 +2129,7 @@ async fn dispatch(
             "protocol": proto::PROTOCOL,
             "features": proto::FEATURES,
             "methods": proto::METHODS.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
+            "instance": lock(shared).instance.clone(),
         })),
         "rpc.methods" => Ok(json!(proto::METHODS
             .iter()
@@ -2151,6 +2146,11 @@ async fn dispatch(
                 "terminals": core.terms.len(),
                 "running": core.terms.values().filter(|t| t.pid().is_some()).count(),
                 "notify": core.notifier.as_ref().map(|n| n.ways.clone()).unwrap_or_default(),
+                "notify_machines": core
+                    .notifier
+                    .as_ref()
+                    .and_then(|n| n.machines.lock().ok().map(|m| m.clone()))
+                    .unwrap_or_default(),
             }))
         }
         "server.stop" => {
@@ -6252,6 +6252,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         bye: tokio::sync::watch::channel(None).0,
         links: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_ms: now_ms(),
+        instance: new_instance(),
         rt: tokio::runtime::Handle::current(),
         jobs,
         reviews,
@@ -6261,8 +6262,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         reviews_saved: SavedReviews::default(),
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
         notifier: None,
-        needs: HashMap::new(),
-        notified: HashMap::new(),
+        notify_rules: crate::notify::Rules::default(),
     }));
     {
         let shared = shared.clone();

@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_odnu");
@@ -6591,10 +6592,12 @@ fn a_claude_code_turn_says_what_termaxa_did_with_its_calls() {
 
 #[test]
 fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_id() {
-    // The inner session stands in for another machine, reached through a command.
+    // The inner session stands in for another machine, reached through a command, and
+    // here is this machine itself, as a config shared between machines would list it.
     let s = Server::start(&format!(
         "[[machine]]\nname = \"box\"\nvia = \"{BIN} --session inner connect\"\n\n\
-         [[machine]]\nname = \"gone\"\nvia = \"echo 'ssh: Could not resolve hostname gone' >&2; exit 255\"\n"
+         [[machine]]\nname = \"gone\"\nvia = \"echo 'ssh: Could not resolve hostname gone' >&2; exit 255\"\n\n\
+         [[machine]]\nname = \"here\"\nvia = \"{BIN} connect\"\n"
     ));
     s.ok(&[
         "--session",
@@ -6609,10 +6612,11 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
     ]);
     s.ok(&["run", "--bg", "--name", "near", "--", "sleep", "600"]);
     s.ok(&["run", "--bg", "--name", "a:b", "--", "sleep", "600"]);
-    // Every machine's, in the config's order: one that doesn't answer says why.
+    // Every machine's, in the config's order: one that doesn't answer says why, and
+    // this machine's are listed once.
     let all = s.ok(&["ls", "--all"]);
     let rows: Vec<&str> = all.lines().collect();
-    assert_eq!(rows.len(), 5, "{all}");
+    assert_eq!(rows.len(), 6, "{all}");
     assert!(rows[0].starts_with("ID     NAME"), "{all}");
     assert!(rows[1].starts_with("t1     near "), "{all}");
     assert!(rows[2].starts_with("t2     a:b "), "{all}");
@@ -6621,6 +6625,7 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
         rows[4],
         "gone   can't reach it: ssh: Could not resolve hostname gone"
     );
+    assert_eq!(rows[5], "here   this machine");
     // Without --all, only this machine's, as before.
     let here = s.ok(&["ls"]);
     assert!(
@@ -6673,6 +6678,9 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
             ("box".into(), "there".into())
         ]
     );
+    // Their ids as everywhere else: NAME:ID.
+    let ids: Vec<&str> = terms.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["t1", "t2", "box:t1", "box:t2"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "odnu: gone: can't reach it: ssh: Could not resolve hostname gone\n"
@@ -6684,7 +6692,7 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
     assert_eq!(
         said,
         format!(
-            "MACHINE ANSWERS\nbox     odnu {}, 2 terminals\ngone    can't reach it: ssh: Could not resolve hostname gone\n",
+            "MACHINE ANSWERS\nbox     odnu {0}, 2 terminals\ngone    can't reach it: ssh: Could not resolve hostname gone\nhere    odnu {0}, this machine\n",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -6705,6 +6713,243 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// What `odnu events` (with `args`) prints, line by line, as it comes.
+struct Following {
+    child: std::process::Child,
+    lines: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Following {
+    fn start(s: &Server, args: &[&str]) -> Following {
+        let mut child = s
+            .cmd()
+            .arg("events")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let keep = lines.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                keep.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&line).unwrap());
+            }
+        });
+        Following { child, lines }
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// The first line that `f` picks, once there is one.
+    fn wait_for(&self, s: &Server, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let mut found = None;
+        s.eventually(what, Duration::from_secs(10), || {
+            found = self.lines().into_iter().find(&f);
+            found.is_none().then(|| format!("{:?}", self.lines()))
+        });
+        found.unwrap()
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn every_machines_events_come_in_one_stream_their_ids_name_colon_id() {
+    let s = Server::start(&format!(
+        "[[machine]]\nname = \"box\"\nvia = \"{BIN} --session inner connect\"\n\n\
+         [[machine]]\nname = \"gone\"\nvia = \"echo 'ssh: Could not resolve hostname gone' >&2; exit 255\"\n\n\
+         [[machine]]\nname = \"here\"\nvia = \"{BIN} connect\"\n"
+    ));
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "far",
+        "--",
+        "sleep",
+        "600",
+    ]);
+    let near = first_field(&s.ok(&["run", "--bg", "--name", "near", "--", "sleep", "600"]));
+    let f = Following::start(&s, &["--all"]);
+    // This machine's first, as `odnu events` gives them.
+    let first = f.wait_for(&s, "this machine's", |v| v["type"] == "snapshot");
+    assert!(first.get("machine").is_none(), "{first}");
+    assert_eq!(first["terminals"][0]["name"], "near");
+    // Each other machine's as it answers, its ids NAME:ID, or why it doesn't.
+    let boxed = f.wait_for(&s, "box's", |v| {
+        v["type"] == "snapshot" && v["machine"] == "box"
+    });
+    assert_eq!(boxed["terminals"][0]["id"], "box:t1");
+    assert_eq!(boxed["terminals"][0]["name"], "far");
+    let gone = f.wait_for(&s, "gone's", |v| v["type"] == "down");
+    assert_eq!(
+        gone,
+        json!({"type": "down", "machine": "gone", "why": "ssh: Could not resolve hostname gone"})
+    );
+    // What happens there comes as it happens, saying where.
+    s.ok(&[
+        "status", "box:t1", "--source", "ci", "blocked", "--kind", "question", "--msg", "Deploy?",
+    ]);
+    let there = f.wait_for(&s, "box:t1 blocked", |v| {
+        v["terminal"]["id"] == "box:t1" && v["terminal"]["attention"]["reason"] == "blocked"
+    });
+    assert_eq!(
+        (&there["type"], &there["machine"]),
+        (&json!("updated"), &json!("box"))
+    );
+    // And here, once: this machine, listed as here, isn't followed twice.
+    s.ok(&["status", &near, "--source", "ci", "done"]);
+    f.wait_for(&s, "t1 done", |v| {
+        v["terminal"]["id"] == json!(near) && v["terminal"]["attention"]["reason"] == "done"
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let lines = f.lines();
+    assert!(lines.iter().all(|v| v["machine"] != "here"), "{lines:?}");
+    let done = lines
+        .iter()
+        .filter(|v| v["terminal"]["attention"]["reason"] == "done")
+        .count();
+    assert_eq!(done, 1, "{lines:?}");
+    assert_eq!(
+        lines.iter().filter(|v| v["type"] == "down").count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+/// Every notification as a line in `notes`, with the machine its terminal is on.
+const NOTES_MACHINES: &str = r#"
+[notify]
+desktop = false
+command = ["sh", "-c", "printf '%s|%s|%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_KIND\" \"$ODNU_ID\" \"$ODNU_MACHINE\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$ODNU_RUNTIME_DIR/notes\""]
+"#;
+
+#[test]
+fn a_terminal_on_another_machine_is_notified_on_this_one() {
+    let s = Server::start("");
+    // The other machine: a server of its own, with a config of its own.
+    std::fs::write(s.dir.join("inner.toml"), "").unwrap();
+    let out = s
+        .cmd()
+        .env("ODNU_CONFIG", s.dir.join("inner.toml"))
+        .args(["--session", "inner", "server", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let far = first_field(&s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "far",
+        "--",
+        "sleep",
+        "600",
+    ]));
+    // It needs you already before this machine's server follows it.
+    s.ok(&[
+        "--session",
+        "inner",
+        "status",
+        &far,
+        "--source",
+        "ci",
+        "blocked",
+        "--kind",
+        "question",
+        "--msg",
+        "Deploy?",
+    ]);
+    // This machine's server, following box and, listed as here, itself.
+    s.ok(&["server", "stop", "--kill"]);
+    let machines = format!(
+        "[[machine]]\nname = \"box\"\nvia = \"{BIN} --session inner connect\"\n\n\
+         [[machine]]\nname = \"here\"\nvia = \"{BIN} connect\"\n"
+    );
+    std::fs::write(
+        s.dir.join("config.toml"),
+        format!("{NOTES_MACHINES}\n{machines}"),
+    )
+    .unwrap();
+    s.ok(&["server", "start"]);
+    s.eventually("box followed", Duration::from_secs(10), || {
+        let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+        let want = json!({"box": "up", "here": "this machine"});
+        (status["notify_machines"] != want).then(|| status.to_string())
+    });
+    // What needed you there already, it doesn't tell you of; what's new there, once.
+    s.ok(&["label", &format!("box:{far}"), "seen=yes"]);
+    s.settled_lines("notes", 0);
+    s.ok(&[
+        "status",
+        &format!("box:{far}"),
+        "--source",
+        "ci",
+        "blocked",
+        "--kind",
+        "permission",
+        "--msg",
+        "Push?",
+    ]);
+    assert_eq!(
+        s.settled_lines("notes", 1),
+        [format!(
+            "blocked|permission|box:{far}|box|far on box needs your permission|Push?"
+        )]
+    );
+    // This machine's own, once: not again through here.
+    let near = first_field(&s.ok(&["run", "--bg", "--name", "near", "--", "sleep", "600"]));
+    s.ok(&[
+        "status", &near, "--source", "ci", "error", "--msg", "It broke",
+    ]);
+    let notes = s.settled_lines("notes", 2);
+    assert_eq!(
+        notes[1],
+        format!("error||{near}||near hit an error|It broke")
+    );
+
+    // With `machines = false`, this machine's only.
+    s.ok(&["server", "stop", "--kill"]);
+    std::fs::write(
+        s.dir.join("config.toml"),
+        format!("{NOTES_MACHINES}machines = false\n\n{machines}"),
+    )
+    .unwrap();
+    s.ok(&["server", "start"]);
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    assert_eq!(status["notify_machines"], json!({}));
+    std::thread::sleep(Duration::from_millis(1500));
+    s.ok(&[
+        "status",
+        &format!("box:{far}"),
+        "--source",
+        "ci",
+        "error",
+        "--msg",
+        "Rollback failed",
+    ]);
+    s.settled_lines("notes", 2);
 }
 
 #[test]
