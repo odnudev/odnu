@@ -59,7 +59,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Cmd {
-    /// The TUI: every terminal in a sidebar, one attached (default command).
+    /// The TUI: every terminal in a sidebar, the other machines' in the config too,
+    /// one attached (default command).
     Ui,
     /// Start a program in a new terminal. Without --bg, attach to it (or, when
     /// stdout is not a terminal, wait for it to exit and print its screen).

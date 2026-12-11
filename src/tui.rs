@@ -20,6 +20,10 @@
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
 //! it (U even over edits made since; a backup snapshot is kept), o opens its
 //! terminal, q goes back.
+//!
+//! The other machines in the config (`[[machine]]`) join with their terminals, named
+//! `NAME:ID` (see `far`): `odnu ui`, `odnu board` and `odnu review` show them after
+//! this machine's, and every call about one goes to its machine.
 
 use crate::client::{Client, Note};
 use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
@@ -32,13 +36,15 @@ use ratatui::crossterm;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::{Frame, Terminal};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 mod board;
+mod far;
 mod panes;
 
 pub struct Options {
@@ -55,6 +61,8 @@ pub struct Options {
     /// How to reach the server again after it restarts.
     pub session: String,
     pub via: Option<String>,
+    /// Show the terminals of the other machines in the config too, as `NAME:ID`.
+    pub machines: bool,
 }
 
 const PREFIX: u8 = 0x02; // Ctrl-b
@@ -403,6 +411,15 @@ struct Ui {
     ended: bool,
     session: String,
     via: Option<String>,
+    /// The other machines in the config, in its order: none over --via, nor when the
+    /// TUI looks at one terminal.
+    machines: Vec<crate::machines::Machine>,
+    /// The connections to those that answered, by name.
+    far: HashMap<String, Arc<Client>>,
+    /// Where what happens with them comes, for reaching one again.
+    far_tx: tokio::sync::mpsc::UnboundedSender<far::FarEvent>,
+    /// For each machine that went away or couldn't be reached: the tries since.
+    far_tries: HashMap<String, u32>,
 }
 
 struct Layout {
@@ -440,6 +457,21 @@ fn strings(v: &serde_json::Value) -> Vec<String> {
 
 fn sort_key(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
+}
+
+/// Where a terminal goes in the list: this machine's first, then each other machine's
+/// in the config's order, each by id.
+fn order(machines: &[crate::machines::Machine], id: &str) -> (usize, u64) {
+    match far::split(id) {
+        None => (0, sort_key(id)),
+        Some((m, rest)) => (
+            1 + machines
+                .iter()
+                .position(|x| x.name == m)
+                .unwrap_or(machines.len()),
+            sort_key(rest),
+        ),
+    }
 }
 
 fn label_of(t: &TerminalInfo) -> (&'static str, Color) {
@@ -757,6 +789,8 @@ fn review_first(r: &ReviewView, visible: usize) -> usize {
 
 /// How long an Enter held back from the reviewer waits for the second one.
 const ENTER_HOLD: Duration = Duration::from_secs(10);
+/// How long the TUI waits at the start for the other machines to answer.
+const FAR_FIRST_WAIT: Duration = Duration::from_millis(1500);
 /// A notice younger than this isn't acknowledged by typing: the key was already on
 /// its way when it arrived.
 const NOTICE_FRESH_MS: u64 = 3_000;
@@ -960,8 +994,12 @@ fn draw_side(
             Color::DarkGray
         });
         let mut x = area.x + 3;
-        if t.reviewer {
+        if let Some(m) = far::machine_of(&t.id) {
             let room = w.saturating_sub(4);
+            (x, _) = buf.set_stringn(x, y + 1, format!("{m} · "), room, base.fg(Color::Blue));
+        }
+        if t.reviewer {
+            let room = (area.x + area.width).saturating_sub(x + 1) as usize;
             (x, _) = buf.set_stringn(x, y + 1, "reviewer · ", room, base.fg(Color::Cyan));
         }
         let room = (area.x + area.width).saturating_sub(x + 1) as usize;
@@ -1124,6 +1162,132 @@ impl Ui {
         self.flash = Some((msg, Instant::now(), Duration::from_secs(12)));
     }
 
+    fn sort_terms(&mut self) {
+        let machines = &self.machines;
+        self.terms.sort_by_key(|t| order(machines, &t.id));
+    }
+
+    /// A call about the terminal its `id` names goes to that terminal's machine; any
+    /// other is this machine's.
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let machine = params["id"]
+            .as_str()
+            .and_then(far::machine_of)
+            .map(str::to_string);
+        self.call_on(machine.as_deref(), method, params).await
+    }
+
+    /// A call to machine `m`'s server (None: this machine's), with the id it has there,
+    /// and what comes back named as the TUI names it.
+    async fn call_on(&self, m: Option<&str>, method: &str, mut params: Value) -> Result<Value> {
+        let Some(m) = m else {
+            return self.client.call(method, params).await;
+        };
+        let client = self
+            .far
+            .get(m)
+            .cloned()
+            .ok_or_else(|| anyhow!("{m} can't be reached now"))?;
+        let there = params["id"]
+            .as_str()
+            .and_then(far::split)
+            .map(|(_, id)| id.to_string());
+        if let Some(id) = there {
+            params["id"] = json!(id);
+        }
+        let mut v = client.call(method, params).await?;
+        far::rename(m, &mut v);
+        Ok(v)
+    }
+
+    /// The turns waiting for review: this machine's, then each other machine's that
+    /// answers.
+    async fn unreviewed(&self) -> Result<Vec<TurnInfo>> {
+        let mut items: Vec<TurnInfo> = serde_json::from_value(
+            self.client
+                .call("turns.list", json!({"unreviewed": true}))
+                .await?,
+        )?;
+        for m in &self.machines {
+            if self.far.contains_key(&m.name)
+                && let Ok(v) = self
+                    .call_on(Some(&m.name), "turns.list", json!({"unreviewed": true}))
+                    .await
+                && let Ok(more) = serde_json::from_value::<Vec<TurnInfo>>(v)
+            {
+                items.extend(more);
+            }
+        }
+        Ok(items)
+    }
+
+    /// What happens with the other machines: one that answers joins with its
+    /// terminals, one that goes takes them along and is tried again later.
+    async fn on_far(&mut self, ev: far::FarEvent) -> Result<Flow> {
+        match ev {
+            far::FarEvent::Up {
+                machine,
+                client,
+                terms,
+            } => {
+                let back = self.far_tries.remove(&machine).is_some();
+                self.far.insert(machine.clone(), client);
+                self.terms
+                    .retain(|t| far::machine_of(&t.id) != Some(machine.as_str()));
+                let n = terms.len();
+                self.terms.extend(terms);
+                self.sort_terms();
+                if back {
+                    self.flash(format!(
+                        "{machine} answers again: {n} terminal{}",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                if self.review.is_some() {
+                    self.refresh_review().await?;
+                }
+            }
+            far::FarEvent::Note(note) => {
+                // Its connection ending says the rest.
+                if note.method == "server.stopping" {
+                    return Ok(Flow::Continue);
+                }
+                return self.on_note(note).await;
+            }
+            far::FarEvent::Down { machine, why } => {
+                let was_up = self.far.remove(&machine).is_some();
+                let there: Vec<String> = self
+                    .terms
+                    .iter()
+                    .filter(|t| far::machine_of(&t.id) == Some(machine.as_str()))
+                    .map(|t| t.id.clone())
+                    .collect();
+                self.terms
+                    .retain(|t| far::machine_of(&t.id) != Some(machine.as_str()));
+                for id in there {
+                    if let Flow::Quit(code) = self.gone(&id).await? {
+                        return Ok(Flow::Quit(code));
+                    }
+                }
+                let tries = self.far_tries.get(&machine).copied().unwrap_or(0);
+                // Said when it goes, and the first time it can't be reached.
+                if was_up {
+                    self.flash(format!("{machine} went away: {why} · trying again"));
+                } else if tries == 0 {
+                    self.flash(format!("{machine} can't be reached: {why}"));
+                }
+                self.far_tries.insert(machine.clone(), tries + 1);
+                if let Some(m) = self.machines.iter().find(|m| m.name == machine) {
+                    far::reach(m.clone(), far::again_after(tries), self.far_tx.clone());
+                }
+                if self.review.is_some() {
+                    self.refresh_review().await?;
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
     fn current(&self) -> Option<&TerminalInfo> {
         let id = self.selected.as_ref()?;
         self.terms.iter().find(|t| &t.id == id)
@@ -1134,7 +1298,7 @@ impl Ui {
             Some(slot) => *slot = t,
             None => {
                 self.terms.push(t);
-                self.terms.sort_by_key(|t| sort_key(&t.id));
+                self.sort_terms();
             }
         }
     }
@@ -1163,7 +1327,7 @@ impl Ui {
             self.notices_shown.remove(&t.id);
             self.flash_notice(&t);
         }
-        if let Ok(v) = self.client.call("terminal.ack", json!({"id": id})).await
+        if let Ok(v) = self.call("terminal.ack", json!({"id": id})).await
             && let Ok(t) = serde_json::from_value::<TerminalInfo>(v)
         {
             self.upsert(t);
@@ -1174,14 +1338,10 @@ impl Ui {
     /// Show a terminal in the focused pane, instead of the one it showed.
     async fn attach(&mut self, id: &str) -> Result<()> {
         if let Some(v) = self.views.remove(&self.panes.focus) {
-            let _ = self
-                .client
-                .call("terminal.detach", json!({"id": v.id}))
-                .await;
+            let _ = self.call("terminal.detach", json!({"id": v.id})).await;
         }
         let (rows, cols) = self.pane_size();
         let r = self
-            .client
             .call(
                 "terminal.attach",
                 json!({"id": id, "rows": rows, "cols": cols}),
@@ -1210,9 +1370,13 @@ impl Ui {
 
     async fn new_shell(&mut self) -> Result<()> {
         let (rows, cols) = self.pane_size();
-        // New shells start where the current one is. Only a local server gets our env;
-        // over --via the server is another machine and uses its own login env.
-        let params = if self.local {
+        // New shells start where the current one is, on its machine. Only a local server
+        // gets our env; another machine's uses its own login env.
+        let machine = self
+            .current()
+            .and_then(|t| far::machine_of(&t.id))
+            .map(str::to_string);
+        let params = if self.local && machine.is_none() {
             let cwd = self
                 .current()
                 .map(|t| t.cwd.clone())
@@ -1227,7 +1391,9 @@ impl Ui {
         } else {
             json!({"cwd": self.current().map(|t| t.cwd.clone()), "rows": rows, "cols": cols})
         };
-        let v = self.client.call("terminal.run", params).await?;
+        let v = self
+            .call_on(machine.as_deref(), "terminal.run", params)
+            .await?;
         let t: TerminalInfo = serde_json::from_value(v)?;
         let id = t.id.clone();
         self.upsert(t);
@@ -1280,12 +1446,10 @@ impl Ui {
             return Ok(());
         };
         if t.life == "running" || t.life == "restarting" {
-            self.client
-                .call("terminal.kill", json!({"id": t.id}))
-                .await?;
+            self.call("terminal.kill", json!({"id": t.id})).await?;
             self.flash(format!("ending {} ({})", t.name, t.id));
         } else {
-            let v = self.client.call("terminal.rm", json!({"id": t.id})).await?;
+            let v = self.call("terminal.rm", json!({"id": t.id})).await?;
             let w = &v["worktree"];
             if w["removed"] == true {
                 self.flash(format!(
@@ -1384,7 +1548,6 @@ impl Ui {
                 .as_ref()
                 .is_some_and(|n| now_ms().saturating_sub(n.at_ms) >= NOTICE_FRESH_MS);
         if let Err(e) = self
-            .client
             .call("terminal.send", json!({"id": id, "data": data}))
             .await
         {
@@ -1393,7 +1556,7 @@ impl Ui {
         // A notice on the terminal you're on waits until you look: typing into it is
         // looking, once the notice has been up long enough to be seen.
         if notice {
-            let _ = self.client.call("terminal.ack", json!({"id": id})).await;
+            let _ = self.call("terminal.ack", json!({"id": id})).await;
         }
     }
 
@@ -1405,7 +1568,6 @@ impl Ui {
                 continue;
             };
             let _ = self
-                .client
                 .call(
                     "terminal.resize",
                     json!({"id": id, "rows": body.height.max(2), "cols": body.width.max(2)}),
@@ -1550,7 +1712,6 @@ impl Ui {
                 b"x" => self.kill_or_remove().await,
                 b"r" => match self.current().map(|t| t.id.clone()) {
                     Some(id) => self
-                        .client
                         .call("terminal.restart", json!({"id": id}))
                         .await
                         .map(|_| ()),
@@ -1626,10 +1787,7 @@ impl Ui {
             self.flash("no scrollback from this server: it started before corral 0.8, and has it once it restarts");
             return Ok(false);
         }
-        let r = self
-            .client
-            .call("terminal.history", json!({"id": id}))
-            .await?;
+        let r = self.call("terminal.history", json!({"id": id})).await?;
         if r["alternate_screen"].as_bool() == Some(true) {
             self.flash("this program draws a full screen of its own: its own keys scroll it");
             return Ok(false);
@@ -2035,15 +2193,21 @@ impl Ui {
                 }
                 if mine && looked_at {
                     // You're looking at it; that's what ack means.
-                    let _ = self.client.call("terminal.ack", json!({"id": id})).await;
+                    let _ = self.call("terminal.ack", json!({"id": id})).await;
                 }
                 if turns_changed && self.review.is_some() {
                     self.refresh_review().await?;
                 }
             }
             "events.resync" => {
-                self.terms = serde_json::from_value(p["terminals"].clone()).unwrap_or_default();
-                self.terms.sort_by_key(|t| sort_key(&t.id));
+                // One machine's terminals: another machine's resync says which.
+                let fresh: Vec<TerminalInfo> =
+                    serde_json::from_value(p["terminals"].clone()).unwrap_or_default();
+                let machine = p["machine"].as_str().map(str::to_string);
+                self.terms
+                    .retain(|t| far::machine_of(&t.id) != machine.as_deref());
+                self.terms.extend(fresh);
+                self.sort_terms();
             }
             _ => {}
         }
@@ -2161,10 +2325,10 @@ impl Ui {
             let Some((id, name)) = kept.shown.get(&p) else {
                 continue;
             };
-            let t = live
-                .iter()
-                .find(|t| &t.id == id)
-                .or_else(|| live.iter().find(|t| &t.name == name));
+            let t = live.iter().find(|t| &t.id == id).or_else(|| {
+                live.iter()
+                    .find(|t| &t.name == name && far::machine_of(&t.id) == far::machine_of(id))
+            });
             if let Some(t) = t
                 && !found.values().any(|v| v == &t.id)
             {
@@ -2233,10 +2397,7 @@ impl Ui {
         }
         let p = self.panes.focus;
         if let Some(v) = self.views.remove(&p) {
-            let _ = self
-                .client
-                .call("terminal.detach", json!({"id": v.id}))
-                .await;
+            let _ = self.call("terminal.detach", json!({"id": v.id})).await;
         }
         self.panes.close(p);
         self.scroll = None;
@@ -2348,11 +2509,7 @@ impl Ui {
                         ));
                         continue;
                     }
-                    if let Err(e) = self
-                        .client
-                        .call("terminal.restart", json!({"id": t.id}))
-                        .await
-                    {
+                    if let Err(e) = self.call("terminal.restart", json!({"id": t.id})).await {
                         self.flash(format!("{e:#}"));
                     }
                 }
@@ -2402,11 +2559,7 @@ impl Ui {
     }
 
     async fn refresh_review(&mut self) -> Result<()> {
-        let v = self
-            .client
-            .call("turns.list", json!({"unreviewed": true}))
-            .await?;
-        let items: Vec<TurnInfo> = serde_json::from_value(v)?;
+        let items = self.unreviewed().await?;
         let Some(r) = self.review.as_mut() else {
             return Ok(());
         };
@@ -2446,7 +2599,6 @@ impl Ui {
             return Ok(());
         }
         let diff = self
-            .client
             .call("turns.diff", json!({"id": t.terminal, "turn": t.turn}))
             .await;
         let mut lines = Vec::new();
@@ -2543,7 +2695,6 @@ impl Ui {
             return;
         };
         let asked = self
-            .client
             .call("turns.ask", json!({"id": t.terminal, "turn": t.turn}))
             .await;
         match asked {
@@ -2585,7 +2736,6 @@ impl Ui {
             return Ok(());
         };
         let res = self
-            .client
             .call(
                 "turns.review",
                 json!({"id": t.terminal, "turn": t.turn, "action": action, "force": force}),
@@ -2675,7 +2825,7 @@ impl Ui {
                 b"o" | b"\r" => {
                     let target = self.review.as_ref().and_then(|r| r.items.get(r.sel)).map(|t| t.terminal.clone());
                     if let Some(id) = target {
-                        if let Ok(v) = self.client.call("terminal.get", json!({"id": id})).await
+                        if let Ok(v) = self.call("terminal.get", json!({"id": id})).await
                             && serde_json::from_value::<TerminalInfo>(v).is_ok_and(|t| t.restored)
                         {
                             self.flash("that turn is from an earlier run, restored from the ledger: there is no terminal to open");
@@ -2765,7 +2915,10 @@ impl Ui {
             let stats_w = plus.chars().count() + minus.chars().count();
             let sx = list_w.saturating_sub(stats_w as u16 + 1);
             let label = format!(
-                "{} · turn {}{}",
+                "{}{} · turn {}{}",
+                far::machine_of(&t.terminal)
+                    .map(|m| format!("{m}:"))
+                    .unwrap_or_default(),
                 t.name,
                 t.turn,
                 if t.inferred { "~" } else { "" }
@@ -3087,7 +3240,10 @@ impl Ui {
         let (history, terms) = greet(&client).await.ok()?;
         self.client = client;
         self.history = history;
-        self.terms = terms;
+        // The other machines' terminals stay: only this machine's server restarted.
+        self.terms.retain(|t| far::machine_of(&t.id).is_some());
+        self.terms.extend(terms);
+        self.sort_terms();
         self.away = None;
         self.ended = false;
         self.scroll = None;
@@ -3139,6 +3295,17 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     let mut notes = client.take_notes();
     let (history, terms) = greet(&client).await?;
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (far_tx, mut far_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (machines, unread) = match opts.machines {
+        true => match crate::machines::load() {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        },
+        false => (Vec::new(), None),
+    };
+    for m in &machines {
+        far::reach(m.clone(), Duration::ZERO, far_tx.clone());
+    }
     let mut ui = Ui {
         client,
         terms,
@@ -3175,7 +3342,27 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         ended: false,
         session: opts.session.clone(),
         via: opts.via.clone(),
+        machines,
+        far: HashMap::new(),
+        far_tx,
+        far_tries: HashMap::new(),
     };
+    if let Some(e) = unread {
+        ui.flash(format!("other machines: {e}"));
+    }
+    // A moment for the other machines to answer, so the panes that showed their
+    // terminals come back too. One that answers later joins then.
+    let until = tokio::time::Instant::now() + FAR_FIRST_WAIT;
+    let mut heard = 0;
+    while heard < ui.machines.len() {
+        let Ok(Some(ev)) = tokio::time::timeout_at(until, far_rx.recv()).await else {
+            break;
+        };
+        if matches!(ev, far::FarEvent::Up { .. } | far::FarEvent::Down { .. }) {
+            heard += 1;
+        }
+        ui.on_far(ev).await?;
+    }
 
     crossterm::terminal::enable_raw_mode()?;
     let restore = Restore;
@@ -3209,7 +3396,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         }
     }
 
-    let result = event_loop(&mut ui, &mut terminal, &mut notes).await;
+    let result = event_loop(&mut ui, &mut terminal, &mut notes, &mut far_rx).await;
     drop(terminal);
     drop(restore);
     let code = result?;
@@ -3220,7 +3407,6 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
     if opts.exit_with_program
         && let Some(id) = opts.focus
         && let Ok(r) = ui
-            .client
             .call("terminal.read", json!({"id": id, "lines": 2000}))
             .await
     {
@@ -3233,6 +3419,7 @@ async fn event_loop(
     ui: &mut Ui,
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     notes: &mut tokio::sync::mpsc::UnboundedReceiver<Note>,
+    far: &mut tokio::sync::mpsc::UnboundedReceiver<far::FarEvent>,
 ) -> Result<i32> {
     let mut stdin = tokio::io::stdin();
     let mut buf = vec![0u8; 8192];
@@ -3283,6 +3470,12 @@ async fn event_loop(
                     if let Flow::Quit(code) = ui.on_note(note).await? {
                         return Ok(code);
                     }
+                }
+                dirty = true;
+            }
+            Some(ev) = far.recv() => {
+                if let Flow::Quit(code) = ui.on_far(ev).await? {
+                    return Ok(code);
                 }
                 dirty = true;
             }

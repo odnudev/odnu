@@ -6433,3 +6433,75 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn the_tui_shows_every_machines_terminals_and_types_into_one_there() {
+    // The TUI runs on the inner session; the outer one, where its own terminal is,
+    // stands in for the machine box.
+    let s = Server::start(&format!(
+        "[[machine]]\nname = \"box\"\nvia = \"{BIN} connect\"\n"
+    ));
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "near",
+        "--",
+        "sleep",
+        "600",
+    ]);
+    let far = first_field(&s.ok(&["run", "--bg", "--name", "far", "--", "cat"]));
+    assert_eq!(far, "t1");
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    // This machine's terminal first, then box's, each marked with its machine.
+    s.eventually("both machines", Duration::from_secs(8), || {
+        let text = screen();
+        let side: Vec<&str> = text
+            .lines()
+            .map(|l| l.split('│').next().unwrap_or(""))
+            .collect();
+        let near = side.iter().position(|l| l.contains("near"));
+        let far = side.iter().position(|l| l.contains(" far "));
+        (!(near.is_some()
+            && far.is_some_and(|f| f > near.unwrap() && side[f + 1].contains("box · "))))
+        .then_some(text)
+    });
+    // Picked (the second in the list), it shows in the pane, named box:t1, and what is
+    // typed goes to it there.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "2"]);
+    s.eventually("far in the pane", Duration::from_secs(5), || {
+        let text = screen();
+        let pane = right_of_sidebar(&text);
+        (!pane.first().is_some_and(|h| h.contains("far box:t1"))).then_some(text)
+    });
+    s.ok(&["send", &tui, "hello from the tui"]);
+    s.eventually("typed there", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &far]);
+        (text.matches("hello from the tui").count() < 2).then_some(text)
+    });
+    // Ctrl-b c starts the new shell on box too, beside far.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "c"]);
+    s.eventually("a shell on box", Duration::from_secs(5), || {
+        let list = s.ok(&["ls"]);
+        (list.lines().count() < 4).then_some(list)
+    });
+    assert_eq!(
+        s.ok(&["--session", "inner", "ls"]).lines().count(),
+        2,
+        "none here"
+    );
+    // box's server going away takes its terminals out of the list, and says so.
+    s.ok(&["server", "stop"]);
+    std::thread::sleep(Duration::from_millis(500));
+    s.eventually("box gone", Duration::from_secs(8), || {
+        let text = screen();
+        (!(text.contains("box went away") && !text.contains(" far "))).then_some(text)
+    });
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "d"]);
+}

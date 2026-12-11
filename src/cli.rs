@@ -189,6 +189,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     local,
                     session: session.clone(),
                     via: via.clone(),
+                    machines: local,
                 },
             )
             .await
@@ -258,6 +259,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         local,
                         session: session.clone(),
                         via: via.clone(),
+                        machines: false,
                     },
                 )
                 .await;
@@ -488,6 +490,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     local,
                     session: session.clone(),
                     via: via.clone(),
+                    machines: false,
                 },
             )
             .await
@@ -1028,6 +1031,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     local,
                     session: session.clone(),
                     via: via.clone(),
+                    machines: local,
                 },
             )
             .await
