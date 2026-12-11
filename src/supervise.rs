@@ -88,6 +88,9 @@ pub struct Config {
     /// itself doesn't use them, and a mistake in one never stops it.
     #[serde(default, rename = "machine")]
     pub machines: Vec<crate::machines::Machine>,
+    /// `[notify]`: how Odnu tells you a terminal needs you.
+    #[serde(default)]
+    pub notify: crate::notify::Config,
 }
 
 #[derive(Clone, Debug, Deserialize)]

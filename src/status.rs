@@ -93,6 +93,14 @@ impl Kind {
             _ => return None,
         })
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Permission => "permission",
+            Kind::Question => "question",
+            Kind::Auth => "auth",
+        }
+    }
 }
 
 /// One record: exactly the keys from the last report that used its id.

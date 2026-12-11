@@ -45,7 +45,7 @@ Terminals are addressed by id (`t3`) or by name.
 |---|---|---|
 | `hello` | `client?` | `server, version, protocol, features[], methods[]` |
 | `rpc.methods` | — | `[{name, summary}]` |
-| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running` |
+| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running, notify[]` (where notifications go: `notify-send`, `osascript`, `windows`, `command`; none from a server before 0.21) |
 | `server.stop` | `kill?` | `{stopping: true, running, terminals: "kept" \| "ended"}`. By default every terminal keeps running, and the next server takes it over (feature `survive`). With `kill`, every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and none comes back. Then the server exits. A server from before 0.9 replies `{stopping: true}` only, and ends every terminal. One server runs per socket: a server started while the last one is still stopping waits for it. |
 
 ### Terminals

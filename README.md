@@ -39,6 +39,7 @@ Odnu is a deliberately different take on the agent-multiplexer idea:
 | **…with an honest fallback** | Programs that report nothing get an *inferred* `active`/`quiet` from output timing, labelled as inferred, kept out of the status records. Agents among them (Gemini CLI) get turns inferred from typing and quiet, marked as inferred. | A non-reporting program still shows signs of life, and nothing pretends to know more than it does. |
 | **Tools can report too** | `status.report` lets a hook, a gate or CI attach a record to a terminal under a source name. | Agent hooks can't emit OSC 7501 through the agent itself, so a tool outside the terminal needs another way to say "this pane needs you, and why". |
 | **Desktop notifications need you** | An OSC 777 `notify` from any program raises attention (`notice`) until you look, flashes in the TUI, and is kept on the turn it happened in. | Termaxa refuses a command under Claude Code by sending one through the agent's hook, and the agent keeps working, so no status ever shows the refusal. A notification that only pops up once is easy to miss. |
+| **What needs you reaches you** | When a terminal starts needing you, Odnu sends a desktop notification (notify-send on Linux, osascript on macOS, Windows' own from WSL), once, and runs a command of yours if you set one, say to reach your phone. | An agent waiting on you shouldn't wait on a script beside it. A program's words reach the desktop as text, never as code. |
 | **Terminals outlive the server** | Each program runs under a small holder process that keeps its terminal open. When the server stops, crashes or is upgraded, the programs keep running, and the next server takes them over: the same ids, screens, status and open turns. After a reboot they come back stopped, a key away from running again. | Upgrading Odnu, or a bug in it, must never cost you a running agent or the turn it is in. |
 | **Services are supervised terminals** | `[[service]]` entries run as terminals with a restart policy (backoff 1s→60s), the login shell's environment, and a whole-session kill on stop. | No orphaned watchers, no missing `PATH`, and you can attach to a service and read its logs like any other terminal. |
 | **One evolvable wire format** | JSON-RPC 2.0, one object per line. Unknown fields are ignored, and features are advertised in `hello`. | Clients and servers of different versions keep working together; no frozen binary codecs. |
@@ -743,7 +744,7 @@ The TUI flashes it in the footer (`⚠ claude t2 · Termaxa: refused: …`) and 
 terminal until you look. Having the terminal on screen doesn't count, since you may
 be away. Switching to it (Ctrl-b a), typing into it, or `odnu ack` does, and
 switching shows the refusal again first. `odnu turns` and the review queue mark
-the turn it happened in.
+the turn it happened in, and your desktop shows it too ([Notifications](#notifications)).
 
 A tool outside the terminal can report through the API:
 
@@ -756,6 +757,46 @@ odnu status "$ODNU_TERMINAL_ID" --source deploy --clear
 
 External records follow the spec's lifetime rules. `working`, `blocked` and
 `idle` records are dropped when the program exits; `done` and `error` records stay.
+
+## Notifications
+
+When a terminal starts needing you, Odnu sends a desktop notification: through
+`notify-send` on Linux, `osascript` on macOS, and Windows' own notifications from WSL.
+A question, a permission prompt, an error, a program that failed, a notification of
+its own (OSC 777) and an agent that's done each send one, once. The same thing again
+within 10 seconds sends no second one, since whoever answered is there. Nor does a
+program that ends or finishes within 3 seconds of you typing into it, the window an
+`odnu wrap` ran in being closed, or the reviewer agent finishing a review (its answers
+come as notes). On Linux it takes a display: a server started over SSH sends none.
+
+```toml
+# ~/.config/odnu/config.toml
+[notify]
+# desktop = false     # no desktop notifications
+# reasons = ["blocked", "notice"]
+#                     # only these (default: blocked, error, exited, notice and
+#                     # done; bell is the one left out)
+# command = ["sh", "-c", "curl -s -H \"Title: $ODNU_TITLE\" -d \"$ODNU_BODY\" ntfy.sh/a-name-no-one-would-guess"]
+#                     # run for each one too, with ODNU_TITLE, ODNU_BODY,
+#                     # ODNU_REASON, ODNU_KIND, ODNU_ID and ODNU_NAME set
+```
+
+That command sends each one to your phone through [ntfy](https://ntfy.sh). Anyone who
+knows a topic's name there can read it, so pick one no one would guess, or run your
+own. The words reach a command, and the desktop, as arguments or in the environment,
+never inside a script: nothing a program says can make them run anything.
+
+The server reads this when it starts: after a change, `odnu server stop`, and the next
+`odnu` starts one that has it, your terminals still running. `odnu server status` says
+where notifications go (`"notify": ["notify-send"]`). To see one:
+
+```sh
+odnu run --bg --name try -- sh -c "printf '\033]777;notify;Odnu;Is this on?\007'; sleep 60"
+```
+
+macOS shows them as Script Editor's, and Windows as Windows PowerShell's: if none
+appear, check that their notifications are allowed. A terminal on another machine is
+notified there, by that machine's server.
 
 ## Services
 
@@ -780,8 +821,8 @@ Services start with the server, get the environment your login shell would
 give, restart with backoff, keep running when the server restarts, and are ended
 (with their whole session) by `odnu server stop --kill`.
 `examples/attention-service.sh` is a complete one: it follows `odnu events` and
-announces every terminal that starts needing you. Swap its `print` for
-`notify-send`, `osascript`, or a webhook.
+prints every terminal that starts needing you, a start for anything
+[Notifications](#notifications) don't do.
 
 ## Other machines
 
@@ -895,6 +936,19 @@ publishes. What they check:
   switch to it (also when the TUI starts after it arrived), type into it, or pick
   it again. A key typed as it arrives leaves it; one typed three seconds later acks
   it.
+- **Notifications:** a terminal that starts needing you sends one notification,
+  through a command in the config with it in the environment: a question, a
+  permission prompt, a finish, a program that fails, and a notice from any program.
+  The same report again sends nothing, nor does the same reason right after it was
+  answered or with another in between, nor a finish right after typing. A wrapped
+  program that fails sends one, and a wrapper whose window is closed doesn't. The
+  next server takes over a terminal that needed you without notifying it again, and
+  notifies what's new. With a display, the desktop's own tool gets the title and
+  text, for the reasons the config names only. Stand-ins for notify-send, osascript
+  and Windows' PowerShell come first on every test server's PATH, so no test shows
+  one on the desktop of whoever runs it. Unit tests check that a program's words
+  reach each tool as arguments or in its environment, never inside a script, and
+  that Windows is reached through a WSL session still open.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,
@@ -1380,7 +1434,10 @@ repository, and Codex or Gemini CLI with a real model.
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](SECURITY.md) says what
   Odnu protects and what it doesn't, and how to report a problem.
-- **Notifications:** desktop and phone notifications are left to services (see the example).
+- **Notifications:** a terminal on another machine is notified on that machine, by
+  its server, not on the one you're at. Clicking one doesn't take you to the
+  terminal. The real notify-send has been tried against a stand-in desktop; osascript
+  and Windows' notifications only with stand-ins so far.
 - **Reviews:** the review command and the reviewer agent are tested with stand-ins,
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). A review the review command hasn't finished when the
@@ -1406,6 +1463,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
+| `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |
