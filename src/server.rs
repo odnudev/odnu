@@ -2943,7 +2943,9 @@ fn start(
             .terms
             .values()
             .filter(|o| {
+                // One being killed doesn't count, even before its exit is heard.
                 !o.restored
+                    && !o.stop_requested
                     && matches!(o.life, Life::Running { .. } | Life::Waiting { .. })
                     && (o.status.reported || !o.turns.is_empty() || is_agent(&o.spec.argv))
                     && o.in_checkout(root)

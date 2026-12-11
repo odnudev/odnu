@@ -5526,6 +5526,7 @@ fn an_agent_started_with_a_worktree_works_in_a_checkout_of_its_own() {
         said, "",
         "sh -c isn't an agent by name, so nothing was looked for"
     );
+    // Killed, it doesn't count any more, even before its exit is heard.
     s.ok(&["kill", &first]);
     let (first, said) = run(&["--", claude]);
     assert_eq!(said, "");
