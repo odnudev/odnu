@@ -58,7 +58,10 @@ pane ends the agent in Odnu too, with no turn left open.
 --wrap-in herdr does the same in panes of a herdr server of the trial's own, and also checks
 that herdr sees the pane's program as the agent, knows which agent it is, and (for Claude
 Code) shows it at rest after each turn. herdr only tracks agents it knows by name, so there
-the stand-in agent runs under the name `claude`.
+the stand-in agent runs under the name `claude`. herdr's previews since Dec 5, 2026 read
+OSC 7501 instead, for a program that reports: there the stand-in is known by its own
+reports, passed on by odnu wrap, and herdr must show it blocked while it waits for an
+answer and at rest after each turn.
 
 With --interface as well, herdr's own interface is attached to that server, in a tmux window
 of the trial's own, and prompts are typed through it: each agent's pane is focused with
@@ -113,7 +116,12 @@ def log(msg):
 class Odnu:
     def __init__(self, exe, runtime):
         self.exe = exe
-        self.env = dict(os.environ, ODNU_RUNTIME_DIR=str(runtime), ODNU_STATE_DIR=str(Path(runtime) / "state"), ODNU_CONFIG="/nonexistent")
+        # A config of the trial's own: Odnu doesn't offer Termaxa, whose question would
+        # take the first keys typed into a stand-in named claude. Tasks that want
+        # Termaxa set it up themselves.
+        config = Path(runtime) / "config.toml"
+        config.write_text("[termaxa]\nwatch = false\n")
+        self.env = dict(os.environ, ODNU_RUNTIME_DIR=str(runtime), ODNU_STATE_DIR=str(Path(runtime) / "state"), ODNU_CONFIG=str(config))
         for k in ("ODNU_SOCKET", "ODNU_TERMINAL_ID"):
             self.env.pop(k, None)
         self.socket = Path(runtime) / "default.sock"
@@ -546,10 +554,14 @@ class Trial:
 
     def interface_shows(self, scenario, pane):
         """herdr's sidebar row for the pane names the agent, and (for Claude Code) shows it
-        at rest. The stand-in's state means nothing to herdr, so any state goes there."""
+        at rest. A herdr that reads the stand-in's own reports names it as they do and shows
+        their state; to one that doesn't, the stand-in's state means nothing, so any goes."""
         label = self.labels.get(pane, pane)
-        state = "idle|done" if self.agent == "claude" else r"\w+"
-        rx = re.compile(rf"{re.escape(label)}\W.*?\bclaude\b.*?\b(?:{state})\b")
+        agent, _ = self.herdr_agent(pane)
+        reported = self.herdr_reads_reports(agent)
+        name = agent if reported else "claude"
+        state = "idle|done" if self.agent == "claude" or reported else r"\w+"
+        rx = re.compile(rf"{re.escape(label)}\W.*?\b{re.escape(name)}\b.*?\b(?:{state})\b")
         deadline = time.time() + 10
         hit = None
         while True:
@@ -559,8 +571,8 @@ class Trial:
             time.sleep(0.5)
         if not hit:
             self.save_interface(f"{scenario}-{label}")
-        rest = " at rest" if self.agent == "claude" else ""
-        self.check(scenario, f"herdr's interface shows the agent{rest}", hit, repr(hit) if hit else f"no row with {label}, claude and a state; see interface-{scenario}-{label}.txt")
+        rest = " at rest" if self.agent == "claude" or reported else ""
+        self.check(scenario, f"herdr's interface shows the agent{rest}", hit, repr(hit) if hit else f"no row with {label}, {name} and a state; see interface-{scenario}-{label}.txt")
 
     def stand_in_named(self, name, argv):
         """The stand-in agent under a real agent's name, since herdr only tracks agents it
@@ -662,18 +674,51 @@ class Trial:
         if self.interface:
             self.interface_shows(scenario, pane)
 
+    def herdr_agent(self, pane):
+        """The agent herdr has in the pane, and its status, as `herdr pane get` gives them."""
+        info = self.herdr("pane", "get", pane, check=False)
+        agent = (found(info, "agent") or [None])[0]
+        return agent, str((found(info, "agent_status") or [""])[0]).lower()
+
+    def herdr_reads_reports(self, agent):
+        """herdr took the stand-in's own OSC 7501 reports, passed on by odnu wrap, over the
+        process's name: herdr's previews since Dec 5, 2026 do. The stand-in reports itself as
+        fake-agent, which herdr doesn't know, so herdr no longer names it claude."""
+        return self.agent == "fake" and agent not in (None, "claude")
+
     def herdr_state(self, scenario, pane):
-        """herdr knows which agent is in the pane, and (for Claude Code, whose screen herdr
-        reads) shows it at rest once the turn is over."""
+        """herdr knows which agent is in the pane, and shows it at rest once the turn is over:
+        Claude Code by its screen, the stand-in by its own reports where herdr reads them. A
+        herdr that doesn't names the stand-in by its process, claude."""
         deadline = time.time() + 10
         while True:
-            info = self.herdr("pane", "get", pane, check=False)
-            agent = (found(info, "agent") or [None])[0]
-            status = str((found(info, "agent_status") or [""])[0]).lower()
-            if agent == "claude" and (self.agent != "claude" or status in ("idle", "done")) or time.time() > deadline:
+            agent, status = self.herdr_agent(pane)
+            at_rest = status in ("idle", "done")
+            if self.herdr_reads_reports(agent) and at_rest:
+                break
+            if agent == "claude" and (self.agent != "claude" or at_rest) or time.time() > deadline:
                 break
             time.sleep(0.5)
-        self.check(scenario, "herdr recognises the agent", agent == "claude", f"agent={agent!r}, status={status!r}")
+        if self.herdr_reads_reports(agent):
+            self.check(scenario, "herdr shows the agent at rest, from its own report", at_rest, f"agent={agent!r}, status={status!r}")
+        else:
+            self.check(scenario, "herdr recognises the agent", agent == "claude", f"agent={agent!r}, status={status!r}")
+
+    def herdr_blocked(self, scenario, tid):
+        """While the stand-in waits for an answer, a herdr that reads its reports shows it
+        blocked. Checked only there: an older herdr reads the stand-in's screen as Claude
+        Code's, and that says nothing about this prompt."""
+        pane = self.panes.get(tid)
+        if not pane or self.wrap != "herdr" or self.agent != "fake":
+            return
+        deadline = time.time() + 5
+        while True:
+            agent, status = self.herdr_agent(pane)
+            if status == "blocked" or time.time() > deadline:
+                break
+            time.sleep(0.3)
+        if self.herdr_reads_reports(agent):
+            self.check(scenario, "herdr shows the agent blocked, from its own report", status == "blocked", f"agent={agent!r}, status={status!r}")
         if self.agent == "claude":
             self.check(scenario, "herdr shows the agent at rest after the turn", status in ("idle", "done"), f"status={status!r}")
 
@@ -909,6 +954,7 @@ class Trial:
                         raise NotLoggedIn(att.get("msg"))
                     blocked.append({"kind": att.get("kind"), "msg": att.get("msg"), "turn_open": t.get("turn_open")})
                     log(f"  blocked ({att.get('kind')}): {att.get('msg')!r}; {verb if att.get('kind') == 'permission' else 'dismissing (not a permission prompt)'}")
+                    self.herdr_blocked(scenario, tid)
                     self.answer(tid, self.policy(scenario, att, on_block, never))
                     answered = key
             else:

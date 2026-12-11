@@ -6,13 +6,16 @@
 #   docker run --rm -v odnu-home:/home/node -v "$PWD/trial-out:/out" odnu-trial-herdr herdr
 #
 # herdr is built from source. Its rust-toolchain.toml picks the Rust version, and its
-# terminal library needs Zig 0.16.0, taken from PyPI's ziglang package.
+# terminal library needs Zig 0.16.0, taken from PyPI's ziglang package. HERDR_VERSION is
+# any tag of herdr's, its previews included:
+#
+#   docker build -t odnu-trial-herdr --build-arg HERDR_VERSION=preview-2026-12-05-47171967debc -f docker/Dockerfile.herdr .
 FROM rust:1-bookworm AS herdr
 ARG HERDR_VERSION=v0.9.5
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --break-system-packages --target /opt/zig ziglang==0.16.0
-RUN git clone --quiet --depth 1 --branch "$HERDR_VERSION" https://github.com/ogulcancelik/herdr /src/herdr
+RUN git clone --quiet --depth 1 --branch "$HERDR_VERSION" https://github.com/herdrdev/herdr /src/herdr
 WORKDIR /src/herdr
 RUN ZIG=/opt/zig/ziglang/zig cargo build --release --locked
 
