@@ -118,6 +118,11 @@ pub enum Cmd {
         /// itself for Gemini CLI.
         #[arg(long)]
         infer_turns: bool,
+        /// Run it in a git worktree of its own, as `odnu run --worktree` does:
+        /// REPO.worktrees/NAME, on the branch odnu/NAME. NAME is its name in Odnu
+        /// unless given as --worktree=NAME.
+        #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        worktree: Option<String>,
         /// The program and its arguments, e.g. `-- claude`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,

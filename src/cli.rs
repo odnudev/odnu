@@ -161,6 +161,7 @@ async fn run(cli: Cli) -> Result<i32> {
             labels,
             no_ledger,
             infer_turns,
+            worktree,
             argv,
         } => {
             if via.is_some() {
@@ -174,6 +175,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 labels: pairs(&labels)?,
                 ledger: !no_ledger,
                 infer_turns: infer_turns.then_some(true),
+                worktree,
                 argv,
             })
             .await
@@ -1521,7 +1523,7 @@ async fn review(
 
 /// What `odnu run` says about where it started the program: in a worktree of its own,
 /// or in a checkout where other agents work too.
-fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
+pub(crate) fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(w) = &t.worktree {
         let more = &reply["worktree"];

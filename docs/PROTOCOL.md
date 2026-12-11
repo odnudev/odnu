@@ -174,7 +174,7 @@ feeds the server a terminal for it (feature `wrap`):
 
 | method | params | result |
 |---|---|---|
-| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?`, `infer_turns?` (as for `terminal.run`), `resume?`, `session?` | TerminalInfo with `wrapped: true`, and `session`: the run the terminal is |
+| `wrap.open` | `argv`, `cwd`, `name?`, `labels?`, `rows?`, `cols?`, `ledger?`, `infer_turns?`, `worktree?` (as for `terminal.run`; not with `resume`), `resume?`, `session?` | TerminalInfo with `wrapped: true`, and `session`: the run the terminal is. With `worktree`, its `cwd` is where the wrapper starts the program, in the worktree, and `worktree` says whether it was `created` (with `from` and `dirty`) |
 | `wrap.started` | `id`, `pid` | `ok` |
 | `wrap.output` (notification) | `id`, `data` (base64): what the program wrote | |
 | `wrap.typed` (notification) | `id`, `data` (base64): what was typed in the outer terminal, kept for the next turn's prompt | |
