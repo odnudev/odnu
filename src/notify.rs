@@ -2,9 +2,10 @@
 //! desktop notification (notify-send on Linux, osascript on macOS, Windows' own from
 //! WSL) and through a command of your own, say one that reaches your phone. `Rules`
 //! decide when, for this machine's terminals and, followed from here, every other
-//! machine's in the config; a thread of this module's runs the commands, so a slow one
-//! holds nothing up. The words go to every command as arguments or in its environment,
-//! never inside a script, whatever a program put in them.
+//! machine's in the config; a thread of this module's runs the commands, each way's in
+//! the order things happened, so a slow one holds up nothing but its own. The words go
+//! to every command as arguments or in its environment, never inside a script, whatever
+//! a program put in them.
 
 use crate::far::{self, FarEvent};
 use crate::machines::Machine;
@@ -564,10 +565,10 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
     c
 }
 
-/// At most this many commands run at once; the rest wait their turn.
-const RUNNING_MAX: usize = 4;
 /// A command still running after this long is ended, with all it started.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// At most this many notifications wait for one way: past it, the oldest is dropped.
+const WAITING_MAX: usize = 50;
 
 /// Sends notifications, on a thread of its own.
 #[derive(Clone)]
@@ -637,16 +638,64 @@ impl Notifier {
     }
 }
 
-/// Every notification, every way, as they come; a few commands at a time, each given
-/// `TIMEOUT`.
+/// One way's notifications: sent one at a time, in the order they came.
+struct Lane {
+    name: &'static str,
+    waiting: VecDeque<Command>,
+    running: Option<(Child, Instant)>,
+}
+
+impl Lane {
+    /// Whether the command it runs has ended, or was ended for running past `TIMEOUT`.
+    fn ended(&mut self) -> bool {
+        let Some((child, started)) = &mut self.running else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    eprintln!("notify: {} failed ({status})", self.name);
+                }
+                true
+            }
+            Ok(None) if started.elapsed() > TIMEOUT => {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                eprintln!(
+                    "notify: {} still ran after {}s, ended",
+                    self.name,
+                    TIMEOUT.as_secs()
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("notify: {}: {e}", self.name);
+                true
+            }
+        }
+    }
+}
+
+/// Every notification, every way, as they come. Each way sends them one at a time, in
+/// the order they came, so they show in the order things happened; the ways run side by
+/// side, so a slow one holds up no other. Each command gets `TIMEOUT`.
 fn send_all(rx: mpsc::Receiver<Note>, ways: Vec<Way>, env: Vec<(String, String)>) {
-    let mut waiting: VecDeque<(&'static str, Command)> = VecDeque::new();
-    let mut running: Vec<(&'static str, Child, Instant)> = Vec::new();
+    let mut lanes: Vec<Lane> = ways
+        .iter()
+        .map(|w| Lane {
+            name: w.name(),
+            waiting: VecDeque::new(),
+            running: None,
+        })
+        .collect();
     loop {
-        let wait = if running.is_empty() && waiting.is_empty() {
-            Duration::from_secs(3600)
-        } else {
-            Duration::from_millis(100)
+        let busy = lanes
+            .iter()
+            .any(|l| l.running.is_some() || !l.waiting.is_empty());
+        let wait = match busy {
+            true => Duration::from_millis(20),
+            false => Duration::from_secs(3600),
         };
         let mut next = match rx.recv_timeout(wait) {
             Ok(n) => Some(n),
@@ -654,39 +703,29 @@ fn send_all(rx: mpsc::Receiver<Note>, ways: Vec<Way>, env: Vec<(String, String)>
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         while let Some(n) = next {
-            for way in &ways {
-                waiting.push_back((way.name(), command(way, &n, &env)));
+            for (way, lane) in ways.iter().zip(&mut lanes) {
+                if lane.waiting.len() >= WAITING_MAX {
+                    lane.waiting.pop_front();
+                    eprintln!(
+                        "notify: {} is behind; the oldest waiting is dropped",
+                        lane.name
+                    );
+                }
+                lane.waiting.push_back(command(way, &n, &env));
             }
             next = rx.try_recv().ok();
         }
-        running.retain_mut(|(name, child, started)| match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    eprintln!("notify: {name} failed ({status})");
+        for lane in &mut lanes {
+            if lane.ended() {
+                lane.running = None;
+            }
+            while lane.running.is_none()
+                && let Some(mut c) = lane.waiting.pop_front()
+            {
+                match c.spawn() {
+                    Ok(child) => lane.running = Some((child, Instant::now())),
+                    Err(e) => eprintln!("notify: {}: {e}", lane.name),
                 }
-                false
-            }
-            Ok(None) if started.elapsed() > TIMEOUT => {
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                let _ = child.wait();
-                eprintln!(
-                    "notify: {name} still ran after {}s, ended",
-                    TIMEOUT.as_secs()
-                );
-                false
-            }
-            Ok(None) => true,
-            Err(e) => {
-                eprintln!("notify: {name}: {e}");
-                false
-            }
-        });
-        while running.len() < RUNNING_MAX
-            && let Some((name, mut c)) = waiting.pop_front()
-        {
-            match c.spawn() {
-                Ok(child) => running.push((name, child, Instant::now())),
-                Err(e) => eprintln!("notify: {name}: {e}"),
             }
         }
     }
@@ -1046,15 +1085,56 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut lines: Vec<&str> = text.lines().collect();
-        lines.sort();
+        // In the order they came.
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,
             [
-                "done|box:t5|box|job-2 on box is done|",
-                "error|t4||job hit an error|it broke"
+                "error|t4||job hit an error|it broke",
+                "done|box:t5|box|job-2 on box is done|"
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_way_sends_in_the_order_things_happened_however_long_one_takes() {
+        let dir = std::env::temp_dir().join(format!("odnu-notify-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("notes");
+        let _ = std::fs::remove_file(&out);
+        let cfg = Config {
+            desktop: Some(false),
+            // The first is slow to send; the rest are quick.
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "[ \"$ODNU_ID\" = t1 ] && sleep 0.5; printf '%s\\n' \"$ODNU_ID\" >> \"$0\"".into(),
+                out.to_string_lossy().into_owned(),
+            ],
+            reasons: None,
+            machines: None,
+        };
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let n = Notifier::start_on(&cfg, env, System::Linux).unwrap();
+        for id in ["t1", "t2", "t3", "t4"] {
+            n.send(Note::new(
+                id.into(),
+                "job",
+                None,
+                &attention("done", None, None),
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.lines().count() >= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["t1", "t2", "t3", "t4"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
