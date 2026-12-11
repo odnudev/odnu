@@ -1,7 +1,8 @@
-//! The other machines in the config, for the TUI: one connection to each machine's
-//! server, kept up while the TUI runs. Their terminals join this machine's, named
-//! `NAME:ID` (`box:t3`) wherever an id appears in what their servers send, and a call
-//! about one goes to its machine with the id it has there.
+//! The other machines in the config, followed: one connection to each machine's
+//! server, for as long as the TUI, `odnu events --all` or the server's notifications
+//! want it. Their terminals join this machine's, named `NAME:ID` (`box:t3`) wherever
+//! an id appears in what their servers send, and a call about one goes to its machine
+//! with the id it has there.
 
 use crate::client::{Client, Note};
 use crate::machines::Machine;
@@ -11,18 +12,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// What happens with the other machines, as the TUI hears of it.
+/// What happens with the other machines, as whoever follows them hears of it.
 pub enum FarEvent {
-    /// A machine's server answered: the connection to it, and its terminals.
+    /// A machine's server answered: the connection to it, and its terminals as of
+    /// event `seq` there.
     Up {
         machine: String,
         client: Arc<Client>,
         terms: Vec<TerminalInfo>,
+        seq: u64,
     },
     /// What a machine's server sent, its ids named `NAME:ID`.
     Note(Note),
     /// A machine couldn't be reached, or its connection ended: why, in a line.
     Down { machine: String, why: String },
+    /// The machine's server is this machine's own, listed as another (a config shared
+    /// between machines): not followed, since its terminals are here already.
+    Itself { machine: String },
+}
+
+/// What a connection to a machine is for.
+#[derive(Clone)]
+pub struct Follow {
+    /// The name it greets the machine's server with, as `hello`'s `client`.
+    pub client: &'static str,
+    /// `events.subscribe`'s params there: which terminals.
+    pub subscribe: Value,
+    /// This machine's own server's `instance`, to know it again under another name.
+    pub own: Option<String>,
 }
 
 /// How long a machine has to answer, each time it is reached.
@@ -67,8 +84,8 @@ pub fn rename(m: &str, v: &mut Value) {
 
 /// Reach machine `m` after `after`, and keep the connection while it lasts: `Up` with
 /// its terminals, then each thing its server sends, then `Down` once it ends. `Down`
-/// alone when it can't be reached.
-pub fn reach(m: Machine, after: Duration, tx: UnboundedSender<FarEvent>) {
+/// alone when it can't be reached, and `Itself` alone when it is this machine.
+pub fn reach(m: Machine, after: Duration, follow: Follow, tx: UnboundedSender<FarEvent>) {
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
         let machine = m.name.clone();
@@ -83,8 +100,13 @@ pub fn reach(m: Machine, after: Duration, tx: UnboundedSender<FarEvent>) {
             }
         };
         let mut notes = client.take_notes();
-        let terms = match tokio::time::timeout(WAIT, greet(&client, &machine)).await {
-            Ok(Ok(terms)) => terms,
+        let (terms, seq) = match tokio::time::timeout(WAIT, greet(&client, &machine, &follow)).await
+        {
+            Ok(Ok(Greeted::Terms { terms, seq })) => (terms, seq),
+            Ok(Ok(Greeted::Itself)) => {
+                let _ = tx.send(FarEvent::Itself { machine });
+                return;
+            }
             Ok(Err(e)) => {
                 let why = client
                     .said_at_end(Duration::from_secs(1))
@@ -107,6 +129,7 @@ pub fn reach(m: Machine, after: Duration, tx: UnboundedSender<FarEvent>) {
             machine: machine.clone(),
             client: client.clone(),
             terms,
+            seq,
         };
         if tx.send(up).is_err() {
             return;
@@ -129,10 +152,18 @@ pub fn reach(m: Machine, after: Duration, tx: UnboundedSender<FarEvent>) {
     });
 }
 
+/// What a machine's server said to a greeting.
+enum Greeted {
+    /// Its terminals, named, as of event `seq` there.
+    Terms { terms: Vec<TerminalInfo>, seq: u64 },
+    /// It is this machine's own server.
+    Itself,
+}
+
 /// Greet machine `machine`'s server and take its terminals, named.
-async fn greet(client: &Client, machine: &str) -> Result<Vec<TerminalInfo>, String> {
+async fn greet(client: &Client, machine: &str, follow: &Follow) -> Result<Greeted, String> {
     let hello = client
-        .call("hello", json!({"client": "odnu-tui"}))
+        .call("hello", json!({"client": follow.client}))
         .await
         .map_err(|e| format!("{e:#}"))?;
     if hello["protocol"].as_u64() != Some(crate::proto::PROTOCOL as u64) {
@@ -143,12 +174,23 @@ async fn greet(client: &Client, machine: &str) -> Result<Vec<TerminalInfo>, Stri
             crate::proto::PROTOCOL
         ));
     }
+    if is_own(&hello, follow.own.as_deref()) {
+        return Ok(Greeted::Itself);
+    }
     let mut snap = client
-        .call("events.subscribe", json!({}))
+        .call("events.subscribe", follow.subscribe.clone())
         .await
         .map_err(|e| format!("{e:#}"))?;
     rename(machine, &mut snap["terminals"]);
-    serde_json::from_value(snap["terminals"].take()).map_err(|e| e.to_string())
+    let seq = snap["seq"].as_u64().unwrap_or(0);
+    let terms = serde_json::from_value(snap["terminals"].take()).map_err(|e| e.to_string())?;
+    Ok(Greeted::Terms { terms, seq })
+}
+
+/// Whether a server's `hello` is this machine's own server's, whose `instance` is
+/// `own`. A server from before Odnu 0.21 says none, and is taken as another.
+pub fn is_own(hello: &Value, own: Option<&str>) -> bool {
+    own.is_some_and(|own| hello["instance"].as_str() == Some(own))
 }
 
 /// How long to wait before reaching a machine again, after `tries` that failed:

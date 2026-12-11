@@ -778,7 +778,9 @@ come as notes). On Linux it takes a display: a server started over SSH sends non
 #                     # done; bell is the one left out)
 # command = ["sh", "-c", "curl -s -H \"Title: $ODNU_TITLE\" -d \"$ODNU_BODY\" ntfy.sh/a-name-no-one-would-guess"]
 #                     # run for each one too, with ODNU_TITLE, ODNU_BODY,
-#                     # ODNU_REASON, ODNU_KIND, ODNU_ID and ODNU_NAME set
+#                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME and, for a
+#                     # terminal on another machine, ODNU_MACHINE set
+# machines = false    # not for the other machines' terminals
 ```
 
 That command sends each one to your phone through [ntfy](https://ntfy.sh). Anyone who
@@ -795,8 +797,15 @@ odnu run --bg --name try -- sh -c "printf '\033]777;notify;Odnu;Is this on?\007'
 ```
 
 macOS shows them as Script Editor's, and Windows as Windows PowerShell's: if none
-appear, check that their notifications are allowed. A terminal on another machine is
-notified there, by that machine's server.
+appear, check that their notifications are allowed.
+
+The terminals of the [other machines](#other-machines) in the config are notified here
+too ("claude on box has a question"): the server follows each one while it runs,
+reaching it as the TUI does and trying again when it goes away, and `odnu server status`
+says how each is (`"notify_machines": {"box": "up"}`). What needs you there when it
+answers, it doesn't tell you of again. A machine whose own server notifies too, on a
+desktop of its own or through a `command`, still does: give a phone command to one of
+them only.
 
 ## Services
 
@@ -820,9 +829,9 @@ argv = ["sh", "/path/to/odnu/examples/attention-service.sh"]
 Services start with the server, get the environment your login shell would
 give, restart with backoff, keep running when the server restarts, and are ended
 (with their whole session) by `odnu server stop --kill`.
-`examples/attention-service.sh` is a complete one: it follows `odnu events` and
-prints every terminal that starts needing you, a start for anything
-[Notifications](#notifications) don't do.
+`examples/attention-service.sh` is a complete one: it follows `odnu events --all` and
+prints every terminal that starts needing you, on any machine in the config, a start
+for anything [Notifications](#notifications) don't do.
 
 ## Other machines
 
@@ -856,6 +865,12 @@ $ odnu send box:t1 "and the tests"
 - **`odnu ls --all`** lists this machine's terminals, then every machine's, asked at
   once, as `NAME:ID`. One that doesn't answer within 10 seconds, or whose command
   fails, gets a line saying why. `--json` adds each one's `machine`.
+- **`odnu events --all`** gives every machine's events in one stream: this machine's
+  as `odnu events` does, then each machine's as it answers, a snapshot with its
+  `machine`, ids `NAME:ID`, and each event after saying its `machine` too. One that
+  can't be reached, or goes away, gets a line, `{"type": "down", "machine": "box",
+  "why": "..."}`, and is tried again as the TUI does: its next snapshot says it is
+  back. A service that follows it sees every machine's terminals.
 - **`NAME:ID` names a terminal there** for any command that takes one: `odnu diff
   box:t1`, `odnu attach box:t2`. An id whose part before the `:` isn't a machine's
   name is this machine's.
@@ -863,6 +878,9 @@ $ odnu send box:t1 "and the tests"
   starts one there, `odnu --machine box` opens the TUI on box's terminals.
 - **`odnu machines`** checks them: each one's Odnu version and how many terminals it
   has, or why it didn't answer.
+- **A machine that is this one**, as a config shared between machines lists it, is
+  known by its server and left out: `odnu ls --all` and `odnu machines` say "this
+  machine", and its terminals show once, in the TUI and everywhere else.
 - **The TUI shows them all.** `odnu ui` lists every machine's terminals after this
   machine's, each marked with its machine. Picking one shows it, what you type goes to
   it, and Ctrl-b c starts a shell on the machine of the terminal you're on. The board
@@ -1152,9 +1170,14 @@ publishes. What they check:
   and says why a machine whose command fails didn't answer; `NAME:ID` and `--machine`
   reach a terminal there, start one and read it; `odnu machines` gives each one's
   version and terminals; a machine not in the config, and two servers named at once,
-  are refused. Unit tests cover the names a machine can have, `NAME:ID`, and machines
-  asked at once: one that answers, one whose command fails (its last words are why),
-  one whose server refuses, and one too slow.
+  are refused. `odnu events --all` gives this machine's events, then each machine's
+  snapshot and events, ids `NAME:ID`, and a line for one that can't be reached. A
+  machine listed that is this one is known, listed once, and not followed twice. A
+  terminal there that starts needing you is notified here, once, with its machine;
+  what needed you there before it answered isn't, and `machines = false` turns it
+  off. Unit tests cover the names a machine can have, `NAME:ID`, and machines asked
+  at once: one that answers, one whose command fails (its last words are why), one
+  whose server refuses, and one too slow.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
@@ -1424,9 +1447,8 @@ repository, and Codex or Gemini CLI with a real model.
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there.
-- **Remote:** other machines are reached by the CLI and the TUI, not by the server:
-  `odnu events`, services and `odnu turns` see one machine's terminals (`--machine`
-  for another's).
+- **Remote:** `odnu turns` lists one machine's turns (`--machine` for another's),
+  though the TUI's review queue has every machine's.
 - **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
   stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
   in a tmux window rather than a terminal app.
@@ -1434,10 +1456,10 @@ repository, and Codex or Gemini CLI with a real model.
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](SECURITY.md) says what
   Odnu protects and what it doesn't, and how to report a problem.
-- **Notifications:** a terminal on another machine is notified on that machine, by
-  its server, not on the one you're at. Clicking one doesn't take you to the
-  terminal. The real notify-send has been tried against a stand-in desktop; osascript
-  and Windows' notifications only with stand-ins so far.
+- **Notifications:** clicking one doesn't take you to the terminal. The real
+  notify-send has been tried against a stand-in desktop, and Windows' notifications
+  from WSL on a real Windows machine; osascript only with a stand-in so far. A machine
+  added to the config is followed for notifications once the server restarts.
 - **Reviews:** the review command and the reviewer agent are tested with stand-ins,
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). A review the review command hasn't finished when the
@@ -1471,7 +1493,7 @@ repository, and Codex or Gemini CLI with a real model.
 | `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
 | `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
-| `src/tui/far.rs` | The other machines in the TUI: a connection to each, their ids named `NAME:ID` |
+| `src/far.rs` | The other machines, followed by the TUI, `odnu events --all` and notifications: a connection to each, their ids named `NAME:ID` |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |

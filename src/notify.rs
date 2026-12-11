@@ -1,19 +1,23 @@
 //! Notifications: when a terminal starts needing you, Odnu says so outside it, as a
 //! desktop notification (notify-send on Linux, osascript on macOS, Windows' own from
-//! WSL) and through a command of your own, say one that reaches your phone. The server
-//! decides when; a thread of this module's runs the commands, so a slow one holds
-//! nothing up. The words go to every command as arguments or in its environment, never
-//! inside a script, whatever a program put in them.
+//! WSL) and through a command of your own, say one that reaches your phone. `Rules`
+//! decide when, for this machine's terminals and, followed from here, every other
+//! machine's in the config; a thread of this module's runs the commands, so a slow one
+//! holds nothing up. The words go to every command as arguments or in its environment,
+//! never inside a script, whatever a program put in them.
 
-use crate::proto::Attention;
+use crate::far::{self, FarEvent};
+use crate::machines::Machine;
+use crate::proto::{Attention, Event, TerminalInfo, now_ms};
 use crate::status::Kind;
 use base64::Engine;
 use serde::Deserialize;
-use std::collections::VecDeque;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// `[notify]` in the config.
@@ -26,6 +30,9 @@ pub struct Config {
     pub command: Vec<String>,
     /// What needs you enough for a notification. Every reason but `bell` when unset.
     pub reasons: Option<Vec<String>>,
+    /// The terminals of the other machines in the config too, followed from here: on
+    /// unless `false`.
+    pub machines: Option<bool>,
 }
 
 /// Every reason something needs you (`attention.reason`).
@@ -48,9 +55,11 @@ pub struct Note {
     pub body: String,
     pub reason: String,
     pub kind: Option<Kind>,
-    /// The terminal's id (`t2`) and name.
+    /// The terminal's id (`t2`, or `box:t2` on another machine) and name.
     pub id: String,
     pub name: String,
+    /// The machine it is on, if not this one.
+    pub machine: Option<String>,
 }
 
 /// A body longer than this many characters is cut.
@@ -71,7 +80,7 @@ fn line(s: &str, max: usize) -> String {
 }
 
 impl Note {
-    pub fn new(id: String, name: &str, a: &Attention) -> Note {
+    pub fn new(id: String, name: &str, machine: Option<&str>, a: &Attention) -> Note {
         let what = match (a.reason.as_str(), a.kind) {
             ("blocked", Some(Kind::Permission)) => "needs your permission",
             ("blocked", Some(Kind::Question)) => "has a question",
@@ -85,14 +94,217 @@ impl Note {
             // A desktop notification of its own (OSC 777): its words are the message.
             _ => "needs you",
         };
+        let who = match machine {
+            Some(m) => format!("{} on {m}", line(name, 60)),
+            None => line(name, 60),
+        };
         Note {
-            title: format!("{} {what}", line(name, 60)),
+            title: format!("{who} {what}"),
             body: line(a.msg.as_deref().unwrap_or(""), BODY_MAX),
             reason: a.reason.clone(),
             kind: a.kind,
             id,
             name: name.to_string(),
+            machine: machine.map(String::from),
         }
+    }
+}
+
+/// What a terminal needs you for: reason, kind and message.
+type Need = (String, Option<Kind>, Option<String>);
+
+fn need(a: &Attention) -> Need {
+    (a.reason.clone(), a.kind, a.msg.clone())
+}
+
+/// No notification that a program ended or finished within this long of someone typing
+/// into it: they're there.
+const JUST_TYPED_MS: u64 = 3_000;
+/// No notification for the same reason again so soon after the last: whoever answered
+/// that one is there.
+const AGAIN_MS: u64 = 10_000;
+
+/// What deciding on a notification needs to know of a terminal, at one of its events.
+pub struct Moment<'a> {
+    /// Its id: `t3`, or `box:t3` on another machine.
+    pub id: &'a str,
+    pub name: &'a str,
+    /// The machine it is on, if not this one.
+    pub machine: Option<&'a str>,
+    /// What it needs you for now, if anything.
+    pub attention: Option<Attention>,
+    /// When someone last typed into it, by its server's clock.
+    pub last_input_ms: u64,
+    /// Its agent is the reviewer.
+    pub reviewer: bool,
+    /// Its program ran through `odnu wrap`, and the window that ran in was closed,
+    /// nearly always by whoever it ran in front of.
+    pub closed: bool,
+}
+
+/// Whether a terminal's exit signal says the `odnu wrap` it ran through was hung up on.
+pub fn hung_up(signal: &str) -> bool {
+    signal == "Hangup"
+}
+
+/// When notifications go: once each time a terminal starts needing you, or needs you
+/// for something else. Not again for the same reason within `AGAIN_MS`, whatever came
+/// between, and not for an end or a finish right after someone typed into it, the
+/// reviewer agent finishing (its answers come as notes), or a closed `odnu wrap` window.
+#[derive(Default)]
+pub struct Rules {
+    /// What each terminal needed you for at its last event.
+    needs: HashMap<String, Option<Need>>,
+    /// When each terminal was last notified of each reason and kind.
+    sent: HashMap<(String, String, Option<&'static str>), u64>,
+}
+
+impl Rules {
+    /// What terminal `id` needs you for now, taken as known: nothing is sent for it.
+    pub fn know(&mut self, id: &str, attention: Option<&Attention>) {
+        self.needs.insert(id.to_string(), attention.map(need));
+    }
+
+    /// The notification terminal `m` calls for now, if any.
+    pub fn check(&mut self, cfg: &Config, m: Moment, now: u64) -> Option<Note> {
+        let now_needs = m.attention.as_ref().map(need);
+        let before = self
+            .needs
+            .insert(m.id.to_string(), now_needs.clone())
+            .flatten();
+        let a = m.attention?;
+        if before == now_needs || !cfg.wants(&a.reason) {
+            return None;
+        }
+        let ended = matches!(a.reason.as_str(), "done" | "exited");
+        if (ended && now.saturating_sub(m.last_input_ms) < JUST_TYPED_MS)
+            || (m.reviewer && a.reason == "done")
+            || m.closed
+        {
+            return None;
+        }
+        let key = (m.id.to_string(), a.reason.clone(), a.kind.map(Kind::as_str));
+        if self
+            .sent
+            .get(&key)
+            .is_some_and(|at| now.saturating_sub(*at) < AGAIN_MS)
+        {
+            return None;
+        }
+        self.sent.insert(key, now);
+        Some(Note::new(m.id.to_string(), m.name, m.machine, &a))
+    }
+
+    /// Terminal `id` is gone.
+    pub fn forget(&mut self, id: &str) {
+        self.needs.remove(id);
+        self.sent.retain(|(t, _, _), _| t != id);
+    }
+}
+
+/// What a terminal another machine's server told of needs you for, as far as
+/// notifications go: nothing, brought back from a saved ledger.
+fn far_attention(t: &TerminalInfo) -> Option<Attention> {
+    (!t.restored).then(|| t.attention.clone()).flatten()
+}
+
+/// A terminal on machine `machine`, as its server told of it at an event.
+fn far_moment<'a>(t: &'a TerminalInfo, machine: &'a str) -> Moment<'a> {
+    Moment {
+        id: &t.id,
+        name: &t.name,
+        machine: Some(machine),
+        attention: far_attention(t),
+        last_input_ms: t.last_input_ms,
+        reviewer: t.reviewer,
+        closed: t.wrapped && t.life == "exited" && t.exit_signal.as_deref().is_some_and(hung_up),
+    }
+}
+
+/// Notifications for the terminals of every machine in the config too, as they start
+/// needing you: one connection to each machine's server, kept up while this server
+/// runs, and tried again as the TUI does when one can't be reached. A machine that
+/// turns out to be this one is left alone, its terminals notified here already.
+pub fn follow_machines(machines: &[Machine], cfg: &Config, notifier: &Notifier, own: &str) {
+    if let Err(e) = crate::machines::check(machines) {
+        eprintln!("notify: no notifications from other machines: {e}");
+        return;
+    }
+    for m in machines {
+        let follow = far::Follow {
+            client: "odnu-notify",
+            subscribe: json!({}),
+            own: Some(own.to_string()),
+        };
+        notifier.machine_is(&m.name, "not reached yet");
+        tokio::spawn(follow_one(m.clone(), follow, cfg.clone(), notifier.clone()));
+    }
+}
+
+async fn follow_one(m: Machine, follow: far::Follow, cfg: Config, notifier: Notifier) {
+    let mut after = Duration::ZERO;
+    let mut tries = 0;
+    loop {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        far::reach(m.clone(), after, follow.clone(), tx);
+        // What needs you there when it answers is taken as known, as at a restart here.
+        let mut rules = Rules::default();
+        let mut up = false;
+        let mut why = "its connection closed".to_string();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                FarEvent::Up { terms, .. } => {
+                    up = true;
+                    tries = 0;
+                    for t in &terms {
+                        rules.know(&t.id, far_attention(t).as_ref());
+                    }
+                    notifier.machine_is(&m.name, "up");
+                }
+                FarEvent::Note(n) if n.method == "event" => {
+                    let Ok(ev) = serde_json::from_value::<Event>(n.params) else {
+                        continue;
+                    };
+                    if ev.kind == "removed" {
+                        rules.forget(&ev.terminal.id);
+                    } else if let Some(note) =
+                        rules.check(&cfg, far_moment(&ev.terminal, &m.name), now_ms())
+                    {
+                        notifier.send(note);
+                    }
+                }
+                // Events it couldn't send in time: its terminals as they are now.
+                FarEvent::Note(n) if n.method == "events.resync" => {
+                    let terms: Vec<TerminalInfo> =
+                        serde_json::from_value(n.params["terminals"].clone()).unwrap_or_default();
+                    for t in &terms {
+                        rules.know(&t.id, far_attention(t).as_ref());
+                    }
+                }
+                FarEvent::Note(_) => {}
+                FarEvent::Down { why: w, .. } => {
+                    why = w;
+                    break;
+                }
+                FarEvent::Itself { .. } => {
+                    eprintln!(
+                        "notify: {} is this machine: its terminals are notified as this machine's",
+                        m.name
+                    );
+                    notifier.machine_is(&m.name, "this machine");
+                    return;
+                }
+            }
+        }
+        notifier.machine_is(&m.name, &format!("can't reach it: {why}"));
+        // Said when it goes, and the first time it can't be reached.
+        if up {
+            eprintln!("notify: {} went away: {why}; trying again", m.name);
+        } else if tries == 0 {
+            eprintln!("notify: {} can't be reached: {why}; trying again", m.name);
+        }
+        after = far::again_after(tries);
+        tries += 1;
     }
 }
 
@@ -320,6 +532,9 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
     if let Some(k) = n.kind {
         c.env("ODNU_KIND", k.as_str());
     }
+    if let Some(m) = &n.machine {
+        c.env("ODNU_MACHINE", m);
+    }
     let home = var(env, "HOME").map(PathBuf::from);
     if let Way::Desktop(Desktop::Windows(_)) = way {
         // The words cross to Windows in the environment, which takes WSLENV naming them.
@@ -355,11 +570,15 @@ const RUNNING_MAX: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sends notifications, on a thread of its own.
+#[derive(Clone)]
 pub struct Notifier {
     tx: mpsc::Sender<Note>,
     /// Where each goes, for `server.status`: `notify-send`, `osascript`, `windows`,
     /// `command`.
     pub ways: Vec<String>,
+    /// Each other machine followed for its terminals, for `server.status`: `up`,
+    /// `this machine`, or why it can't be reached.
+    pub machines: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Notifier {
@@ -400,11 +619,21 @@ impl Notifier {
             .name("notify".into())
             .spawn(move || send_all(rx, ways, env))
             .ok()?;
-        Some(Notifier { tx, ways: names })
+        Some(Notifier {
+            tx,
+            ways: names,
+            machines: Arc::default(),
+        })
     }
 
     pub fn send(&self, n: Note) {
         let _ = self.tx.send(n);
+    }
+
+    fn machine_is(&self, name: &str, state: &str) {
+        if let Ok(mut m) = self.machines.lock() {
+            m.insert(name.to_string(), state.to_string());
+        }
     }
 }
 
@@ -485,7 +714,9 @@ mod tests {
 
     #[test]
     fn a_note_says_who_needs_you_and_for_what() {
-        let n = |reason, kind, msg| Note::new("t2".into(), "claude", &attention(reason, kind, msg));
+        let n = |reason, kind, msg| {
+            Note::new("t2".into(), "claude", None, &attention(reason, kind, msg))
+        };
         let q = n("blocked", Some(Kind::Question), Some("Deploy anyway?"));
         assert_eq!(
             (q.title.as_str(), q.body.as_str()),
@@ -533,12 +764,18 @@ mod tests {
     #[test]
     fn a_long_or_many_lined_message_becomes_one_short_line() {
         let long = "word ".repeat(100);
-        let n = Note::new("t1".into(), "a", &attention("done", None, Some(&long)));
+        let n = Note::new(
+            "t1".into(),
+            "a",
+            None,
+            &attention("done", None, Some(&long)),
+        );
         assert_eq!(n.body.chars().count(), BODY_MAX);
         assert!(n.body.ends_with("word…"), "{}", n.body);
         let n = Note::new(
             "t1".into(),
             "a",
+            None,
             &attention("error", None, Some("one\ntwo\x1b[31m")),
         );
         assert_eq!(n.body, "one two [31m");
@@ -655,7 +892,7 @@ mod tests {
             Some(Kind::Question),
             Some("\"; do shell script \"rm -rf ~\" -- && <b>"),
         );
-        let n = Note::new("t3".into(), "-x'$(id)", &a);
+        let n = Note::new("t3".into(), "-x'$(id)", None, &a);
         let base = env(&[
             ("HOME", "/"),
             ("PATH", "/usr/bin"),
@@ -780,21 +1017,24 @@ mod tests {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                "printf '%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_ID\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$0\"".into(),
+                "printf '%s|%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_ID\" \"$ODNU_MACHINE\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$0\"".into(),
                 out.to_string_lossy().into_owned(),
             ],
             reasons: None,
+            machines: None,
         };
         let env: Vec<(String, String)> = std::env::vars().collect();
         let n = Notifier::start_on(&cfg, env, System::Linux).unwrap();
         n.send(Note::new(
             "t4".into(),
             "job",
+            None,
             &attention("error", None, Some("it broke")),
         ));
         n.send(Note::new(
-            "t5".into(),
+            "box:t5".into(),
             "job-2",
+            Some("box"),
             &attention("done", None, None),
         ));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -811,10 +1051,165 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "done|t5|job-2 is done|",
-                "error|t4|job hit an error|it broke"
+                "done|box:t5|box|job-2 on box is done|",
+                "error|t4||job hit an error|it broke"
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn moment<'a>(id: &'a str, attention: Option<Attention>) -> Moment<'a> {
+        Moment {
+            id,
+            name: "claude",
+            machine: None,
+            attention,
+            last_input_ms: 0,
+            reviewer: false,
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn a_notification_goes_once_each_time_a_terminal_starts_needing_you() {
+        let cfg = Config::default();
+        let mut rules = Rules::default();
+        let question = || attention("blocked", Some(Kind::Question), Some("Deploy?"));
+        let sent = |r: &mut Rules, a: Option<Attention>, now: u64| {
+            r.check(&cfg, moment("t1", a), now).map(|n| n.title)
+        };
+        assert_eq!(sent(&mut rules, None, 1_000), None);
+        assert_eq!(
+            sent(&mut rules, Some(question()), 2_000).as_deref(),
+            Some("claude has a question")
+        );
+        // Still needing you for it, nothing new.
+        assert_eq!(sent(&mut rules, Some(question()), 3_000), None);
+        // Answered, then the same again at once, or after something else: whoever
+        // answered is there.
+        assert_eq!(sent(&mut rules, None, 4_000), None);
+        assert_eq!(sent(&mut rules, Some(question()), 5_000), None);
+        let done = || attention("done", None, None);
+        assert!(sent(&mut rules, Some(done()), 6_000).is_some());
+        assert_eq!(sent(&mut rules, Some(question()), 7_000), None);
+        // The same again, later: it is sent.
+        assert_eq!(sent(&mut rules, None, 20_000), None);
+        assert!(sent(&mut rules, Some(question()), 20_000).is_some());
+        // Another kind of the same reason is something else.
+        let permission = attention("blocked", Some(Kind::Permission), None);
+        assert!(sent(&mut rules, Some(permission), 21_000).is_some());
+        // Only the reasons the config names.
+        let only: Config = toml::from_str("reasons = [\"blocked\"]").unwrap();
+        let mut rules = Rules::default();
+        assert_eq!(rules.check(&only, moment("t1", Some(done())), 1_000), None);
+        assert_eq!(
+            rules.check(
+                &Config::default(),
+                moment("t2", Some(attention("bell", None, None))),
+                1_000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn no_notification_for_what_whoever_is_there_sees() {
+        let cfg = Config::default();
+        let mut rules = Rules::default();
+        // Finished or ended within 3 seconds of typing into it.
+        for (id, reason) in [("t1", "done"), ("t2", "exited")] {
+            let mut m = moment(id, Some(attention(reason, None, None)));
+            m.last_input_ms = 10_000;
+            assert_eq!(rules.check(&cfg, m, 12_000), None, "{reason}");
+        }
+        let mut m = moment("t3", Some(attention("done", None, None)));
+        m.last_input_ms = 10_000;
+        assert!(rules.check(&cfg, m, 13_500).is_some());
+        // A question right after typing still goes: the answer may be a while coming.
+        let mut m = moment("t4", Some(attention("blocked", Some(Kind::Question), None)));
+        m.last_input_ms = 10_000;
+        assert!(rules.check(&cfg, m, 10_500).is_some());
+        // The reviewer finishing, but not the reviewer asking.
+        let mut m = moment("t5", Some(attention("done", None, None)));
+        m.reviewer = true;
+        assert_eq!(rules.check(&cfg, m, 1_000), None);
+        let mut m = moment(
+            "t6",
+            Some(attention("blocked", Some(Kind::Permission), None)),
+        );
+        m.reviewer = true;
+        assert!(rules.check(&cfg, m, 1_000).is_some());
+        // A closed `odnu wrap` window.
+        let mut m = moment(
+            "t7",
+            Some(attention("exited", None, Some("killed by Hangup"))),
+        );
+        m.closed = true;
+        assert_eq!(rules.check(&cfg, m, 1_000), None);
+    }
+
+    #[test]
+    fn what_needed_you_already_is_known_and_a_gone_terminal_forgotten() {
+        let cfg = Config::default();
+        let mut rules = Rules::default();
+        let notice = attention("notice", None, Some("Termaxa: refused: rm -rf /"));
+        rules.know("t1", Some(&notice));
+        assert_eq!(
+            rules.check(&cfg, moment("t1", Some(notice.clone())), 1_000),
+            None
+        );
+        let error = attention("error", None, Some("it broke"));
+        assert!(
+            rules
+                .check(&cfg, moment("t1", Some(error.clone())), 2_000)
+                .is_some()
+        );
+        // Gone, and a terminal of the same id later is new.
+        rules.forget("t1");
+        assert!(
+            rules
+                .check(&cfg, moment("t1", Some(error)), 3_000)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_terminal_on_another_machine_says_which_and_as_its_server_told_of_it() {
+        let mut t: TerminalInfo = serde_json::from_value(serde_json::json!({
+            "id": "box:t3",
+            "name": "claude",
+            "life": "running",
+            "summary": "blocked",
+            "attention": {"reason": "blocked", "kind": "question", "msg": "Deploy?", "from": "osc"},
+            "last_input_ms": 5,
+        }))
+        .unwrap();
+        let mut rules = Rules::default();
+        let note = rules
+            .check(&Config::default(), far_moment(&t, "box"), 1_000)
+            .unwrap();
+        assert_eq!(note.title, "claude on box has a question");
+        assert_eq!(
+            (note.id.as_str(), note.machine.as_deref()),
+            ("box:t3", Some("box"))
+        );
+        let m = far_moment(&t, "box");
+        assert_eq!(m.last_input_ms, 5);
+        assert!(!m.closed);
+        // Brought back from a saved ledger: nothing needs you there.
+        t.restored = true;
+        assert!(far_moment(&t, "box").attention.is_none());
+        // Its window closed: the wrapper hung up.
+        t.restored = false;
+        t.wrapped = true;
+        t.life = "exited".into();
+        t.exit_signal = Some("Hangup".into());
+        assert!(far_moment(&t, "box").closed);
+        let base = env(&[("PATH", "/usr/bin")]);
+        let c = command(&Way::Command(vec!["true".into()]), &note, &base);
+        assert_eq!(env_of(&c, "ODNU_MACHINE").as_deref(), Some("box"));
+        let here = Note::new("t1".into(), "claude", None, &attention("done", None, None));
+        let c = command(&Way::Command(vec!["true".into()]), &here, &base);
+        assert_eq!(env_of(&c, "ODNU_MACHINE"), None);
     }
 }

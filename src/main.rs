@@ -19,6 +19,7 @@ macro_rules! outln {
 mod agentlog;
 mod cli;
 mod client;
+mod far;
 mod hold;
 mod ledger;
 mod machines;
@@ -363,6 +364,9 @@ pub enum Cmd {
     Events {
         #[arg(long = "label")]
         labels: Vec<String>,
+        /// The events of every machine in the config too, their ids NAME:ID.
+        #[arg(long)]
+        all: bool,
     },
     /// List the API's methods.
     Methods,

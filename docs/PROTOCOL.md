@@ -43,9 +43,9 @@ Terminals are addressed by id (`t3`) or by name.
 
 | method | params | result |
 |---|---|---|
-| `hello` | `client?` | `server, version, protocol, features[], methods[]` |
+| `hello` | `client?` | `server, version, protocol, features[], methods[], instance` (this server process's own name, to know it again through another machine's command; absent before 0.21) |
 | `rpc.methods` | — | `[{name, summary}]` |
-| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running, notify[]` (where notifications go: `notify-send`, `osascript`, `windows`, `command`; none from a server before 0.21) |
+| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running, notify[], notify_machines{}` (where notifications go: `notify-send`, `osascript`, `windows`, `command`; and how each other machine followed for them is: `up`, `this machine`, or why it can't be reached; none from a server before 0.21) |
 | `server.stop` | `kill?` | `{stopping: true, running, terminals: "kept" \| "ended"}`. By default every terminal keeps running, and the next server takes it over (feature `survive`). With `kill`, every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and none comes back. Then the server exits. A server from before 0.9 replies `{stopping: true}` only, and ends every terminal. One server runs per socket: a server started while the last one is still stopping waits for it. |
 
 ### Terminals
@@ -473,6 +473,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
 | `turns_unreviewed`, `turn_open` | the ledger: finished turns waiting for review, and whether one is in progress |
 | `created_ms`, `last_output_ms` | server clock |
+| `last_input_ms` | server clock: when someone last typed into it (absent if no one has, and before 0.21) |
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |

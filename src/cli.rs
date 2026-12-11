@@ -1,13 +1,15 @@
 //! CLI commands: each is a thin wrapper over one API call.
 
 use crate::client::Client;
+use crate::far::{self, FarEvent};
 use crate::machines;
 use crate::proto::{self, TerminalInfo};
 use crate::{Cli, Cmd, ServerCmd, paths, server, tui};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
+use std::time::Duration;
 
 pub async fn dispatch(cli: Cli) -> i32 {
     match run(cli).await {
@@ -284,27 +286,46 @@ async fn run(cli: Cli) -> Result<i32> {
                 }),
                 false => Vec::new(),
             };
-            let asks = [("terminal.list", params.clone())];
-            let (list, far) = tokio::join!(
+            let asks = [
+                ("hello", json!({"client": "odnu-cli"})),
+                ("terminal.list", params.clone()),
+            ];
+            let (hello, list, far) = tokio::join!(
+                client.call("hello", json!({"client": "odnu-cli"})),
                 client.call("terminal.list", params),
                 machines::ask_all(&others, &asks, machines::WAIT)
             );
-            // Each machine's terminals, as (its name, or None here, and them), or why
-            // it didn't answer.
-            let mut lists = vec![(machine.clone(), Ok(list?))];
+            let own = hello?["instance"].as_str().map(String::from);
+            // Each machine's terminals, as (its name, or None here, and them, their ids
+            // NAME:ID), None for a machine that is this one, or why it didn't answer.
+            let mut here = list?;
+            if let Some(m) = &machine {
+                far::rename(m, &mut here);
+            }
+            let mut lists = vec![(machine.clone(), Ok(Some(here)))];
             for (m, answer) in others.iter().zip(far) {
-                lists.push((Some(m.name.clone()), answer.map(|mut v| v.remove(0))));
+                let answer = answer.map(|mut v| {
+                    if far::is_own(&v[0], own.as_deref()) {
+                        return None;
+                    }
+                    let mut list = v.remove(1);
+                    far::rename(&m.name, &mut list);
+                    Some(list)
+                });
+                lists.push((Some(m.name.clone()), answer));
             }
             if json {
                 let mut all = Vec::new();
                 for (name, list) in lists {
                     match list {
-                        Ok(Value::Array(terms)) => all.extend(terms.into_iter().map(|mut t| {
-                            if let Some(name) = &name {
-                                t["machine"] = json!(name);
-                            }
-                            t
-                        })),
+                        Ok(Some(Value::Array(terms))) => {
+                            all.extend(terms.into_iter().map(|mut t| {
+                                if let Some(name) = &name {
+                                    t["machine"] = json!(name);
+                                }
+                                t
+                            }))
+                        }
                         Ok(_) => {}
                         Err(why) => {
                             eprintln!("odnu: {}: can't reach it: {why}", name.unwrap_or_default())
@@ -317,20 +338,21 @@ async fn run(cli: Cli) -> Result<i32> {
             // A machine with nothing to list, or no answer, gets a line of its own.
             let mut rows: Vec<(String, Option<TerminalInfo>, String)> = Vec::new();
             for (name, list) in lists {
-                let prefix = name.as_deref().map(|n| format!("{n}:")).unwrap_or_default();
-                match list.and_then(|v| {
-                    serde_json::from_value::<Vec<TerminalInfo>>(v).map_err(|e| e.to_string())
+                match list.and_then(|v| match v {
+                    None => Ok(None),
+                    Some(v) => serde_json::from_value::<Vec<TerminalInfo>>(v)
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
                 }) {
-                    Ok(terms) if terms.is_empty() && name.is_some() && all => {
+                    Ok(None) => rows.push((name.unwrap_or_default(), None, "this machine".into())),
+                    Ok(Some(terms)) if terms.is_empty() && name.is_some() && all => {
                         rows.push((name.unwrap_or_default(), None, "no terminals".into()))
                     }
-                    Ok(terms) => {
-                        rows.extend(
-                            terms
-                                .into_iter()
-                                .map(|t| (format!("{prefix}{}", t.id), Some(t), String::new())),
-                        );
-                    }
+                    Ok(Some(terms)) => rows.extend(
+                        terms
+                            .into_iter()
+                            .map(|t| (t.id.clone(), Some(t), String::new())),
+                    ),
                     Err(why) => rows.push((
                         name.unwrap_or_default(),
                         None,
@@ -387,6 +409,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 ("hello", json!({"client": "odnu-cli"})),
                 ("terminal.list", json!({})),
             ];
+            // This machine's server, if it runs, to know it again among them.
+            let own = match Client::connect(&paths::socket_path(&session)).await {
+                Ok(c) => c
+                    .call("hello", json!({"client": "odnu-cli"}))
+                    .await
+                    .ok()
+                    .and_then(|h| h["instance"].as_str().map(String::from)),
+                Err(_) => None,
+            };
             let answers = machines::ask_all(&list, &asks, machines::WAIT).await;
             let w = list.iter().map(|m| m.name.len()).max().unwrap_or(0).max(7);
             outln!("{:<w$} ANSWERS", "MACHINE");
@@ -402,6 +433,10 @@ async fn run(cli: Cli) -> Result<i32> {
                             proto::PROTOCOL
                         )
                     }
+                    Ok(v) if far::is_own(&v[0], own.as_deref()) => format!(
+                        "odnu {}, this machine",
+                        v[0]["version"].as_str().unwrap_or("?")
+                    ),
                     Ok(v) => {
                         let n = v[1].as_array().map_or(0, Vec::len);
                         format!(
@@ -1036,30 +1071,92 @@ async fn run(cli: Cli) -> Result<i32> {
             )
             .await
         }
-        Cmd::Events { labels } => {
+        Cmd::Events { labels, all } => {
             let client = open().await?;
             use std::io::Write;
             let mut notes = client.take_notes();
-            let snap = client
-                .call("events.subscribe", json!({"labels": pairs(&labels)?}))
-                .await?;
+            let subscribe = json!({"labels": pairs(&labels)?});
+            // With --all here, every machine in the config too.
+            let others = match all && local {
+                true => machines::load().unwrap_or_else(|e| {
+                    eprintln!("odnu: {e:#}");
+                    Vec::new()
+                }),
+                false => Vec::new(),
+            };
+            // This machine's server, to know it again among them.
+            let own = match others.is_empty() {
+                true => None,
+                false => client.call("hello", json!({"client": "odnu-cli"})).await?["instance"]
+                    .as_str()
+                    .map(String::from),
+            };
+            let snap = client.call("events.subscribe", subscribe.clone()).await?;
             let mut out = std::io::stdout().lock();
             let first =
                 json!({"type": "snapshot", "seq": snap["seq"], "terminals": snap["terminals"]});
             if writeln!(out, "{first}").and_then(|_| out.flush()).is_err() {
                 return Ok(0); // reader went away
             }
-            while let Some(n) = notes.recv().await {
-                let line = match n.method.as_str() {
-                    "event" => n.params.to_string(),
-                    "events.resync" => json!({"type": "snapshot", "seq": n.params["seq"], "terminals": n.params["terminals"]}).to_string(),
-                    _ => continue,
+            let follow = far::Follow {
+                client: "odnu-cli",
+                subscribe,
+                own,
+            };
+            let (far_tx, mut far_rx) = tokio::sync::mpsc::unbounded_channel();
+            for m in &others {
+                far::reach(m.clone(), Duration::ZERO, follow.clone(), far_tx.clone());
+            }
+            // For each machine that went away or couldn't be reached: the tries since.
+            let mut tries: HashMap<String, u32> = HashMap::new();
+            loop {
+                let line = tokio::select! {
+                    n = notes.recv() => match n {
+                        // This machine's server went away.
+                        None => return Ok(0),
+                        Some(n) => match n.method.as_str() {
+                            "event" => n.params.to_string(),
+                            "events.resync" => json!({"type": "snapshot", "seq": n.params["seq"], "terminals": n.params["terminals"]}).to_string(),
+                            _ => continue,
+                        },
+                    },
+                    Some(ev) = far_rx.recv() => match ev {
+                        // Another machine's, its ids NAME:ID, each line saying which.
+                        FarEvent::Up { machine, terms, seq, .. } => {
+                            tries.remove(&machine);
+                            json!({"type": "snapshot", "machine": machine, "seq": seq, "terminals": terms}).to_string()
+                        }
+                        FarEvent::Note(mut n) => match n.method.as_str() {
+                            "event" => {
+                                let id = n.params["terminal"]["id"].as_str().unwrap_or("");
+                                n.params["machine"] = json!(far::machine_of(id));
+                                n.params.to_string()
+                            }
+                            "events.resync" => json!({"type": "snapshot", "machine": n.params["machine"], "seq": n.params["seq"], "terminals": n.params["terminals"]}).to_string(),
+                            _ => continue,
+                        },
+                        // Said when it goes, and the first time it can't be reached; tried
+                        // again as the TUI does.
+                        FarEvent::Down { machine, why } => {
+                            let first = !tries.contains_key(&machine);
+                            let t = tries.entry(machine.clone()).or_insert(0);
+                            if let Some(m) = others.iter().find(|m| m.name == machine) {
+                                far::reach(m.clone(), far::again_after(*t), follow.clone(), far_tx.clone());
+                            }
+                            *t += 1;
+                            if !first {
+                                continue;
+                            }
+                            json!({"type": "down", "machine": machine, "why": why}).to_string()
+                        }
+                        // Its terminals are this machine's, here already.
+                        FarEvent::Itself { .. } => continue,
+                    },
                 };
                 if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
                     return Ok(0); // reader went away: a pipe consumer exited
                 }
             }
-            Ok(0)
         }
         Cmd::Methods => {
             for (m, s) in proto::METHODS {

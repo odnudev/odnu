@@ -1,6 +1,7 @@
 #!/bin/sh
-# A supervised service built on the public API: follow every event and announce
-# when a terminal starts needing you. Run it from config.toml:
+# A supervised service built on the public API: follow every event, this
+# machine's and every other machine's in the config, and announce when a
+# terminal starts needing you. Run it from config.toml:
 #
 #   [[service]]
 #   name = "attention"
@@ -9,7 +10,7 @@
 # Odnu restarts it if it dies and ends it when the server stops. Odnu sends
 # desktop notifications itself ([notify] in the config); a service like this
 # one is for anything else, say a Slack webhook. Swap the print for it.
-odnu events | python3 -u -c '
+odnu events --all | python3 -u -c '
 import json, sys
 last = {}
 for line in sys.stdin:
