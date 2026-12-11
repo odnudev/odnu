@@ -6715,6 +6715,108 @@ fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_i
     );
 }
 
+#[test]
+fn every_machines_turns_are_listed_with_turns_all_as_name_colon_id() {
+    let s = Server::start(&format!(
+        "[[machine]]\nname = \"box\"\nvia = \"{BIN} --session inner connect\"\n\n\
+         [[machine]]\nname = \"gone\"\nvia = \"echo 'ssh: Could not resolve hostname gone' >&2; exit 255\"\n\n\
+         [[machine]]\nname = \"here\"\nvia = \"{BIN} connect\"\n"
+    ));
+    // One agent's turn there, and one here.
+    let far_repo = s.repo("far-app");
+    let far = first_field(&s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "far-agent",
+        "--cwd",
+        far_repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let near_repo = s.repo("near-app");
+    let near = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "near-agent",
+        "--cwd",
+        near_repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    let far_id = format!("box:{far}");
+    s.ok(&[
+        "send",
+        &far_id,
+        "add the parser",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    s.ok(&["send", &near, "write docs", "--wait", "--timeout", "10"]);
+    for id in [&far_id, &near] {
+        s.eventually("its turn recorded", Duration::from_secs(10), || {
+            let turns = s.turns(&[id]);
+            let t = turns.first()?;
+            (t["state"] != "finished" || t["review"] == "open").then(|| t.to_string())
+        });
+    }
+    // Every turn, this machine's first, then each machine's, its terminals NAME:ID;
+    // this machine, listed as here, once; and why one didn't answer.
+    let out = s.cli(&["turns", "--all", "--json"]);
+    assert!(out.status.success());
+    let turns: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let listed: Vec<(String, String, String)> = turns
+        .iter()
+        .map(|t| {
+            (
+                t["terminal"].as_str().unwrap().to_string(),
+                t["name"].as_str().unwrap().to_string(),
+                t["machine"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (near.clone(), "near-agent".into(), "".into()),
+            (far_id.clone(), "far-agent".into(), "box".into())
+        ]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "odnu: gone: can't reach it: ssh: Could not resolve hostname gone\n"
+    );
+    let text = s.ok(&["turns", "--all"]);
+    let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with(' ')).collect();
+    assert_eq!(rows.len(), 3, "{text}");
+    assert!(
+        rows[0].starts_with(&format!("{near:<6} near-agent ")),
+        "{text}"
+    );
+    assert!(rows[1].starts_with("box:t1 far-agent "), "{text}");
+    assert_eq!(
+        rows[2],
+        "gone   can't reach it: ssh: Could not resolve hostname gone"
+    );
+    // Without --all, this machine's waiting for review only; --machine, that one's.
+    let waiting = s.turns(&[]);
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0]["terminal"], json!(near));
+    let there = s.ok(&["--machine", "box", "turns", "--json"]);
+    let there: Vec<Value> = serde_json::from_str(&there).unwrap();
+    assert_eq!(
+        (&there[0]["terminal"], &there[0]["machine"]),
+        (&json!(far_id), &json!("box"))
+    );
+}
+
 /// What `odnu events` (with `args`) prints, line by line, as it comes.
 struct Following {
     child: std::process::Child,

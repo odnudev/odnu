@@ -871,6 +871,10 @@ $ odnu send box:t1 "and the tests"
   can't be reached, or goes away, gets a line, `{"type": "down", "machine": "box",
   "why": "..."}`, and is tried again as the TUI does: its next snapshot says it is
   back. A service that follows it sees every machine's terminals.
+- **`odnu turns --all`** lists every turn here, reviewed or not, then every machine's,
+  their terminals `NAME:ID`, and a line for one that didn't answer. `--json` adds each
+  one's `machine`. Without `--all` it lists this machine's turns waiting for review;
+  the TUI's review queue has every machine's.
 - **`NAME:ID` names a terminal there** for any command that takes one: `odnu diff
   box:t1`, `odnu attach box:t2`. An id whose part before the `:` isn't a machine's
   name is this machine's.
@@ -1171,7 +1175,9 @@ publishes. What they check:
   reach a terminal there, start one and read it; `odnu machines` gives each one's
   version and terminals; a machine not in the config, and two servers named at once,
   are refused. `odnu events --all` gives this machine's events, then each machine's
-  snapshot and events, ids `NAME:ID`, and a line for one that can't be reached. A
+  snapshot and events, ids `NAME:ID`, and a line for one that can't be reached;
+  `odnu turns --all` lists an agent's turn here, then one there as `NAME:ID`, and
+  why a machine didn't answer. A
   machine listed that is this one is known, listed once, and not followed twice. A
   terminal there that starts needing you is notified here, once, with its machine;
   what needed you there before it answered isn't, and `machines = false` turns it
@@ -1447,8 +1453,6 @@ repository, and Codex or Gemini CLI with a real model.
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there.
-- **Remote:** `odnu turns` lists one machine's turns (`--machine` for another's),
-  though the TUI's review queue has every machine's.
 - **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
   stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
   in a tmux window rather than a terminal app.

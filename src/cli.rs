@@ -657,12 +657,77 @@ async fn run(cli: Cli) -> Result<i32> {
                 Some(id) => json!({"id": id}),
                 None => json!({"unreviewed": !all}),
             };
-            let list = client.call("turns.list", params).await?;
+            // With --all here, every machine's turns in the config too, asked at once.
+            let others = match all && id.is_none() && local {
+                true => machines::load().unwrap_or_else(|e| {
+                    eprintln!("odnu: {e:#}");
+                    Vec::new()
+                }),
+                false => Vec::new(),
+            };
+            let asks = [
+                ("hello", json!({"client": "odnu-cli"})),
+                ("turns.list", params.clone()),
+            ];
+            let (hello, list, far) = tokio::join!(
+                client.call("hello", json!({"client": "odnu-cli"})),
+                client.call("turns.list", params),
+                machines::ask_all(&others, &asks, machines::WAIT)
+            );
+            let own = hello?["instance"].as_str().map(String::from);
+            // Each machine's turns, as (its name, or None here, and them, their
+            // terminals NAME:ID), or why it didn't answer. A machine that is this one's
+            // are listed already.
+            let mut here = list?;
+            if let Some(m) = &machine {
+                far::rename(m, &mut here);
+            }
+            let mut lists = vec![(machine.clone(), Ok(here))];
+            for (m, answer) in others.iter().zip(far) {
+                match answer {
+                    Ok(v) if far::is_own(&v[0], own.as_deref()) => {}
+                    Ok(mut v) => {
+                        let mut list = v.remove(1);
+                        far::rename(&m.name, &mut list);
+                        lists.push((Some(m.name.clone()), Ok(list)));
+                    }
+                    Err(why) => lists.push((Some(m.name.clone()), Err(why))),
+                }
+            }
             if json {
-                outln!("{}", serde_json::to_string_pretty(&list)?);
+                let mut all = Vec::new();
+                for (name, list) in lists {
+                    match list {
+                        Ok(Value::Array(turns)) => all.extend(turns.into_iter().map(|mut t| {
+                            if let Some(name) = &name {
+                                t["machine"] = json!(name);
+                            }
+                            t
+                        })),
+                        Ok(_) => {}
+                        Err(why) => {
+                            eprintln!("odnu: {}: can't reach it: {why}", name.unwrap_or_default())
+                        }
+                    }
+                }
+                outln!("{}", serde_json::to_string_pretty(&all)?);
                 return Ok(0);
             }
-            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            let mut turns: Vec<proto::TurnInfo> = Vec::new();
+            let mut unreached: Vec<(String, String)> = Vec::new();
+            for (name, list) in lists {
+                match list.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) {
+                    Ok(more) => turns.extend::<Vec<proto::TurnInfo>>(more),
+                    Err(why) => unreached.push((name.unwrap_or_default(), why)),
+                }
+            }
+            let w = turns
+                .iter()
+                .map(|t| t.terminal.chars().count())
+                .chain(unreached.iter().map(|(n, _)| n.chars().count()))
+                .max()
+                .unwrap_or(0)
+                .max(4);
             if turns.is_empty() {
                 outln!(
                     "{}",
@@ -679,7 +744,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     what = format!("⚠{} {what}", t.notices.len());
                 }
                 outln!(
-                    "{:<4} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
+                    "{:<w$} {:<14} turn {:<3} {:<10} {:>2} files  +{:<4} -{:<4} {}",
                     t.terminal,
                     t.name.chars().take(14).collect::<String>(),
                     // `~`: inferred from typing and quiet, as in `odnu ls`.
@@ -760,6 +825,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 for line in t.shared_lines() {
                     outln!("     {}", one_line(&line, 200));
                 }
+            }
+            for (name, why) in unreached {
+                outln!("{name:<w$} can't reach it: {why}");
             }
             Ok(0)
         }
