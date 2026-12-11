@@ -86,6 +86,7 @@ In the TUI, press **Ctrl-b** then:
 | `[` or `PgUp` | read the scrollback (below) |
 | `x` | end the program (again to remove it) |
 | `r` | restart |
+| `M` | merge its worktree into your branch, as `odnu merge` does (below) |
 | `s` | toggle the sidebar |
 | `m` | mouse on or off |
 | `d` | detach (everything keeps running) |
@@ -111,7 +112,7 @@ files wait for review and the prompt that changed them, with how long it has bee
 like that.
 Cards move between columns as their terminals change. The arrows or `h` `j` `k` `l`
 move, Enter (or a click) opens the terminal, `v` opens its turn in the review queue,
-`r` starts a stopped terminal again, and `q` goes back. The wheel scrolls the column
+`r` starts a stopped terminal again, `M` merges its worktree, and `q` goes back. The wheel scrolls the column
 under it, taking the selection along only if it would go off the board. A window
 narrower than about 90 columns shows the groups one under another.
 
@@ -300,6 +301,10 @@ claude t1 works in a worktree of its own: /home/me/code/app.worktrees/claude, on
 codex t2 works in a worktree of its own: /home/me/code/app.worktrees/docs, on the new branch odnu/docs from 1a2b3c4.
 ```
 
+`odnu wrap --worktree -- claude` does the same for an agent in a tmux or herdr pane:
+the wrapper starts it in its worktree, and says where. Where no worktree can be made,
+or no server reached to make it, nothing runs, rather than run in the checkout.
+
 - **Beside the repository, on a branch of its own:** `REPO.worktrees/NAME`, on the
   branch `odnu/NAME`, from the commit checked out. What isn't committed isn't in it,
   and `odnu run` says so. NAME is the terminal's name unless you give one.
@@ -316,7 +321,8 @@ codex t2 works in a worktree of its own: /home/me/code/app.worktrees/docs, on th
   and other agents it knows by name, and any program that reports its status; a
   shell or a dev server doesn't count).
 
-`odnu merge` brings an agent's work back as one commit on your branch:
+`odnu merge` brings an agent's work back as one commit on your branch (in the TUI,
+Ctrl-b `M` on its terminal, or `M` on its card on the board):
 
 ```console
 ~/code/app$ odnu merge claude
@@ -1160,8 +1166,12 @@ publishes. What they check:
   kept through a server restart and shown in its pane's title. `odnu merge` squashes
   what it committed and what it left uncommitted into the branch it came from as one
   commit, and refuses a second time with nothing new, the reviewer, and a terminal
-  with no worktree. `odnu rm` then removes the worktree and its branch, and keeps one
-  holding work not committed. Unit tests cover the names, starting in the same folder
+  with no worktree. In the TUI, Ctrl-b `M` merges the terminal on screen, says so,
+  and says why not with nothing new or no worktree; `M` on the board merges the
+  picked card's, what it left uncommitted too. `odnu wrap --worktree` starts a wrapped
+  agent in its worktree and says where; its turn changes the worktree, a merge brings
+  it over, and where no worktree can be made nothing runs. `odnu rm` then removes the
+  worktree and its branch, and keeps one holding work not committed. Unit tests cover the names, starting in the same folder
   inside it, finding one again, git hooks not running, which programs count as
   agents, a merge's message, a second merge bringing only what is new, a conflict or
   a change in the way leaving everything as it was, a checkout or worktree at no
@@ -1470,8 +1480,7 @@ repository, and Codex or Gemini CLI with a real model.
   Claude Code as the reviewer). A review the review command hasn't finished when the
   server stops is lost: ask again with `odnu ask`.
 - **Worktrees:** `odnu merge` only squashes: a merge commit or a rebase is yours to
-  make, and so is a conflict to resolve. The TUI has no key for it yet, and
-  `odnu wrap` doesn't make a worktree.
+  make, and so is a conflict to resolve.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
   typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
   holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's

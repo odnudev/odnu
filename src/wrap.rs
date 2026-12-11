@@ -21,7 +21,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use ratatui::crossterm;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -93,21 +93,28 @@ impl Line {
 
     /// Open (or reopen) the terminal on `client`: a new one the first time, the same
     /// one after. Then what was kept goes first, and the connection is the line's.
+    /// The server's answer: the terminal, and where its program is to start.
     async fn open(
         &self,
         client: Client,
         opts: &Options,
         cwd: &std::path::Path,
         pid: u32,
-    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::client::Note>> {
+    ) -> Result<(
+        tokio::sync::mpsc::UnboundedReceiver<crate::client::Note>,
+        Value,
+    )> {
         let (rows, cols) = outer_size();
         let back = self.client().is_none() && !self.id().is_empty();
+        // Its worktree is made the first time only: back, it has it, and `cwd` is in it.
+        let first = self.id().is_empty();
         let info = client
             .call(
                 "wrap.open",
                 json!({"argv": opts.argv, "cwd": cwd, "name": opts.name, "labels": opts.labels,
                        "rows": rows, "cols": cols, "ledger": opts.ledger,
                        "infer_turns": opts.infer_turns,
+                       "worktree": first.then(|| opts.worktree.clone()).flatten(),
                        "resume": back.then(|| self.id()),
                        "session": back.then(|| self.session.lock().unwrap().clone()).flatten()}),
             )
@@ -125,7 +132,7 @@ impl Line {
             let _ = client.notify("wrap.output", json!({"id": self.id(), "data": b64(&kept)}));
         }
         *self.client.lock().unwrap() = Some(client);
-        Ok(notes)
+        Ok((notes, info))
     }
 }
 
@@ -136,6 +143,8 @@ pub struct Options {
     pub ledger: bool,
     /// Infer turns from typing and quiet; unset leaves it to the server.
     pub infer_turns: Option<bool>,
+    /// A git worktree of its own: its name, or empty for the terminal's.
+    pub worktree: Option<String>,
     pub argv: Vec<String>,
 }
 
@@ -276,11 +285,22 @@ pub async fn run(opts: Options) -> Result<i32> {
     // Already in one of this server's terminals: it records the program anyway.
     let inside = std::env::var_os("ODNU_TERMINAL_ID").is_some()
         && std::env::var_os("ODNU_SOCKET").is_some_and(|s| std::path::Path::new(&s) == socket);
+    // A worktree takes the server, which makes it and records the program in it:
+    // without one, nothing runs, rather than run in the checkout others share.
+    if inside && opts.worktree.is_some() {
+        bail!(
+            "this is one of Odnu's terminals already: odnu run --worktree starts {} in a worktree of its own",
+            opts.argv[0]
+        );
+    }
     if inside {
         return exec(&opts.argv, None);
     }
     let client = match Client::connect_or_start(&opts.session).await {
         Ok(c) => c,
+        Err(e) if opts.worktree.is_some() => {
+            bail!("can't reach the odnu server, which makes the worktree ({e:#}): nothing started")
+        }
         Err(e) => {
             return exec(
                 &opts.argv,
@@ -291,16 +311,33 @@ pub async fn run(opts: Options) -> Result<i32> {
     let cwd = std::env::current_dir()?;
     let here = cwd.display().to_string();
     let just_on = crate::cli::offer_termaxa(&client, &opts.argv, Some(&here)).await;
-    let argv = termaxa_argv(&client, &opts.argv, &cwd, just_on).await;
     let (rows, cols) = outer_size();
     let line = Arc::new(Line::default());
-    let notes = match line.open(client, &opts, &cwd, 0).await {
-        Ok(notes) => notes,
+    let (notes, info) = match line.open(client, &opts, &cwd, 0).await {
+        Ok(opened) => opened,
+        // Asked for a worktree it couldn't make: nothing runs in the wrong checkout.
+        Err(e) if opts.worktree.is_some() => bail!("{e:#}"),
         Err(e) => {
             return exec(&opts.argv, Some(format!("the odnu server refused ({e:#})")));
         }
     };
     let id = line.id();
+    // In a worktree of its own, the program starts there, and the wrapper says where.
+    let cwd = match (&opts.worktree, info["cwd"].as_str()) {
+        (Some(_), Some(at)) => std::path::PathBuf::from(at),
+        _ => cwd,
+    };
+    if opts.worktree.is_some()
+        && let Ok(t) = serde_json::from_value::<crate::proto::TerminalInfo>(info.clone())
+    {
+        for line in crate::cli::started_where(&t, &info) {
+            eprintln!("odnu: {line}");
+        }
+    }
+    let argv = match line.client() {
+        Some(c) => termaxa_argv(&c, &opts.argv, &cwd, just_on).await,
+        None => opts.argv.clone(),
+    };
 
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -425,6 +462,7 @@ pub async fn run(opts: Options) -> Result<i32> {
             labels: opts.labels.clone(),
             ledger: opts.ledger,
             infer_turns: opts.infer_turns,
+            worktree: opts.worktree.clone(),
             argv: opts.argv.clone(),
         };
         let cwd = cwd.clone();
@@ -460,7 +498,7 @@ pub async fn run(opts: Options) -> Result<i32> {
                             let Ok(client) = Client::connect_or_start(&opts.session).await else {
                                 continue;
                             };
-                            if let Ok(n) = line.open(client, &opts, &cwd, pid).await {
+                            if let Ok((n, _)) = line.open(client, &opts, &cwd, pid).await {
                                 notes = n;
                                 break;
                             }

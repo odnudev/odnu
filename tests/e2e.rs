@@ -4230,6 +4230,123 @@ fn odnu_wrap_runs_an_agent_in_another_terminal_and_records_its_turns() {
 }
 
 #[test]
+fn odnu_wrap_runs_an_agent_in_a_worktree_of_its_own_and_its_work_merges() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&repo, &["config", "user.name", "Me"]);
+    git(&repo, &["config", "user.email", "me@example.com"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let in_get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    // The outer terminal stands in for a tmux or herdr pane, started in the checkout.
+    let pane = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "pane",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--size",
+        "20x110",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "wrap",
+        "--name",
+        "agent",
+        "--worktree",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    let mut id = String::new();
+    s.eventually("the wrapped agent", Duration::from_secs(10), || {
+        let Ok(list) = serde_json::from_str::<Vec<Value>>(&inner(&["ls", "--json"])) else {
+            return Some("no list yet".into());
+        };
+        match list.iter().find(|t| t["name"] == "agent") {
+            Some(t) if t["summary"] == "idle" && t["wrapped"] == true => {
+                id = t["id"].as_str().unwrap().to_string();
+                None
+            }
+            other => Some(format!("{other:?}")),
+        }
+    });
+    // It runs in REPO.worktrees/agent, on odnu/agent, and the pane said so first.
+    let wt = std::fs::canonicalize(s.dir.join("app.worktrees/agent")).unwrap();
+    let t = in_get(&id);
+    assert_eq!(t["cwd"], wt.to_str().unwrap());
+    assert_eq!(t["worktree"]["branch"], "odnu/agent");
+    s.eventually("where it works", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &pane]).replace('\n', "");
+        (!text.contains("works in a worktree of its own")).then_some(text)
+    });
+    // Its turn changes the worktree, not the checkout; a merge brings it over.
+    s.ok(&["send", &pane, "fix the bug"]);
+    s.eventually("its turn", Duration::from_secs(10), || {
+        let turns: Vec<Value> = serde_json::from_str(&inner(&["turns", "--json", &id])).unwrap();
+        match turns.first() {
+            Some(t) if t["state"] == "finished" && t["review"] != "open" => None,
+            other => Some(format!("{other:?}")),
+        }
+    });
+    assert!(wt.join("NOTES.fake.md").exists());
+    assert!(!repo.join("NOTES.fake.md").exists());
+    let merged = inner(&["merge", &id]);
+    assert!(
+        merged.contains(&format!("odnu/agent merged into {branch} as ")),
+        "{merged}"
+    );
+    assert!(repo.join("NOTES.fake.md").exists());
+    s.ok(&["keys", &pane, "ctrl-d"]);
+    s.eventually("exited", Duration::from_secs(10), || {
+        let p = s.get(&pane);
+        (p["life"] != "exited").then(|| p.to_string())
+    });
+    // Where no worktree can be made, nothing runs.
+    let plain = s.dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let out = s
+        .cmd()
+        .current_dir(&plain)
+        .args([
+            "--session",
+            "inner",
+            "wrap",
+            "--worktree",
+            "--",
+            "sh",
+            "-c",
+            "echo ran",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("worktree"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
 fn odnu_wrap_passes_exit_codes_and_just_runs_when_it_cannot_record() {
     let s = Server::start("");
     let exited = |id: &str, code: i64| {
@@ -5874,6 +5991,111 @@ fn an_agent_started_with_a_worktree_works_in_a_checkout_of_its_own() {
         ]
     );
     assert!(alpha_wt.join("NOTES.fake.md").exists());
+}
+
+#[test]
+fn the_tui_merges_the_worktree_of_the_terminal_on_screen_and_of_a_card_on_the_board() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&repo, &["config", "user.name", "Me"]);
+    git(&repo, &["config", "user.email", "me@example.com"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let agent = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--worktree",
+        "--",
+        "sh",
+        "-c",
+        "echo one > one.txt && git add one.txt && git commit -qm one; exec sleep 600",
+    ]));
+    let plain = first_field(&inner(&[
+        "run", "--bg", "--name", "plain", "--", "sleep", "600",
+    ]));
+    let wt = s.dir.join("app.worktrees/agent");
+    s.eventually("its work", Duration::from_secs(5), || {
+        let log = git(&wt, &["log", "-1", "--format=%s"]);
+        (log != "one").then_some(log)
+    });
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    let screen_has = |what: &str| {
+        s.eventually(what, Duration::from_secs(6), || {
+            let text = s.ok(&["read", &tui]);
+            (!text.contains(what)).then_some(text)
+        });
+    };
+    let prefixed = |key: &str| {
+        s.ok(&["keys", &tui, "ctrl-b"]);
+        s.ok(&["send", &tui, "--no-enter", key]);
+    };
+    screen_has("plain");
+    // The agent on screen, Ctrl-b M merges its worktree into the branch it came from.
+    prefixed("1");
+    prefixed("M");
+    screen_has(&format!("odnu/agent merged into {branch} as "));
+    screen_has(": 1 file");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("one.txt")).unwrap(),
+        "one\n"
+    );
+    // Again, with nothing new: it says so, and nothing changes.
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    prefixed("M");
+    screen_has("nothing to merge");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    // A terminal with no worktree of its own has nothing to merge.
+    prefixed("2");
+    prefixed("M");
+    screen_has(&format!("plain {plain} works in no worktree of its own"));
+    // On the board, M merges the picked card's: what it left uncommitted too.
+    std::fs::write(wt.join("two.txt"), "two\n").unwrap();
+    prefixed("1");
+    prefixed("b");
+    screen_has("M merge");
+    s.ok(&["send", &tui, "--no-enter", "M"]);
+    screen_has(&format!(
+        "what it left uncommitted committed, then odnu/agent merged into {branch} as "
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("two.txt")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", &format!("{head}..HEAD")]),
+        "1"
+    );
+    let got: Value = serde_json::from_str(&inner(&["get", &agent])).unwrap();
+    assert_eq!(got["worktree"]["merged"], git(&wt, &["rev-parse", "HEAD"]));
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //! terminal with its reported status (or inferred activity, marked as such) and
 //! what needs you; the selected terminal is drawn from its own screen model.
 //! Keys: Ctrl-b then c new · n/p next/prev · 1-9 pick · a attention · x kill ·
-//! r restart · s sidebar · v review · [ scrollback · m mouse · d detach ·
-//! Ctrl-b sends Ctrl-b.
+//! r restart · M merge its worktree · s sidebar · v review · [ scrollback · m mouse ·
+//! d detach · Ctrl-b sends Ctrl-b.
 //!
 //! Scrollback (Ctrl-b [ or Ctrl-b PgUp, or the wheel) reads a copy of the selected
 //! terminal's history, taken when you start, drawn as it showed: j/k line, PgUp/PgDn
@@ -79,9 +79,9 @@ const MOVES_ON: &[u8] = b"\x1b[?1003h";
 const MOVES_OFF: &[u8] = b"\x1b[?1003l\x1b[?1000h\x1b[?1002h";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · M merge · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
-    "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · c new · q back";
+    "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · M merge · c new · q back";
 const SCROLL_KEYS: &str =
     "q back · ↑↓ j/k line · PgUp/PgDn page · g top · G bottom · / ? search · n N next";
 const SELECT_HINT: &str =
@@ -1480,6 +1480,34 @@ impl Ui {
         Ok(())
     }
 
+    /// Merge a terminal's worktree into the branch it was made from, as `odnu merge`
+    /// does (Ctrl-b M, or M on the board), and say how it went. A conflict changes
+    /// nothing, and says where.
+    async fn merge(&mut self, t: &TerminalInfo) -> Result<()> {
+        if t.worktree.is_none() {
+            self.flash(format!(
+                "{} {} works in no worktree of its own: odnu run --worktree starts one that does",
+                t.name, t.id
+            ));
+            return Ok(());
+        }
+        let v = self.call("terminal.merge", json!({"id": t.id})).await?;
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let files = v["files"].as_u64().unwrap_or(0);
+        let first = match v["committed"] == true {
+            true => "what it left uncommitted committed, then ",
+            false => "",
+        };
+        self.flash(format!(
+            "{first}{} merged into {} as {}: {files} file{}",
+            s("branch"),
+            s("into"),
+            s("commit"),
+            if files == 1 { "" } else { "s" }
+        ));
+        Ok(())
+    }
+
     /// A terminal went away: its pane closes, or, the last pane, shows the first
     /// terminal left (`odnu run` leaves instead).
     async fn gone(&mut self, id: &str) -> Result<Flow> {
@@ -1725,6 +1753,10 @@ impl Ui {
                     Ok(())
                 }
                 b"x" => self.kill_or_remove().await,
+                b"M" => match self.current().cloned() {
+                    Some(t) => self.merge(&t).await,
+                    None => Ok(()),
+                },
                 b"r" => match self.current().map(|t| t.id.clone()) {
                     Some(id) => self
                         .call("terminal.restart", json!({"id": id}))
@@ -2525,6 +2557,12 @@ impl Ui {
                         continue;
                     }
                     if let Err(e) = self.call("terminal.restart", json!({"id": t.id})).await {
+                        self.flash(format!("{e:#}"));
+                    }
+                }
+                b"M" => {
+                    let Some(t) = self.board_pick() else { continue };
+                    if let Err(e) = self.merge(&t).await {
                         self.flash(format!("{e:#}"));
                     }
                 }

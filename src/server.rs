@@ -2171,7 +2171,7 @@ async fn dispatch(
         "termaxa.status" => termaxa_status(shared, p).await,
         "termaxa.answer" => termaxa_answer(shared, p).await,
         "termaxa.argv" => termaxa_argv(shared, p).await,
-        "wrap.open" => wrap_open(shared, conn, p),
+        "wrap.open" => wrap_open(shared, conn, p).await,
         "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit"
         | "wrap.pause" => {
             wrap_feed(shared, conn, &req.method, p)
@@ -3102,6 +3102,9 @@ struct WrapOpenParams {
     /// it was (its turns are saved under it).
     resume: Option<String>,
     session: Option<String>,
+    /// A git worktree of its own, as `terminal.run` makes one: its name, or empty for
+    /// the terminal's. The wrapper starts its program where the reply's `cwd` says.
+    worktree: Option<String>,
 }
 
 /// Input for a wrapped program (odnu send, keys, the TUI) goes back down the
@@ -3137,7 +3140,7 @@ fn wrap_info(core: &Core, id: u64) -> Value {
 /// `odnu wrap` registers a terminal whose program runs in another terminal (tmux,
 /// herdr, a plain window). It gets Odnu's emulator, status, attention and turns;
 /// the wrapper feeds it, and input for the program goes back to the wrapper.
-fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
+async fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     let q: WrapOpenParams = params(p)?;
     if q.argv.is_empty() {
         return Err((code::PARAMS, "argv is empty".into()));
@@ -3149,6 +3152,31 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
             format!("cwd {} is not a directory", cwd.display()),
         ));
     }
+    let base = q.name.clone().unwrap_or_else(|| {
+        Path::new(&q.argv[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "wrapped".into())
+    });
+    // Its worktree, made (or found) first, without the lock: git takes a while. A
+    // wrapper coming back has its terminal, and the worktree with it.
+    let made = match q.worktree.as_deref().map(str::trim) {
+        Some(asked) if q.resume.is_none() => {
+            let name = match asked {
+                "" => lock(shared).unique_name(&base),
+                n => n.to_string(),
+            };
+            let at = cwd.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                worktree::ensure(&at, &worktree::name_for(&name))
+            })
+            .await
+            .map_err(|e| (code::SPAWN, e.to_string()))?
+            .map_err(|e| (code::PARAMS, format!("worktree: {e}")))?;
+            Some(made)
+        }
+        _ => None,
+    };
     let mut core = lock(shared);
     if core.stopping {
         return Err((code::STOPPING, "the server is stopping".into()));
@@ -3184,17 +3212,11 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     }
     let id = core.next_id;
     core.next_id += 1;
-    let base = q.name.clone().unwrap_or_else(|| {
-        Path::new(&q.argv[0])
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "wrapped".into())
-    });
     let name = core.unique_name(&base);
     let infer_turns = q.infer_turns.unwrap_or_else(|| infers_by_default(&q.argv));
     let spec = Spec {
         argv: q.argv,
-        cwd,
+        cwd: made.as_ref().map_or(cwd, |m| m.cwd.clone()),
         env: Vec::new(),
     };
     let mut t = Term::new(
@@ -3215,11 +3237,29 @@ fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     t.generation = 1;
     // pid 0 until wrap.started: nothing to signal yet.
     t.life = Life::Running { pid: 0 };
+    if let Some(m) = &made {
+        t.worktree = Some(WorktreeInfo {
+            path: m.root.display().to_string(),
+            branch: m.branch.clone(),
+            repo: m.repo.display().to_string(),
+            ..WorktreeInfo::default()
+        });
+        t.checkout = Some(m.root.clone());
+    }
     core.terms.insert(id, t);
     conn.wrapped.push(id);
     core.emit(id, "created", vec![]);
     core.save_layout();
-    Ok(wrap_info(&core, id))
+    let mut v = wrap_info(&core, id);
+    if let Some(m) = &made {
+        let w = &mut v["worktree"];
+        w["created"] = json!(m.created);
+        if m.created {
+            w["from"] = json!(m.from);
+            w["dirty"] = json!(m.dirty);
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize, Default)]
