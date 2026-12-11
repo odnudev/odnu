@@ -84,6 +84,10 @@ pub struct Config {
     /// `[termaxa]`: whether Termaxa watches the Claude Code sessions Odnu starts.
     #[serde(default)]
     pub termaxa: crate::termaxa::Config,
+    /// `[[machine]]`: other machines' servers, for the CLI and the TUI. The server
+    /// itself doesn't use them, and a mistake in one never stops it.
+    #[serde(default, rename = "machine")]
+    pub machines: Vec<crate::machines::Machine>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

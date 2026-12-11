@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,10 +21,13 @@ pub struct Note {
 
 #[derive(Debug)]
 pub struct RpcError {
-    #[allow(dead_code)]
+    /// The server's code, or `CLOSED`.
     pub code: i64,
     pub message: String,
 }
+
+/// The code of the error a call gets when the connection closed before the answer.
+pub const CLOSED: i64 = -1;
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,12 +42,17 @@ impl std::error::Error for RpcError {}
 type Pending =
     Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>>>>;
 
+/// The end of what a command wrote to stderr, and whether its stderr has closed.
+type Said = Arc<Mutex<(Vec<u8>, bool)>>;
+
 pub struct Client {
     tx: mpsc::UnboundedSender<String>,
     pending: Pending,
     next: AtomicU64,
     notes: Mutex<Option<mpsc::UnboundedReceiver<Note>>>,
     _child: Option<tokio::process::Child>,
+    /// What a `via` command writes to stderr, when it is kept (`via_quiet`).
+    said: Option<Said>,
 }
 
 impl Client {
@@ -101,7 +109,7 @@ impl Client {
             let gone = pend.lock().unwrap().take().unwrap_or_default();
             for (_, waiter) in gone {
                 let _ = waiter.send(Err(RpcError {
-                    code: -1,
+                    code: CLOSED,
                     message: "connection to the server closed".into(),
                 }));
             }
@@ -112,6 +120,7 @@ impl Client {
             next: AtomicU64::new(1),
             notes: Mutex::new(Some(note_rx)),
             _child: child,
+            said: None,
         }
     }
 
@@ -156,6 +165,63 @@ impl Client {
         let r = child.stdout.take().unwrap();
         let w = child.stdin.take().unwrap();
         Ok(Client::from_io(r, w, Some(child)))
+    }
+
+    /// `via`, with what the command writes to stderr kept rather than shown: for asking
+    /// several machines at once, where an ssh error is worth a line, not a screen.
+    pub async fn via_quiet(command: &str) -> Result<Client> {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("starting {command:?}"))?;
+        let r = child.stdout.take().unwrap();
+        let w = child.stdin.take().unwrap();
+        let mut e = child.stderr.take().unwrap();
+        let said: Said = Arc::new(Mutex::new((Vec::new(), false)));
+        let keep = said.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = e.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let (s, _) = &mut *keep.lock().unwrap();
+                s.extend_from_slice(&buf[..n]);
+                let over = s.len().saturating_sub(4096);
+                s.drain(..over);
+            }
+            keep.lock().unwrap().1 = true;
+        });
+        let mut client = Client::from_io(r, w, Some(child));
+        client.said = Some(said);
+        Ok(client)
+    }
+
+    /// The last line a `via_quiet` command wrote to stderr, if any.
+    pub fn said(&self) -> Option<String> {
+        let said = self.said.as_ref()?.lock().unwrap();
+        String::from_utf8_lossy(&said.0)
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .map(str::to_string)
+    }
+
+    /// `said`, once the command's stderr has closed, or after `wait`: a command that
+    /// ended writes its last words a moment after its stdout closes.
+    pub async fn said_at_end(&self, wait: Duration) -> Option<String> {
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until
+            && self.said.as_ref().is_some_and(|s| !s.lock().unwrap().1)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.said()
     }
 
     pub async fn open(session: &str, via: Option<&str>) -> Result<Client> {

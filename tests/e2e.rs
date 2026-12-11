@@ -4721,7 +4721,8 @@ fn an_agents_worktree_is_merged_as_one_commit_and_goes_with_its_terminal() {
     ]));
     let wt = s.dir.join("app.worktrees/agent");
     s.eventually("its work", Duration::from_secs(5), || {
-        (!wt.join("two.txt").exists()).then(|| "not yet".to_string())
+        let two = std::fs::read_to_string(wt.join("two.txt")).unwrap_or_default();
+        (two != "two\n").then(|| format!("not yet: {two:?}"))
     });
     let merged = s.ok(&["merge", &id]);
     assert!(
@@ -5791,7 +5792,7 @@ fn claude_and_termaxa(bin: &Path, args: &Path, version: Option<&str>) {
     script(
         &bin.join("claude"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexec sh {FAKE}\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sh {FAKE}\n",
             args.display()
         ),
     );
@@ -5804,7 +5805,8 @@ fn claude_and_termaxa(bin: &Path, args: &Path, version: Option<&str>) {
     }
 }
 
-/// The lines a stand-in Claude Code was started with, once it has been.
+/// The lines a stand-in Claude Code was started with, once it has been. It writes
+/// them aside and moves them into place, so they are all there once the file is.
 fn started_with(s: &Server, args: &Path) -> Vec<String> {
     s.eventually("the stand-in Claude Code", Duration::from_secs(10), || {
         (!args.exists()).then(|| "not started".to_string())
@@ -5952,7 +5954,10 @@ fn termaxa_watches_the_claude_code_odnu_starts_once_it_is_on_and_not_otherwise()
 fn quick_claude(bin: &Path, args: &Path) {
     script(
         &bin.join("claude"),
-        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", args.display()),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\n",
+            args.display()
+        ),
     );
 }
 
@@ -6309,4 +6314,122 @@ fn a_claude_code_turn_says_what_termaxa_did_with_its_calls() {
     let again = s.ok(&["turns", &id]);
     assert!(again.contains(&format!("     {summary}\n")), "{again}");
     let _ = s.cli(&["server", "stop", "--kill"]);
+}
+
+#[test]
+fn every_machine_in_the_config_is_listed_and_its_terminals_named_as_name_colon_id() {
+    // The inner session stands in for another machine, reached through a command.
+    let s = Server::start(&format!(
+        "[[machine]]\nname = \"box\"\nvia = \"{BIN} --session inner connect\"\n\n\
+         [[machine]]\nname = \"gone\"\nvia = \"echo 'ssh: Could not resolve hostname gone' >&2; exit 255\"\n"
+    ));
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "far",
+        "--",
+        "sleep",
+        "600",
+    ]);
+    s.ok(&["run", "--bg", "--name", "near", "--", "sleep", "600"]);
+    s.ok(&["run", "--bg", "--name", "a:b", "--", "sleep", "600"]);
+    // Every machine's, in the config's order: one that doesn't answer says why.
+    let all = s.ok(&["ls", "--all"]);
+    let rows: Vec<&str> = all.lines().collect();
+    assert_eq!(rows.len(), 5, "{all}");
+    assert!(rows[0].starts_with("ID     NAME"), "{all}");
+    assert!(rows[1].starts_with("t1     near "), "{all}");
+    assert!(rows[2].starts_with("t2     a:b "), "{all}");
+    assert!(rows[3].starts_with("box:t1 far "), "{all}");
+    assert_eq!(
+        rows[4],
+        "gone   can't reach it: ssh: Could not resolve hostname gone"
+    );
+    // Without --all, only this machine's, as before.
+    let here = s.ok(&["ls"]);
+    assert!(
+        here.lines().nth(1).unwrap().starts_with("t1    near "),
+        "{here}"
+    );
+    assert!(!here.contains("far"), "{here}");
+    // NAME:ID names a terminal there; any other id is this machine's.
+    assert_eq!(s.get("box:t1")["name"], "far");
+    assert_eq!(s.get("a:b")["name"], "a:b");
+    // --machine uses that machine's server, and shows its ids as NAME:ID.
+    let there = s.ok(&[
+        "--machine",
+        "box",
+        "run",
+        "--bg",
+        "--name",
+        "there",
+        "--",
+        "sh",
+        "-c",
+        "echo hello there; exec sleep 600",
+    ]);
+    assert_eq!(there, "box:t2\tthere\n");
+    s.eventually("its output", Duration::from_secs(5), || {
+        let text = s.ok(&["read", "box:t2"]);
+        (!text.contains("hello there")).then_some(text)
+    });
+    let listed = s.ok(&["--machine", "box", "ls"]);
+    assert!(listed.contains("\nbox:t2 there "), "{listed}");
+    // As JSON, each of a machine's terminals says which; one not reached, on stderr.
+    let out = s.cli(&["ls", "--all", "--json"]);
+    assert!(out.status.success());
+    let terms: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let named: Vec<(String, String)> = terms
+        .iter()
+        .map(|t| {
+            (
+                t["machine"].as_str().unwrap_or("").to_string(),
+                t["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("".into(), "near".into()),
+            ("".into(), "a:b".into()),
+            ("box".into(), "far".into()),
+            ("box".into(), "there".into())
+        ]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "odnu: gone: can't reach it: ssh: Could not resolve hostname gone\n"
+    );
+    // The machines, and whether each answers.
+    let out = s.cli(&["machines"]);
+    assert_eq!(out.status.code(), Some(1), "one doesn't answer");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        said,
+        format!(
+            "MACHINE ANSWERS\nbox     odnu {}, 2 terminals\ngone    can't reach it: ssh: Could not resolve hostname gone\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    // A machine not in the config, and two servers named at once: refused.
+    let out = s.cli(&["--machine", "lab", "ls"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no machine named lab in "),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = s.cli(&["--via", "true", "get", "box:t1"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "box:t1 is a terminal on the machine box, and --via or --machine names another server"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

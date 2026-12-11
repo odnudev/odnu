@@ -21,6 +21,7 @@ mod cli;
 mod client;
 mod hold;
 mod ledger;
+mod machines;
 mod paths;
 #[cfg(any(target_os = "macos", test))]
 mod procs;
@@ -48,6 +49,10 @@ pub struct Cli {
     /// e.g. --via "ssh box odnu connect".
     #[arg(long, global = true)]
     via: Option<String>,
+    /// Use the server of a machine in the config ([[machine]], with its name and via).
+    /// A terminal there can also be named as NAME:ID, e.g. box:t3.
+    #[arg(long, global = true, conflicts_with = "via")]
+    machine: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -120,10 +125,13 @@ pub enum Cmd {
         json: bool,
         #[arg(long = "label")]
         labels: Vec<String>,
-        /// Also list earlier runs restored from saved ledgers, which hold turns only.
+        /// Also list earlier runs restored from saved ledgers, which hold turns only,
+        /// and the terminals of every machine in the config, as NAME:ID.
         #[arg(long)]
         all: bool,
     },
+    /// The machines in the config ([[machine]]), and whether each answers.
+    Machines,
     /// One terminal's facts as JSON.
     Get {
         id: String,
@@ -369,6 +377,40 @@ pub enum Cmd {
     /// server, with the program's spec on stdin).
     #[command(name = "__hold", hide = true)]
     Hold,
+}
+
+impl Cmd {
+    /// The terminal a command is about, when it names one: `NAME:ID` there names a
+    /// terminal on a machine in the config.
+    fn target(&mut self) -> Option<&mut String> {
+        match self {
+            Cmd::Get { id }
+            | Cmd::Read { id, .. }
+            | Cmd::Send { id, .. }
+            | Cmd::Keys { id, .. }
+            | Cmd::Wait { id, .. }
+            | Cmd::Attach { id }
+            | Cmd::Kill { id }
+            | Cmd::Restart { id }
+            | Cmd::Rm { id, .. }
+            | Cmd::Merge { id, .. }
+            | Cmd::Ack { id }
+            | Cmd::Rename { id, .. }
+            | Cmd::Label { id, .. }
+            | Cmd::Status { id, .. }
+            | Cmd::Diff { id, .. }
+            | Cmd::Ran { id, .. }
+            | Cmd::Keep { id, .. }
+            | Cmd::Undo { id, .. }
+            | Cmd::Redo { id, .. }
+            | Cmd::Note { id, .. }
+            | Cmd::Ask { id, .. }
+            | Cmd::Show { id, .. }
+            | Cmd::Notes { id, .. } => Some(id),
+            Cmd::Turns { id, .. } | Cmd::Reviewer { id, .. } => id.as_mut(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]

@@ -1,6 +1,7 @@
 //! CLI commands: each is a thin wrapper over one API call.
 
 use crate::client::Client;
+use crate::machines;
 use crate::proto::{self, TerminalInfo};
 use crate::{Cli, Cmd, ServerCmd, paths, server, tui};
 use anyhow::{Result, anyhow, bail};
@@ -105,13 +106,54 @@ fn describe(t: &TerminalInfo) -> String {
     one_line(&what, 60)
 }
 
+/// The server a command speaks to: `--via`'s command, the machine named by `--machine`
+/// or by the command's terminal as `NAME:ID` (its id there then), or None for this
+/// machine's. With the machine's name, when one is named.
+fn route(
+    via: Option<String>,
+    machine: Option<String>,
+    cmd: &mut Cmd,
+) -> Result<(Option<String>, Option<String>)> {
+    let mut to = (via, None);
+    if let Some(name) = machine {
+        let list = machines::load()?;
+        let m = machines::named(&list, &name).ok_or_else(|| {
+            anyhow!(
+                "no machine named {name} in {}: add one, as [[machine]] with name = \"{name}\" and its via",
+                paths::config_path().display()
+            )
+        })?;
+        to = (Some(m.via), Some(m.name));
+    }
+    if let Some(id) = cmd.target()
+        && id.contains(':')
+        && let Some((m, rest)) = machines::split(&machines::load()?, id)
+    {
+        if to.0.is_some() && to.1.as_deref() != Some(m.name.as_str()) {
+            bail!(
+                "{id} is a terminal on the machine {}, and --via or --machine names another server: give one",
+                m.name
+            );
+        }
+        *id = rest.to_string();
+        to = (Some(m.via), Some(m.name));
+    }
+    Ok(to)
+}
+
 async fn run(cli: Cli) -> Result<i32> {
     let session = cli.session.clone();
-    let via = cli.via.clone();
+    let mut cmd = cli.cmd.unwrap_or(Cmd::Ui);
+    let (via, machine) = route(cli.via, cli.machine, &mut cmd)?;
     // Over --via the server is on another machine: don't send our environment or cwd.
     let local = via.is_none();
+    // Ids are shown as NAME:ID when a machine is named.
+    let at = machine
+        .as_deref()
+        .map(|m| format!("{m}:"))
+        .unwrap_or_default();
     let open = || Client::open(&session, via.as_deref());
-    match cli.cmd.unwrap_or(Cmd::Ui) {
+    match cmd {
         Cmd::Wrap {
             name,
             labels,
@@ -121,7 +163,7 @@ async fn run(cli: Cli) -> Result<i32> {
         } => {
             if via.is_some() {
                 bail!(
-                    "odnu wrap records turns in this machine's repositories, so it needs this machine's server, not --via"
+                    "odnu wrap records turns in this machine's repositories, so it needs this machine's server, not --via or --machine"
                 );
             }
             crate::wrap::run(crate::wrap::Options {
@@ -187,7 +229,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let just_on = local && !bg && offer_termaxa(&client, &argv, cwd.as_deref()).await;
             let params = json!({
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
-                "name": name, "labels": pairs(&labels)?, "restart": restart, "parent": parent(),
+                "name": name, "labels": pairs(&labels)?, "restart": restart,
+                "parent": local.then(parent).flatten(),
                 "rows": rows, "cols": cols, "ledger": !no_ledger,
                 "infer_turns": infer_turns.then_some(true), "worktree": worktree,
             });
@@ -200,7 +243,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 eprintln!("{line}");
             }
             if bg {
-                outln!("{}\t{}", t.id, t.name);
+                outln!("{at}{}\t{}", t.id, t.name);
                 return Ok(0);
             }
             if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
@@ -230,19 +273,81 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Ls { json, labels, all } => {
             let client = open().await?;
-            let list = client
-                .call(
-                    "terminal.list",
-                    json!({"labels": pairs(&labels)?, "all": all}),
-                )
-                .await?;
+            let params = json!({"labels": pairs(&labels)?, "all": all});
+            // With --all here, every machine in the config too, asked at once.
+            let others = match all && local {
+                true => machines::load().unwrap_or_else(|e| {
+                    eprintln!("odnu: {e:#}");
+                    Vec::new()
+                }),
+                false => Vec::new(),
+            };
+            let asks = [("terminal.list", params.clone())];
+            let (list, far) = tokio::join!(
+                client.call("terminal.list", params),
+                machines::ask_all(&others, &asks, machines::WAIT)
+            );
+            // Each machine's terminals, as (its name, or None here, and them), or why
+            // it didn't answer.
+            let mut lists = vec![(machine.clone(), Ok(list?))];
+            for (m, answer) in others.iter().zip(far) {
+                lists.push((Some(m.name.clone()), answer.map(|mut v| v.remove(0))));
+            }
             if json {
-                outln!("{}", serde_json::to_string_pretty(&list)?);
+                let mut all = Vec::new();
+                for (name, list) in lists {
+                    match list {
+                        Ok(Value::Array(terms)) => all.extend(terms.into_iter().map(|mut t| {
+                            if let Some(name) = &name {
+                                t["machine"] = json!(name);
+                            }
+                            t
+                        })),
+                        Ok(_) => {}
+                        Err(why) => {
+                            eprintln!("odnu: {}: can't reach it: {why}", name.unwrap_or_default())
+                        }
+                    }
+                }
+                outln!("{}", serde_json::to_string_pretty(&all)?);
                 return Ok(0);
             }
-            let terms: Vec<TerminalInfo> = serde_json::from_value(list)?;
-            outln!("{:<5} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
-            for t in terms {
+            // A machine with nothing to list, or no answer, gets a line of its own.
+            let mut rows: Vec<(String, Option<TerminalInfo>, String)> = Vec::new();
+            for (name, list) in lists {
+                let prefix = name.as_deref().map(|n| format!("{n}:")).unwrap_or_default();
+                match list.and_then(|v| {
+                    serde_json::from_value::<Vec<TerminalInfo>>(v).map_err(|e| e.to_string())
+                }) {
+                    Ok(terms) if terms.is_empty() && name.is_some() && all => {
+                        rows.push((name.unwrap_or_default(), None, "no terminals".into()))
+                    }
+                    Ok(terms) => {
+                        rows.extend(
+                            terms
+                                .into_iter()
+                                .map(|t| (format!("{prefix}{}", t.id), Some(t), String::new())),
+                        );
+                    }
+                    Err(why) => rows.push((
+                        name.unwrap_or_default(),
+                        None,
+                        format!("can't reach it: {why}"),
+                    )),
+                }
+            }
+            let w = rows
+                .iter()
+                .map(|r| r.0.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(5);
+            outln!("{:<w$} {:<16} {:<12} WHAT", "ID", "NAME", "STATUS");
+            for (id, t, said) in rows {
+                let Some(t) = t else {
+                    outln!("{id:<w$} {said}");
+                    continue;
+                };
                 let mut status = if t.restored {
                     "restored".to_string()
                 } else {
@@ -259,14 +364,58 @@ async fn run(cli: Cli) -> Result<i32> {
                     false => describe(&t),
                 };
                 outln!(
-                    "{:<5} {:<16} {:<12} {}",
-                    t.id,
+                    "{id:<w$} {:<16} {:<12} {}",
                     t.name.chars().take(16).collect::<String>(),
                     status,
                     what
                 );
             }
             Ok(0)
+        }
+        Cmd::Machines => {
+            let list = machines::load()?;
+            if list.is_empty() {
+                outln!(
+                    "No machines in {}. Add one like this:\n\n[[machine]]\nname = \"box\"\nvia = \"ssh -o BatchMode=yes box odnu connect\"",
+                    paths::config_path().display()
+                );
+                return Ok(0);
+            }
+            let asks = [
+                ("hello", json!({"client": "odnu-cli"})),
+                ("terminal.list", json!({})),
+            ];
+            let answers = machines::ask_all(&list, &asks, machines::WAIT).await;
+            let w = list.iter().map(|m| m.name.len()).max().unwrap_or(0).max(7);
+            outln!("{:<w$} ANSWERS", "MACHINE");
+            let mut code = 0;
+            for (m, answer) in list.iter().zip(answers) {
+                let said = match answer {
+                    Ok(v) if v[0]["protocol"].as_u64() != Some(proto::PROTOCOL as u64) => {
+                        code = 1;
+                        format!(
+                            "odnu {} there speaks protocol {}, and this one {}: upgrade the older",
+                            v[0]["version"].as_str().unwrap_or("?"),
+                            v[0]["protocol"],
+                            proto::PROTOCOL
+                        )
+                    }
+                    Ok(v) => {
+                        let n = v[1].as_array().map_or(0, Vec::len);
+                        format!(
+                            "odnu {}, {n} terminal{}",
+                            v[0]["version"].as_str().unwrap_or("?"),
+                            if n == 1 { "" } else { "s" }
+                        )
+                    }
+                    Err(why) => {
+                        code = 1;
+                        format!("can't reach it: {why}")
+                    }
+                };
+                outln!("{:<w$} {said}", m.name);
+            }
+            Ok(code)
         }
         Cmd::Get { id } => {
             let client = open().await?;
