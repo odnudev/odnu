@@ -261,7 +261,8 @@ pub enum Cmd {
     /// Agent turns: what each changed. Without an id, the ones waiting for review.
     Turns {
         id: Option<String>,
-        /// With an id: only unreviewed ones. Without: every terminal's turns.
+        /// Without an id: every turn, reviewed or not, and every machine's in the
+        /// config too, as NAME:ID.
         #[arg(long)]
         all: bool,
         #[arg(long)]
