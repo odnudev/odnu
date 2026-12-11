@@ -1,0 +1,820 @@
+//! Notifications: when a terminal starts needing you, Odnu says so outside it, as a
+//! desktop notification (notify-send on Linux, osascript on macOS, Windows' own from
+//! WSL) and through a command of your own, say one that reaches your phone. The server
+//! decides when; a thread of this module's runs the commands, so a slow one holds
+//! nothing up. The words go to every command as arguments or in its environment, never
+//! inside a script, whatever a program put in them.
+
+use crate::proto::Attention;
+use crate::status::Kind;
+use base64::Engine;
+use serde::Deserialize;
+use std::collections::VecDeque;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// `[notify]` in the config.
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Config {
+    /// Desktop notifications: on wherever the server finds a desktop, unless `false`.
+    pub desktop: Option<bool>,
+    /// Run for every notification too, with it in the environment.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// What needs you enough for a notification. Every reason but `bell` when unset.
+    pub reasons: Option<Vec<String>>,
+}
+
+/// Every reason something needs you (`attention.reason`).
+pub const REASONS: &[&str] = &["blocked", "error", "exited", "notice", "done", "bell"];
+const DEFAULT_REASONS: &[&str] = &["blocked", "error", "exited", "notice", "done"];
+
+impl Config {
+    pub fn wants(&self, reason: &str) -> bool {
+        match &self.reasons {
+            Some(r) => r.iter().any(|x| x == reason),
+            None => DEFAULT_REASONS.contains(&reason),
+        }
+    }
+}
+
+/// One notification: what a terminal needs you for, in words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub title: String,
+    pub body: String,
+    pub reason: String,
+    pub kind: Option<Kind>,
+    /// The terminal's id (`t2`) and name.
+    pub id: String,
+    pub name: String,
+}
+
+/// A body longer than this many characters is cut.
+const BODY_MAX: usize = 240;
+
+/// One line, with no control characters, at most `max` characters.
+fn line(s: &str, max: usize) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+impl Note {
+    pub fn new(id: String, name: &str, a: &Attention) -> Note {
+        let what = match (a.reason.as_str(), a.kind) {
+            ("blocked", Some(Kind::Permission)) => "needs your permission",
+            ("blocked", Some(Kind::Question)) => "has a question",
+            ("blocked", Some(Kind::Auth)) => "needs you to sign in",
+            ("blocked", None) => "is waiting for you",
+            ("error", _) => "hit an error",
+            // The message says how: "exited with status 1", "killed by Hangup".
+            ("exited", _) => "stopped",
+            ("done", _) => "is done",
+            ("bell", _) => "rang the bell",
+            // A desktop notification of its own (OSC 777): its words are the message.
+            _ => "needs you",
+        };
+        Note {
+            title: format!("{} {what}", line(name, 60)),
+            body: line(a.msg.as_deref().unwrap_or(""), BODY_MAX),
+            reason: a.reason.clone(),
+            kind: a.kind,
+            id,
+            name: name.to_string(),
+        }
+    }
+}
+
+/// Where desktop notifications go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Desktop {
+    /// notify-send, on Linux.
+    NotifySend(PathBuf),
+    /// osascript, on macOS.
+    Osascript(PathBuf),
+    /// Windows' PowerShell, from WSL: a Windows notification.
+    Windows(PathBuf),
+}
+
+impl Desktop {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Desktop::NotifySend(_) => "notify-send",
+            Desktop::Osascript(_) => "osascript",
+            Desktop::Windows(_) => "windows",
+        }
+    }
+}
+
+/// The system the server runs on, as far as notifications go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum System {
+    Mac,
+    /// Linux under Windows (WSL).
+    Wsl,
+    Linux,
+}
+
+impl System {
+    /// WSL only with its interop on, which runs Windows' programs.
+    pub fn here() -> System {
+        if cfg!(target_os = "macos") {
+            return System::Mac;
+        }
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let interop = std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("WSLInterop"))
+        });
+        if release.to_ascii_lowercase().contains("microsoft") && interop {
+            System::Wsl
+        } else {
+            System::Linux
+        }
+    }
+}
+
+/// Where WSL keeps the sockets its programs reach Windows through, one per session.
+const WSL_SOCKETS: &str = "/run/WSL";
+
+/// The socket to reach Windows through, when the one `WSL_INTEROP` names is gone: it
+/// belongs to the session the server was started from, which ends with the terminal
+/// window it ran in, as tmux's does. Then the newest there is. None to keep it.
+fn interop(env: &[(String, String)], sockets: &Path) -> Option<String> {
+    if var(env, "WSL_INTEROP").is_some_and(|p| Path::new(p).exists()) {
+        return None;
+    }
+    std::fs::read_dir(sockets)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with("_interop"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p.display().to_string())
+}
+
+/// Windows' own PowerShell where WSL puts the C: drive, for when Windows' folders
+/// aren't on PATH. Windows PowerShell, not PowerShell 7: it has Windows' notifications.
+const WINDOWS_POWERSHELL: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+
+fn var<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+/// Where a desktop notification can go from a server with this environment, if
+/// anywhere. On Linux, only with a display (`DISPLAY` or `WAYLAND_DISPLAY`) to show it
+/// on: a server started over SSH has none.
+pub fn find_desktop(
+    env: &[(String, String)],
+    system: System,
+    runnable: impl Fn(&Path) -> bool,
+) -> Option<Desktop> {
+    let find = |program: &str| {
+        var(env, "PATH")
+            .unwrap_or("/usr/local/bin:/usr/bin:/bin")
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(program))
+            .find(|p| runnable(p))
+    };
+    let linux = || {
+        if var(env, "WAYLAND_DISPLAY").is_some() || var(env, "DISPLAY").is_some() {
+            find("notify-send").map(Desktop::NotifySend)
+        } else {
+            None
+        }
+    };
+    match system {
+        System::Mac => find("osascript").map(Desktop::Osascript),
+        System::Wsl => find("powershell.exe")
+            .or_else(|| Some(PathBuf::from(WINDOWS_POWERSHELL)).filter(|p| runnable(p)))
+            .map(Desktop::Windows)
+            .or_else(linux),
+        System::Linux => linux(),
+    }
+}
+
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// What shows a Windows notification. The words come from the environment.
+const TOAST: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$t = $x.GetElementsByTagName('text')
+[void]$t.Item(0).AppendChild($x.CreateTextNode("$env:ODNU_TITLE"))
+[void]$t.Item(1).AppendChild($x.CreateTextNode("$env:ODNU_BODY"))
+$n = [Windows.UI.Notifications.ToastNotification]::new($x)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($n)
+"#;
+
+/// Text as itself in a notification's body, which desktops read as markup: `&&` and
+/// `2>&1` in a command stay as they are, and `<b>` isn't bold.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A script as PowerShell's `-EncodedCommand` takes it: UTF-16LE, in base64.
+fn encoded(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A way a notification goes.
+#[derive(Clone, Debug)]
+enum Way {
+    Desktop(Desktop),
+    Command(Vec<String>),
+}
+
+impl Way {
+    fn name(&self) -> &'static str {
+        match self {
+            Way::Desktop(d) => d.name(),
+            Way::Command(_) => "command",
+        }
+    }
+}
+
+/// Odnu's own variables, which a notification's command doesn't get: nothing it runs
+/// reports on a terminal it isn't in.
+const HIDDEN: &[&str] = &[
+    "ODNU",
+    "ODNU_SOCKET",
+    "ODNU_TERMINAL_ID",
+    "ODNU_SERVER_SOCKET",
+];
+
+/// The command that sends `n` this way, in environment `env` with the notification
+/// added: `ODNU_TITLE`, `ODNU_BODY`, `ODNU_REASON`, `ODNU_KIND` (for `blocked`, when
+/// the program said), `ODNU_ID` and `ODNU_NAME`.
+fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
+    let mut c = match way {
+        Way::Desktop(Desktop::NotifySend(p)) => {
+            let mut c = Command::new(p);
+            c.args(["--app-name=Odnu", "--", &n.title, &escaped(&n.body)]);
+            c
+        }
+        Way::Desktop(Desktop::Osascript(p)) => {
+            let mut c = Command::new(p);
+            c.args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                &n.title,
+                &n.body,
+            ]);
+            c
+        }
+        Way::Desktop(Desktop::Windows(p)) => {
+            let mut c = Command::new(p);
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                &encoded(TOAST),
+            ]);
+            c
+        }
+        Way::Command(argv) => {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        }
+    };
+    c.env_clear()
+        .envs(
+            env.iter()
+                .filter(|(k, _)| !HIDDEN.contains(&k.as_str()))
+                .map(|(k, v)| (k, v)),
+        )
+        .env("ODNU_TITLE", &n.title)
+        .env("ODNU_BODY", &n.body)
+        .env("ODNU_REASON", &n.reason)
+        .env("ODNU_ID", &n.id)
+        .env("ODNU_NAME", &n.name);
+    if let Some(k) = n.kind {
+        c.env("ODNU_KIND", k.as_str());
+    }
+    let home = var(env, "HOME").map(PathBuf::from);
+    if let Way::Desktop(Desktop::Windows(_)) = way {
+        // The words cross to Windows in the environment, which takes WSLENV naming them.
+        let more = "ODNU_TITLE/u:ODNU_BODY/u";
+        c.env(
+            "WSLENV",
+            match var(env, "WSLENV") {
+                Some(w) => format!("{w}:{more}"),
+                None => more.to_string(),
+            },
+        );
+        if let Some(socket) = interop(env, Path::new(WSL_SOCKETS)) {
+            c.env("WSL_INTEROP", socket);
+        }
+        // A Windows folder to start in, rather than this Linux one seen from Windows.
+        if Path::new("/mnt/c").is_dir() {
+            c.current_dir("/mnt/c");
+        }
+    } else if let Some(home) = home.filter(|h| h.is_dir()) {
+        c.current_dir(home);
+    }
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        // What goes wrong is in the server's log.
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    c
+}
+
+/// At most this many commands run at once; the rest wait their turn.
+const RUNNING_MAX: usize = 4;
+/// A command still running after this long is ended, with all it started.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sends notifications, on a thread of its own.
+pub struct Notifier {
+    tx: mpsc::Sender<Note>,
+    /// Where each goes, for `server.status`: `notify-send`, `osascript`, `windows`,
+    /// `command`.
+    pub ways: Vec<String>,
+}
+
+impl Notifier {
+    /// The notifier the config asks for in this environment; none if nothing would be
+    /// sent anywhere.
+    pub fn start(cfg: &Config, env: Vec<(String, String)>) -> Option<Notifier> {
+        Notifier::start_on(cfg, env, System::here())
+    }
+
+    fn start_on(cfg: &Config, env: Vec<(String, String)>, system: System) -> Option<Notifier> {
+        for r in cfg.reasons.iter().flatten() {
+            if !REASONS.contains(&r.as_str()) {
+                eprintln!(
+                    "notify: no reason called {r:?}; the reasons are {}",
+                    REASONS.join(", ")
+                );
+            }
+        }
+        let mut ways = Vec::new();
+        if cfg.desktop != Some(false) {
+            match find_desktop(&env, system, runnable) {
+                Some(d) => ways.push(Way::Desktop(d)),
+                None if cfg.desktop == Some(true) => eprintln!(
+                    "notify: no desktop to show notifications on (on Linux: DISPLAY or WAYLAND_DISPLAY, and notify-send)"
+                ),
+                None => {}
+            }
+        }
+        if !cfg.command.is_empty() {
+            ways.push(Way::Command(cfg.command.clone()));
+        }
+        if ways.is_empty() {
+            return None;
+        }
+        let names = ways.iter().map(|w| w.name().to_string()).collect();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("notify".into())
+            .spawn(move || send_all(rx, ways, env))
+            .ok()?;
+        Some(Notifier { tx, ways: names })
+    }
+
+    pub fn send(&self, n: Note) {
+        let _ = self.tx.send(n);
+    }
+}
+
+/// Every notification, every way, as they come; a few commands at a time, each given
+/// `TIMEOUT`.
+fn send_all(rx: mpsc::Receiver<Note>, ways: Vec<Way>, env: Vec<(String, String)>) {
+    let mut waiting: VecDeque<(&'static str, Command)> = VecDeque::new();
+    let mut running: Vec<(&'static str, Child, Instant)> = Vec::new();
+    loop {
+        let wait = if running.is_empty() && waiting.is_empty() {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_millis(100)
+        };
+        let mut next = match rx.recv_timeout(wait) {
+            Ok(n) => Some(n),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        while let Some(n) = next {
+            for way in &ways {
+                waiting.push_back((way.name(), command(way, &n, &env)));
+            }
+            next = rx.try_recv().ok();
+        }
+        running.retain_mut(|(name, child, started)| match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    eprintln!("notify: {name} failed ({status})");
+                }
+                false
+            }
+            Ok(None) if started.elapsed() > TIMEOUT => {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                eprintln!(
+                    "notify: {name} still ran after {}s, ended",
+                    TIMEOUT.as_secs()
+                );
+                false
+            }
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!("notify: {name}: {e}");
+                false
+            }
+        });
+        while running.len() < RUNNING_MAX
+            && let Some((name, mut c)) = waiting.pop_front()
+        {
+            match c.spawn() {
+                Ok(child) => running.push((name, child, Instant::now())),
+                Err(e) => eprintln!("notify: {name}: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn attention(reason: &str, kind: Option<Kind>, msg: Option<&str>) -> Attention {
+        Attention {
+            reason: reason.into(),
+            kind,
+            msg: msg.map(Into::into),
+            from: "osc".into(),
+        }
+    }
+
+    #[test]
+    fn a_note_says_who_needs_you_and_for_what() {
+        let n = |reason, kind, msg| Note::new("t2".into(), "claude", &attention(reason, kind, msg));
+        let q = n("blocked", Some(Kind::Question), Some("Deploy anyway?"));
+        assert_eq!(
+            (q.title.as_str(), q.body.as_str()),
+            ("claude has a question", "Deploy anyway?")
+        );
+        assert_eq!(
+            n("blocked", Some(Kind::Permission), None).title,
+            "claude needs your permission"
+        );
+        assert_eq!(
+            n("blocked", Some(Kind::Auth), None).title,
+            "claude needs you to sign in"
+        );
+        assert_eq!(n("blocked", None, None).title, "claude is waiting for you");
+        assert_eq!(
+            n("error", None, Some("tests failed")).title,
+            "claude hit an error"
+        );
+        let exited = n("exited", None, Some("exited with status 1"));
+        assert_eq!(
+            (exited.title.as_str(), exited.body.as_str()),
+            ("claude stopped", "exited with status 1")
+        );
+        assert_eq!(n("done", None, None).title, "claude is done");
+        assert_eq!(n("done", None, None).body, "");
+        let notice = n(
+            "notice",
+            None,
+            Some("Termaxa: refused: Force pushes are blocked"),
+        );
+        assert_eq!(
+            (notice.title.as_str(), notice.body.as_str()),
+            (
+                "claude needs you",
+                "Termaxa: refused: Force pushes are blocked"
+            )
+        );
+        assert_eq!(n("bell", None, None).title, "claude rang the bell");
+        assert_eq!(
+            (q.id.as_str(), q.name.as_str(), q.reason.as_str()),
+            ("t2", "claude", "blocked")
+        );
+    }
+
+    #[test]
+    fn a_long_or_many_lined_message_becomes_one_short_line() {
+        let long = "word ".repeat(100);
+        let n = Note::new("t1".into(), "a", &attention("done", None, Some(&long)));
+        assert_eq!(n.body.chars().count(), BODY_MAX);
+        assert!(n.body.ends_with("word…"), "{}", n.body);
+        let n = Note::new(
+            "t1".into(),
+            "a",
+            &attention("error", None, Some("one\ntwo\x1b[31m")),
+        );
+        assert_eq!(n.body, "one two [31m");
+    }
+
+    #[test]
+    fn every_reason_but_the_bell_unless_the_config_says() {
+        let all = Config::default();
+        for r in ["blocked", "error", "exited", "notice", "done"] {
+            assert!(all.wants(r), "{r}");
+        }
+        assert!(!all.wants("bell"));
+        let some: Config = toml::from_str("reasons = [\"blocked\", \"bell\"]").unwrap();
+        assert!(some.wants("blocked") && some.wants("bell"));
+        assert!(!some.wants("done") && !some.wants("notice"));
+        let cfg: crate::supervise::Config =
+            toml::from_str("[notify]\ndesktop = false\ncommand = [\"sh\", \"-c\", \"true\"]\n")
+                .unwrap();
+        assert_eq!(cfg.notify.desktop, Some(false));
+        assert_eq!(cfg.notify.command, ["sh", "-c", "true"]);
+        assert!(cfg.notify.reasons.is_none());
+    }
+
+    #[test]
+    fn the_desktop_is_found_by_system_and_on_linux_only_with_a_display() {
+        let has = |names: &'static [&'static str]| {
+            move |p: &Path| names.iter().any(|n| p == Path::new(n))
+        };
+        let path = ("PATH", "/opt/bin:/usr/bin");
+        // Linux: notify-send, and a display to show it on.
+        let tools = has(&["/usr/bin/notify-send", "/usr/bin/osascript"]);
+        assert_eq!(find_desktop(&env(&[path]), System::Linux, tools), None);
+        for display in [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")] {
+            assert_eq!(
+                find_desktop(&env(&[path, display]), System::Linux, tools),
+                Some(Desktop::NotifySend("/usr/bin/notify-send".into()))
+            );
+        }
+        assert_eq!(
+            find_desktop(&env(&[path, ("DISPLAY", "")]), System::Linux, tools),
+            None
+        );
+        assert_eq!(
+            find_desktop(&env(&[path, ("DISPLAY", ":0")]), System::Linux, has(&[])),
+            None
+        );
+        // The first on PATH.
+        assert_eq!(
+            find_desktop(
+                &env(&[path, ("DISPLAY", ":0")]),
+                System::Linux,
+                has(&["/opt/bin/notify-send", "/usr/bin/notify-send"])
+            ),
+            Some(Desktop::NotifySend("/opt/bin/notify-send".into()))
+        );
+        // macOS: osascript, display or not.
+        assert_eq!(
+            find_desktop(&env(&[path]), System::Mac, tools),
+            Some(Desktop::Osascript("/usr/bin/osascript".into()))
+        );
+        // WSL: Windows' PowerShell, from PATH or where WSL puts the C: drive; else as Linux.
+        assert_eq!(
+            find_desktop(
+                &env(&[(
+                    "PATH",
+                    "/usr/bin:/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0"
+                )]),
+                System::Wsl,
+                has(&["/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"])
+            ),
+            Some(Desktop::Windows(
+                "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe".into()
+            ))
+        );
+        assert_eq!(
+            find_desktop(&env(&[path]), System::Wsl, has(&[WINDOWS_POWERSHELL])),
+            Some(Desktop::Windows(WINDOWS_POWERSHELL.into()))
+        );
+        assert_eq!(
+            find_desktop(&env(&[path, ("DISPLAY", ":0")]), System::Wsl, tools),
+            Some(Desktop::NotifySend("/usr/bin/notify-send".into()))
+        );
+        assert_eq!(find_desktop(&env(&[path]), System::Wsl, tools), None);
+    }
+
+    fn args(c: &Command) -> Vec<String> {
+        c.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn envs(c: &Command) -> Vec<(String, Option<String>)> {
+        c.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    fn env_of(c: &Command, key: &str) -> Option<String> {
+        envs(c)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v)
+    }
+
+    #[test]
+    fn the_words_go_as_arguments_or_in_the_environment_never_as_script() {
+        let a = attention(
+            "blocked",
+            Some(Kind::Question),
+            Some("\"; do shell script \"rm -rf ~\" -- && <b>"),
+        );
+        let n = Note::new("t3".into(), "-x'$(id)", &a);
+        let base = env(&[
+            ("HOME", "/"),
+            ("PATH", "/usr/bin"),
+            ("ODNU_TERMINAL_ID", "t1"),
+            ("ODNU_SOCKET", "/run/odnu.sock"),
+            ("WSLENV", "WT_SESSION"),
+        ]);
+        let send = command(
+            &Way::Desktop(Desktop::NotifySend("/usr/bin/notify-send".into())),
+            &n,
+            &base,
+        );
+        assert_eq!(send.get_program(), "/usr/bin/notify-send");
+        // Desktops on Linux read the body as markup.
+        let body = "\"; do shell script \"rm -rf ~\" -- &amp;&amp; &lt;b&gt;";
+        assert_eq!(args(&send), ["--app-name=Odnu", "--", &n.title, body]);
+        let osa = command(
+            &Way::Desktop(Desktop::Osascript("/usr/bin/osascript".into())),
+            &n,
+            &base,
+        );
+        let osa_args = args(&osa);
+        assert_eq!(
+            &osa_args[osa_args.len() - 2..],
+            [n.title.as_str(), n.body.as_str()]
+        );
+        assert!(
+            osa_args[..osa_args.len() - 2]
+                .iter()
+                .all(|a| !a.contains("rm -rf"))
+        );
+        let win = command(
+            &Way::Desktop(Desktop::Windows(WINDOWS_POWERSHELL.into())),
+            &n,
+            &base,
+        );
+        let win_args = args(&win);
+        assert_eq!(
+            win_args[..3],
+            ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        );
+        // The script is always the same: the words reach it through WSLENV.
+        assert_eq!(win_args[3], encoded(TOAST));
+        assert_eq!(
+            env_of(&win, "WSLENV").as_deref(),
+            Some("WT_SESSION:ODNU_TITLE/u:ODNU_BODY/u")
+        );
+        let own = command(
+            &Way::Command(vec!["sh".into(), "-c".into(), "echo".into()]),
+            &n,
+            &base,
+        );
+        assert_eq!(args(&own), ["-c", "echo"]);
+        for c in [&send, &osa, &win, &own] {
+            assert_eq!(env_of(c, "ODNU_TITLE").as_deref(), Some(n.title.as_str()));
+            assert_eq!(env_of(c, "ODNU_BODY").as_deref(), Some(n.body.as_str()));
+            assert_eq!(env_of(c, "ODNU_REASON").as_deref(), Some("blocked"));
+            assert_eq!(env_of(c, "ODNU_KIND").as_deref(), Some("question"));
+            assert_eq!(env_of(c, "ODNU_ID").as_deref(), Some("t3"));
+            assert_eq!(env_of(c, "ODNU_NAME").as_deref(), Some("-x'$(id)"));
+            assert_eq!(env_of(c, "PATH").as_deref(), Some("/usr/bin"));
+            // Nothing it runs reports on a terminal it isn't in.
+            assert_eq!(env_of(c, "ODNU_TERMINAL_ID"), None);
+            assert_eq!(env_of(c, "ODNU_SOCKET"), None);
+        }
+        assert_eq!(env_of(&send, "WSLENV").as_deref(), Some("WT_SESSION"));
+    }
+
+    #[test]
+    fn windows_is_reached_through_a_session_still_there() {
+        let dir = std::env::temp_dir().join(format!("odnu-interop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("12_interop");
+        let new = dir.join("345_interop");
+        std::fs::write(&old, "").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&new, "").unwrap();
+        std::fs::write(dir.join("other"), "").unwrap();
+        let named = |p: &Path| env(&[("WSL_INTEROP", p.to_str().unwrap())]);
+        // The session it was started from is still there: that one.
+        assert_eq!(interop(&named(&old), &dir), None);
+        // Gone, or never said: the newest.
+        let newest = Some(new.display().to_string());
+        assert_eq!(interop(&named(&dir.join("9_interop")), &dir), newest);
+        assert_eq!(interop(&env(&[]), &dir), newest);
+        assert_eq!(interop(&env(&[]), &dir.join("none")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_windows_script_decodes_to_itself() {
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(encoded(TOAST))
+            .unwrap();
+        let units: Vec<u16> = b
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), TOAST);
+        assert!(TOAST.contains("$env:ODNU_TITLE") && TOAST.contains("$env:ODNU_BODY"));
+    }
+
+    #[test]
+    fn nothing_to_send_with_no_desktop_and_no_command() {
+        let none = env(&[("PATH", "/nonexistent")]);
+        assert!(Notifier::start_on(&Config::default(), none.clone(), System::Linux).is_none());
+        let off: Config = toml::from_str("desktop = false").unwrap();
+        assert!(Notifier::start_on(&off, none.clone(), System::Mac).is_none());
+        let cmd: Config = toml::from_str("desktop = false\ncommand = [\"true\"]").unwrap();
+        let n = Notifier::start_on(&cmd, none, System::Linux).unwrap();
+        assert_eq!(n.ways, ["command"]);
+    }
+
+    #[test]
+    fn a_command_runs_with_the_notification_in_its_environment() {
+        let dir = std::env::temp_dir().join(format!("odnu-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("notes");
+        let cfg = Config {
+            desktop: Some(false),
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_ID\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$0\"".into(),
+                out.to_string_lossy().into_owned(),
+            ],
+            reasons: None,
+        };
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let n = Notifier::start_on(&cfg, env, System::Linux).unwrap();
+        n.send(Note::new(
+            "t4".into(),
+            "job",
+            &attention("error", None, Some("it broke")),
+        ));
+        n.send(Note::new(
+            "t5".into(),
+            "job-2",
+            &attention("done", None, None),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.lines().count() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "done|t5|job-2 is done|",
+                "error|t4|job hit an error|it broke"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

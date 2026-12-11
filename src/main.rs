@@ -22,6 +22,7 @@ mod client;
 mod hold;
 mod ledger;
 mod machines;
+mod notify;
 mod paths;
 #[cfg(any(target_os = "macos", test))]
 mod procs;

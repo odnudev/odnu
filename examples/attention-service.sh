@@ -6,8 +6,9 @@
 #   name = "attention"
 #   argv = ["sh", "/path/to/examples/attention-service.sh"]
 #
-# Odnu restarts it if it dies and ends it when the server stops. Swap the
-# print for notify-send, osascript, a Slack webhook, or a phone push.
+# Odnu restarts it if it dies and ends it when the server stops. Odnu sends
+# desktop notifications itself ([notify] in the config); a service like this
+# one is for anything else, say a Slack webhook. Swap the print for it.
 odnu events | python3 -u -c '
 import json, sys
 last = {}

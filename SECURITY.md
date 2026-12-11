@@ -50,6 +50,14 @@ not, when a Claude Code turn that ran a command or wrote a file ends, Odnu runs
 repository, to show Termaxa's verdicts on the turn: the same `termaxa` it would find,
 and only reading Termaxa's record.
 
+**Notifications carry what programs say.** A notification's title and text come from
+a terminal's name and what its program reported, so a program can put words of its
+own in front of you. They reach the desktop, and the `command` under `[notify]` in the
+config, as arguments or in the environment, never inside a script, so they can't make
+either run anything. A command that passes them on, say to a phone, sends them
+wherever it sends them: through a public service such as ntfy.sh, to anyone who knows
+the topic. Desktops keep them in their notification history too.
+
 **The ledger is a record, not an audit log.** It is an ordinary git ref,
 `refs/odnu/ledger`, that anything with access to the repository can change, and
 `odnu wrap` runs its program unrecorded when it can't reach a server. Use it to review

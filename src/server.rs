@@ -842,6 +842,16 @@ impl Term {
         out
     }
 
+    /// What it needs you for, as notifications see it: nothing, brought back from a
+    /// saved ledger with nothing running.
+    fn need(&self) -> Option<Attention> {
+        if self.restored {
+            None
+        } else {
+            self.attention()
+        }
+    }
+
     fn attention(&self) -> Option<Attention> {
         let mut best: Option<(u8, Attention)> = None;
         let mut consider = |prio: u8, a: Attention| {
@@ -1105,7 +1115,25 @@ pub struct Core {
     reviews_saved: SavedReviews,
     /// The answer to Odnu's Termaxa question, as kept in the state folder.
     termaxa_watch: Option<bool>,
+    /// Sends a notification when a terminal starts needing you. None until the
+    /// terminals the last server left are taken up, and none with nowhere to send one.
+    notifier: Option<crate::notify::Notifier>,
+    /// What each terminal needed you for at its last event: a notification goes when
+    /// that changes.
+    needs: HashMap<u64, Option<Need>>,
+    /// When each terminal was last notified of each reason and kind.
+    notified: HashMap<(u64, String, Option<&'static str>), u64>,
 }
+
+/// What a terminal needs you for: reason, kind and message.
+type Need = (String, Option<Kind>, Option<String>);
+
+/// No notification that a program ended or finished within this long of someone typing
+/// into it: they're there.
+const JUST_TYPED_MS: u64 = 3_000;
+/// No notification for the same reason again so soon after the last: whoever answered
+/// that one is there.
+const NOTIFY_AGAIN_MS: u64 = 10_000;
 
 /// One task for the reviewer agent: one agent's turns, typed into the reviewer's
 /// terminal at `sent_ms`.
@@ -1212,6 +1240,67 @@ impl Core {
             changes: changes.into_iter().map(String::from).collect(),
             terminal: t.info(),
         });
+        if kind == "removed" {
+            self.needs.remove(&id);
+            self.notified.retain(|(term, _, _), _| *term != id);
+        } else {
+            self.notify_if_new(id);
+        }
+    }
+
+    /// A notification if terminal `id` has just started needing you, or needs you for
+    /// something else now: once for each. Not again for the same reason within
+    /// `NOTIFY_AGAIN_MS`, whatever came between, and not for an end or a finish right
+    /// after someone typed into it, the reviewer agent finishing (its answers come as
+    /// notes), or the window an `odnu wrap` ran in being closed.
+    fn notify_if_new(&mut self, id: u64) {
+        let Some(t) = self.terms.get(&id) else { return };
+        let a = t.need();
+        let need = a
+            .as_ref()
+            .map(|a| (a.reason.clone(), a.kind, a.msg.clone()));
+        let before = self.needs.insert(id, need.clone()).flatten();
+        let (Some(a), Some(notifier)) = (a, &self.notifier) else {
+            return;
+        };
+        if before == need || !self.config.notify.wants(&a.reason) {
+            return;
+        }
+        let now = now_ms();
+        let ended = matches!(a.reason.as_str(), "done" | "exited");
+        // A wrapper that's gone was closed, nearly always by whoever it ran in front of.
+        let closed =
+            t.wrapped && matches!(&t.life, Life::Exited { signal: Some(s), .. } if s == "Hangup");
+        if (ended && now.saturating_sub(t.last_input_ms) < JUST_TYPED_MS)
+            || (t.reviewer && a.reason == "done")
+            || closed
+        {
+            return;
+        }
+        let key = (id, a.reason.clone(), a.kind.map(Kind::as_str));
+        if self
+            .notified
+            .get(&key)
+            .is_some_and(|at| now.saturating_sub(*at) < NOTIFY_AGAIN_MS)
+        {
+            return;
+        }
+        notifier.send(crate::notify::Note::new(t.label(), &t.name, &a));
+        self.notified.insert(key, now);
+    }
+
+    /// From now on, a notification whenever a terminal starts needing you; for what
+    /// needs you already, none.
+    fn start_notifying(&mut self) {
+        self.needs = self
+            .terms
+            .iter()
+            .map(|(id, t)| {
+                let need = t.need().map(|a| (a.reason, a.kind, a.msg));
+                (*id, need)
+            })
+            .collect();
+        self.notifier = crate::notify::Notifier::start(&self.config.notify, self.login_env.clone());
     }
 
     fn find(&self, key: &str) -> Option<u64> {
@@ -2061,6 +2150,7 @@ async fn dispatch(
                 "socket": core.socket.display().to_string(),
                 "terminals": core.terms.len(),
                 "running": core.terms.values().filter(|t| t.pid().is_some()).count(),
+                "notify": core.notifier.as_ref().map(|n| n.ways.clone()).unwrap_or_default(),
             }))
         }
         "server.stop" => {
@@ -6170,6 +6260,9 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         review_again: HashMap::new(),
         reviews_saved: SavedReviews::default(),
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
+        notifier: None,
+        needs: HashMap::new(),
+        notified: HashMap::new(),
     }));
     {
         let shared = shared.clone();
@@ -6201,6 +6294,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         socket.display()
     );
+    lock(&shared).start_notifying();
     start_services(&shared);
 
     // The inferred fallback: active → quiet after QUIET_AFTER_MS without output.

@@ -35,10 +35,32 @@ fn scratch_base() -> PathBuf {
     }
 }
 
+/// Stand-ins for what shows a desktop notification (notify-send on Linux, osascript
+/// on macOS, Windows' PowerShell from WSL), first on every server's PATH: no test shows
+/// one on the desktop of whoever runs it. Each writes down the title and text it was
+/// given, in `desktop-notes`.
+const DESKTOP_STAND_INS: &[(&str, &str)] = &[
+    (
+        "notify-send",
+        "#!/bin/sh\n# notify-send --app-name=Odnu -- TITLE BODY\nprintf '%s|%s\\n' \"$3\" \"$4\" >> \"${0%/*}/../desktop-notes\"\n",
+    ),
+    (
+        "osascript",
+        "#!/bin/sh\n# osascript -e ... TITLE BODY\nfor a; do t=$b; b=$a; done\nprintf '%s|%s\\n' \"$t\" \"$b\" >> \"${0%/*}/../desktop-notes\"\n",
+    ),
+    (
+        "powershell.exe",
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"${0%/*}/../desktop-notes\"\n",
+    ),
+];
+
 impl Server {
     fn start(config: &str) -> Server {
         let dir = scratch_base().join(format!("odnu-e2e-{}-{}", std::process::id(), rand_suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("desktop")).unwrap();
+        for (name, body) in DESKTOP_STAND_INS {
+            script(&dir.join("desktop").join(name), body);
+        }
         std::fs::write(dir.join("config.toml"), config).unwrap();
         let s = Server { dir };
         let out = s.cli(&["server", "start"]);
@@ -52,14 +74,45 @@ impl Server {
 
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
+        let path = format!(
+            "{}:{}",
+            self.dir.join("desktop").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         c.env("ODNU_RUNTIME_DIR", &self.dir)
             .env("ODNU_STATE_DIR", self.dir.join("state"))
             .env("ODNU_CONFIG", self.dir.join("config.toml"))
+            .env("PATH", path)
             .env_remove("ODNU_SOCKET")
             .env_remove("ODNU_TERMINAL_ID")
             .env("FAKE_AGENT_STEP", "0.2")
             .current_dir(&self.dir);
         c
+    }
+
+    /// The lines in one of this test's files, none if it isn't there.
+    fn lines_of(&self, file: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(file))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// Once there are `n` lines in `file`, and a moment later no more: those lines.
+    fn settled_lines(&self, file: &str, n: usize) -> Vec<String> {
+        self.eventually(
+            &format!("{n} line(s) in {file}"),
+            Duration::from_secs(10),
+            || {
+                let lines = self.lines_of(file);
+                (lines.len() < n).then(|| format!("{lines:?}"))
+            },
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        let lines = self.lines_of(file);
+        assert_eq!(lines.len(), n, "{lines:?}");
+        lines
     }
 
     /// Stop the server, ending its terminals, and start it again, keeping this test's
@@ -2761,6 +2814,225 @@ fn a_notice_from_any_program_is_attention_even_outside_a_turn() {
     assert!(s.turns(&[&id]).is_empty());
     s.ok(&["ack", &id]);
     assert_eq!(attention(&s, &id), "none");
+}
+
+/// Every notification as a line in `notes`, by a command of the config's own.
+const NOTES: &str = r#"
+[notify]
+desktop = false
+command = ["sh", "-c", "printf '%s|%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_KIND\" \"$ODNU_ID\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$ODNU_RUNTIME_DIR/notes\""]
+"#;
+
+#[test]
+fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
+    let s = Server::start(NOTES);
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    assert_eq!(status["notify"], json!(["command"]));
+    let deploy = first_field(&s.ok(&["run", "--bg", "--name", "deploy", "--", "sleep", "600"]));
+    let report = |args: &[&str]| {
+        let mut all = vec!["status", &deploy, "--source", "ci"];
+        all.extend_from_slice(args);
+        s.ok(&all);
+    };
+    let question = [
+        "blocked",
+        "--kind",
+        "question",
+        "--msg",
+        "Staging is red: deploy anyway?",
+    ];
+    report(&question);
+    assert_eq!(
+        s.settled_lines("notes", 1),
+        [format!(
+            "blocked|question|{deploy}|deploy has a question|Staging is red: deploy anyway?"
+        )]
+    );
+
+    // Said again, it needs you for nothing new.
+    report(&question);
+    // Asked again right after it was answered: whoever answered is there.
+    report(&["--clear"]);
+    report(&[
+        "blocked",
+        "--kind",
+        "question",
+        "--msg",
+        "Still red: deploy anyway?",
+    ]);
+    s.settled_lines("notes", 1);
+    // Something else it needs you for is new.
+    report(&["blocked", "--kind", "permission", "--msg", "Push to main?"]);
+    report(&["done", "--msg", "Deployed"]);
+    let notes = s.settled_lines("notes", 3);
+    assert_eq!(
+        notes[1],
+        format!("blocked|permission|{deploy}|deploy needs your permission|Push to main?")
+    );
+    assert_eq!(notes[2], format!("done||{deploy}|deploy is done|Deployed"));
+    // The prompt again: it was sent just now, whatever came between.
+    report(&["blocked", "--kind", "permission", "--msg", "Push to main?"]);
+    s.settled_lines("notes", 3);
+    report(&["--clear"]);
+
+    // A program that fails, and a notice from any program.
+    let build = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "build",
+        "--",
+        "sh",
+        "-c",
+        "sleep 0.3; exit 3",
+    ]));
+    let notes = s.settled_lines("notes", 4);
+    assert_eq!(
+        notes[3],
+        format!("exited||{build}|build stopped|exited with status 3")
+    );
+    let agent = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--",
+        "sh",
+        "-c",
+        r"printf '\033]777;notify;Termaxa;refused: git push --force\007'; sleep 600",
+    ]));
+    let notes = s.settled_lines("notes", 5);
+    assert_eq!(
+        notes[4],
+        format!("notice||{agent}|agent needs you|Termaxa: refused: git push --force")
+    );
+
+    // The next server takes the terminals over, the notice still needing you, and
+    // doesn't tell you of it again; what's new after, it does.
+    s.ok(&["server", "stop"]);
+    s.ok(&["server", "start"]);
+    assert_eq!(attention(&s, &agent), "notice");
+    s.ok(&["label", &agent, "after=restart"]);
+    s.settled_lines("notes", 5);
+    report(&["error", "--msg", "Rollback failed"]);
+    let notes = s.settled_lines("notes", 6);
+    assert_eq!(
+        notes[5],
+        format!("error||{deploy}|deploy hit an error|Rollback failed")
+    );
+
+    // Typed into, then finished at once: you're there.
+    s.ok(&["send", &deploy, "hello"]);
+    report(&["done", "--msg", "Answered"]);
+    assert_eq!(attention(&s, &deploy), "done");
+    s.settled_lines("notes", 6);
+}
+
+#[test]
+fn a_wrapped_program_that_fails_is_notified_but_a_closed_wrapper_is_not() {
+    let s = Server::start(NOTES);
+    let open = |w: &mut Rpc, name: &str| -> String {
+        let opened = w.call(
+            "wrap.open",
+            json!({"argv": ["agent"], "cwd": s.dir, "name": name, "rows": 20, "cols": 90}),
+        );
+        let id = opened["result"]["id"].as_str().unwrap().to_string();
+        w.call("wrap.started", json!({"id": id, "pid": 0}));
+        // It runs a moment: an end in the very millisecond it started counts as seen.
+        std::thread::sleep(Duration::from_millis(50));
+        id
+    };
+    // The program fails, in the terminal it was wrapped in.
+    let mut w = Rpc::connect(&s);
+    let failed = open(&mut w, "failed");
+    w.call("wrap.exit", json!({"id": failed, "code": 2}));
+    assert_eq!(
+        s.settled_lines("notes", 1),
+        [format!(
+            "exited||{failed}|failed stopped|exited with status 2"
+        )]
+    );
+    // The window another ran in is closed, and its wrapper with it.
+    let mut w = Rpc::connect(&s);
+    let closed = open(&mut w, "closed");
+    drop(w);
+    s.eventually("the hangup", Duration::from_secs(5), || {
+        let t = s.get(&closed);
+        (t["exit_signal"] != "Hangup").then(|| t.to_string())
+    });
+    assert_eq!(attention(&s, &closed), "exited");
+    s.settled_lines("notes", 1);
+}
+
+#[test]
+fn a_desktop_notification_goes_where_the_server_has_a_desktop() {
+    let s = Server::start("[notify]\nreasons = [\"notice\", \"blocked\"]\n");
+    // On Linux, only with a display: start the server again with one.
+    s.ok(&["server", "stop", "--kill"]);
+    let out = s
+        .cmd()
+        .env("DISPLAY", ":99")
+        .args(["server", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // WSL, with its interop on, shows Windows' own.
+    let wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("microsoft")
+        && std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("WSLInterop"))
+        });
+    let way = if cfg!(target_os = "macos") {
+        "osascript"
+    } else if wsl {
+        "windows"
+    } else {
+        "notify-send"
+    };
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    assert_eq!(status["notify"], json!([way]));
+
+    let agent = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "agent",
+        "--",
+        "sh",
+        "-c",
+        r"printf '\033]777;notify;Termaxa;refused: rm -rf ~\007'; sleep 600",
+    ]));
+    assert_eq!(
+        s.settled_lines("desktop-notes", 1),
+        ["agent needs you|Termaxa: refused: rm -rf ~"]
+    );
+    // Only for the reasons the config names.
+    let quiet = first_field(&s.ok(&["run", "--bg", "--name", "quiet", "--", "sleep", "600"]));
+    s.ok(&[
+        "status", &quiet, "--source", "ci", "done", "--msg", "Finished",
+    ]);
+    s.settled_lines("desktop-notes", 1);
+    s.ok(&[
+        "status",
+        &quiet,
+        "--source",
+        "ci",
+        "blocked",
+        "--kind",
+        "permission",
+        "--msg",
+        "Run it?",
+    ]);
+    let notes = s.settled_lines("desktop-notes", 2);
+    assert_eq!(notes[1], "quiet needs your permission|Run it?");
+    assert_eq!(attention(&s, &agent), "notice");
 }
 
 #[test]
