@@ -598,6 +598,9 @@ odnu wrap -- claude
   the pane's program, so on Linux the wrapper takes the agent's name (`claude`).
   herdr then tracks it as it would without Odnu. The full command line still
   says `odnu wrap`.
+- **An agent's own status reaches herdr too.** herdr's previews since Dec 5, 2026
+  read OSC 7501, and an agent that reports its status is shown as it reports, not
+  by its screen. The reports pass through `odnu wrap` like every other byte.
 - **It never gets in the agent's way:**
   - With no server to reach, the agent runs anyway, with a one-line note.
   - Inside one of Odnu's own terminals, it runs directly, since that terminal
@@ -1218,7 +1221,17 @@ For a Rust repository, build `docker/Dockerfile.rust` instead: the same image on
 of the tmux checks, herdr must see the pane's program as the agent, know the agent, and
 show Claude Code at rest after each turn. With Claude Code 2.1.332 and herdr 0.9.5 it
 passed 50 of 50. herdr's headless server didn't resize a pane's terminal when it split
-the pane, so that run had no resize for Odnu to follow.
+the pane, so that run had no resize for Odnu to follow. `HERDR_VERSION` builds another of
+herdr's tags, its previews included (the Dockerfile shows how).
+
+herdr's previews since Dec 5, 2026 read OSC 7501 themselves. A program that reports its
+status owns it there: herdr names it as its reports do and shows the state it reported,
+instead of reading its screen. The stand-in reports itself, so with such a herdr it shows
+blocked while it waits for an answer and idle once done, passed on by `odnu wrap`; with
+0.9.5 herdr goes by its process name, claude. `fake-herdr` and `fake-herdr-interface`
+passed with both herdr 0.9.5 and the Dec 5 preview (34 of 34 and 40 of 40 with 0.9.5,
+36 of 36 and 42 of 42 with the preview). Claude Code reports no OSC 7501, so herdr still
+reads its screen.
 
 `odnu-trial herdr-interface` attaches herdr's own interface as well, in a tmux
 window, and types each prompt through it after focusing the agent's pane with
@@ -1360,7 +1373,8 @@ repository, and Codex or Gemini CLI with a real model.
 - **Remote:** other machines are reached by the CLI and the TUI, not by the server:
   `odnu events`, services and `odnu turns` see one machine's terminals (`--machine`
   for another's).
-- **herdr:** only herdr 0.9.5 has been tried, on Linux in Docker, with its interface
+- **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
+  stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
   in a tmux window rather than a terminal app.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
