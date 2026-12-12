@@ -1,0 +1,296 @@
+# What is tested
+
+`cargo test` runs 188 unit tests and 93 end-to-end tests against a real server process.
+Three of them act as another user, which needs root; without it they pass at once.
+CI runs them on every change, both on the glibc build and on the static musl build that
+releases ship, and the release workflow runs them again on the very binary it
+publishes. What they check:
+
+- **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
+  the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
+  the DA1 sentinel, as the spec's detection scheme requires.
+- **Status, turns and waits:** reports drive status, `send --wait` returns at the end
+  of the turn, a permission prompt raises attention, and answering it finishes the turn.
+  An answered prompt keeps one turn even when the agent clears its status first, and a
+  turn held that way closes if the agent then goes silent. A turn the agent starts
+  without a prompt is recorded and labelled as such.
+- **Inferred activity:** for silent programs, status only ever comes from output
+  timing, and it never creates status records.
+- **Inferred turns:** a stand-in agent that reports nothing
+  (`examples/fake-quiet-agent.py`) gets a turn per prompt, with its files, from an
+  Enter on typed text until its output stops. Typing without Enter, an Enter alone,
+  and line breaks inside a paste open no turn; Up and then Enter, a prompt from
+  history, does. A turn that ended at a menu picks up again once the menu is answered
+  and the agent works on, and undo works on it. Echoes and redraws don't count as the
+  agent's output, and a turn already kept isn't picked up again. A program named
+  `gemini` gets inferred turns by itself, also behind a launcher; the same program
+  under another name doesn't, and a program that reports status never does.
+- **External reports:** they raise attention, refuse control characters, and drop on exit.
+- **`odnu wrap`:**
+  - The API feeds a terminal whose program runs elsewhere. Status comes from its
+    output, and what's typed becomes the turn's prompt.
+  - Input sent through Odnu comes back to the wrapper. The outer terminal decides
+    the size, and restart is refused.
+  - Only the opening connection may feed it, and a wrapper that vanishes means a
+    hangup that closes the open turn.
+  - The real wrapper, inside a terminal, records typed input and input sent through
+    Odnu as two turns with their files.
+  - It passes on the program's exit code, and it runs the program directly when it
+    can't record.
+  - Inside tmux, a program that asks what Claude Code asks first (background colour,
+    kitty keyboard, the status probe, each followed by `CSI c`) gets each answer
+    exactly once, with the probe's answer in its place. Sequences split between
+    reads are put back together, and a key is never held back.
+  - Answers from the terminal (colour, version, the probe's) never end up in a
+    turn's prompt.
+  - The wrapper goes by the agent's name, so herdr can see the agent. Its command
+    line stays Odnu's.
+- **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
+  reads, `;` inside the body, the field limit, and text that tries to reorder or
+  control the screen. A notice is attention until acked, a permission prompt
+  outranks it and it comes back after, it outranks `done`, it is kept on its turn,
+  and `wait --until attention` returns on it. In the TUI it flashes without being
+  acked, on the terminal you're on as well as on others, and it is acked once you
+  switch to it (also when the TUI starts after it arrived), type into it, or pick
+  it again. A key typed as it arrives leaves it; one typed three seconds later acks
+  it.
+- **Notifications:** a terminal that starts needing you sends one notification,
+  through a command in the config with it in the environment: a question, a
+  permission prompt, a finish, a program that fails, and a notice from any program.
+  The same report again sends nothing, nor does the same reason right after it was
+  answered or with another in between, nor a finish right after typing. A wrapped
+  program that fails sends one, and a wrapper whose window is closed doesn't. The
+  next server takes over a terminal that needed you without notifying it again, and
+  notifies what's new. With a display, the desktop's own tool gets the title and
+  text, for the reasons the config names only. Stand-ins for notify-send, osascript
+  and Windows' PowerShell come first on every test server's PATH, so no test shows
+  one on the desktop of whoever runs it. Unit tests check that a program's words
+  reach each tool as arguments or in its environment, never inside a script, that
+  each way sends them one at a time in the order things happened, however long one
+  takes, and that Windows is reached through a WSL session still open.
+- **Restarts:** policies back off, and an explicit kill stops them.
+- **Terminals that outlive the server:** through `odnu server stop` and a new
+  server, terminals keep their ids, names, programs (the same processes) and screens,
+  colours included, and still take input. A program printing all along loses not one
+  line, and one that prints far more than a terminal holds unread never blocks while
+  no server reads it. A program that ends while no server is there is reported with
+  its exit code by the next. A crashed server (`kill -9`) loses no terminal either,
+  and the next shows each screen with its scrollback as the crashed one last wrote it
+  down. An agent's open turn stays open across the restart and ends with every file and
+  every call it made, before the restart and after. An agent run through
+  `odnu wrap` comes back to the next server with its turn, after a stop and after a
+  crash, and lets go after `--kill`. The TUI waits for the next server and comes back
+  to the terminal it showed. After a reboot (holders killed), terminals come back
+  stopped, without raising attention, and start again on `odnu restart`; one set
+  to restart always starts by itself. They get the login environment, or their own
+  with `restore_env = "saved"`. A server started while the last one still holds the
+  session waits for it, and one started while a server listens leaves at once. Unit
+  tests cover a screen carried to the next server (scrollback, colours, cursor, modes,
+  the alternate screen) and passing a terminal between processes.
+- **Checked with real Claude Code 2.1.332** against a stand-in model: a server restart
+  in the middle of a turn left it running and `working`, and the turn ended on the
+  new server as one turn, with the file written before the restart and the one after,
+  and both calls.
+- **Stop with `--kill`:** ends every process in each terminal's session, including
+  `nohup` jobs (Linux and macOS), and nothing comes back.
+- **Services:** start from config, labelled and supervised.
+- **Attach and events:** a snapshot, then ordered output; events are sequenced.
+- **A reader that stops reading:** `ls`, `get`, `read`, `methods`, `server status`
+  and `run` end quietly, with status 0, when what they print goes to a pipe nobody
+  reads any more, as after `| head`.
+- **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
+  get JSON-RPC errors.
+- **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
+  Ctrl-b c, and exits cleanly on Ctrl-b d.
+- **The board:** `odnu board` shows an agent asking a question under Needs you
+  with its question, one with a finished turn under To review with "2 files" and its
+  prompt, and a shell under Idle. Enter opens the selected terminal, Ctrl-b `b`
+  brings the board back, `l` moves across, `v` opens that turn in the review queue,
+  and a click opens a card's terminal. Unit tests cover where each kind of terminal
+  goes (a refusal, an inferred turn, a busy shell), what each card says, wrapping,
+  moving across and along (also when stacked), the selection staying with its
+  terminal as it changes column, drawing both layouts, and the wheel scrolling a
+  column (or the stacked list) with the selection pushed along only when it would go
+  off, while keys move the view no further than it takes. The server's unit test
+  covers which turn a board is told about.
+- **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows ten and
+  "↓ 4 more"; the wheel scrolls one at a time without changing the terminal shown, a
+  click on "↓ 3 more" turns a page up to the last, a click picks one, and Ctrl-b `p`
+  scrolls back to show the terminal it switches to. Unit tests cover the window and
+  drawing "↑ 7 more" and "↓ 8 more".
+- **Splits:** in a TUI 100 columns wide, Ctrl-b `%` puts the next terminal beside
+  the first, both resized to 34 columns with a border between, and typing reaches
+  only the new pane. Ctrl-b `o` goes back, and Ctrl-b `"` splits that pane into 10
+  and 11 rows. Ctrl-b and an arrow, and a click, move the keys to the pane on that
+  side or clicked. Ctrl-b `z` gives the focused terminal the whole 69 columns and
+  gives it back. Ctrl-b `!` closes a pane, leaving its terminal running and the other
+  half filling the space. A terminal removed while it is shown takes its pane with
+  it. Unit tests cover halving, the smallest pane, closing, which pane an arrow
+  reaches, and zooming.
+- **Resizing and remembered panes:** side by side, Ctrl-b Alt-Right twice (the second
+  without Ctrl-b) makes the panes 44 and 24 columns, Ctrl-b Ctrl-Left 43 and 25, and
+  dragging the border from column 75 to 71 makes them 39 and 29. Detached and
+  started again, the TUI shows both panes at 39 and 29. Unit tests cover moving a
+  border from either side, the innermost split along that way, the smallest panes
+  (also of a split inside a split), finding and dragging a border or a lower pane's
+  title, and saving and loading panes, including a layout saved before borders moved
+  and one that makes no sense.
+- **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1;
+  `/line 42` finds it below and shows it in the middle, `?line 7` finds the nearest of
+  eleven above, and `N` the next one down, the footer counting each. `q` goes back,
+  the wheel scrolls up and back down to the live screen, and Ctrl-b `PgUp` goes a page
+  up, from where Ctrl-b `d` still detaches. A click in the sidebar picks a
+  terminal. A program that asked for the mouse gets clicks and the wheel at its own
+  cells, but not Shift and the wheel. One that asked for every move gets a move with
+  no button held, and the TUI asks its own terminal for every move only while that
+  program is in front: not while the review queue is, nor once another terminal is
+  picked. Unit tests cover reading reports (SGR and the old X10 form, one cut off
+  between reads, and the Escape key never held back), writing them in each mode and
+  encoding a program asks for, asking for every move and back without losing presses
+  and drags, drawing scrollback in its colours, and mouse reports never ending up in a
+  turn's prompt. Search has unit
+  tests for lines as plain text (colours dropped, wide characters two cells), both
+  ways round past either end, case, counting, and marking the matches on screen.
+- **Notes:** a note from you and one from an agent in another terminal, its colours
+  taken out and its terminal named; the latest in `odnu turns`, every one in full in
+  `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,
+  words that clean to nothing and a turn that isn't there refused; and the notes
+  still there after a restart. A note arriving while the TUI's review queue is open
+  shows above the diff at once. Unit tests cover cleaning the words and the marks.
+- **The review command:** a stand-in reviewer (`examples/fake-reviewer.sh`) asked
+  with `odnu ask --wait`, its verdict read through Markdown and its note signed with
+  its name; a turn that changed nothing, and no command set, refused. With
+  `every_turn`: a turn reviewed unasked, a command that fails or runs past its
+  timeout leaving a note that says why, and a turn undone while it waited passed
+  over, though asking still reviews it. The review waits for Claude Code's log to
+  catch up and sees every call. In the TUI, `a` in the review queue asks, and the
+  answer shows above the diff. Unit tests cover the input and its cut, reading the
+  verdict, notes from a failure or an empty answer, and a command that hangs stopped
+  with everything it started.
+- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`)
+  marked as the reviewer while another agent works: the first turn goes to it at
+  once, the next two come in while it reviews and go as one task, and it reads each
+  with `odnu show` and answers each with `odnu note`. The review queue names it.
+  Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
+  undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
+  `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
+  one that writes a file gets its turn flagged and is never given that turn; marking
+  another moves the mark, and removing it lets go of what it had. Each task names the
+  reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
+  and in the TUI an Enter typed into it is held until a second one. `odnu show`
+  gives the turn's notices, who wrote each file and who else was in the checkout. A
+  turn that changes nothing after a ⚑ sends the flagged turn back for a second look,
+  naming the later turn; a worker's turn that held a file the reviewer wrote gets a
+  note once the reviewer's turn is undone, and a turn without that file doesn't.
+  Started with `--worktree`, it checks each turn in a copy of its own, with the files
+  as that turn left them: what its checks wrote the time before is gone and its build
+  output is still there; what they write is kept with a note instead of flagged, and
+  the copy isn't counted as a change between its turns. With another agent working in
+  its folder there is no copy, and the task says why. Unit tests cover making the
+  copy (`git diff HEAD~1` is the change, and the checkout and its branches are
+  untouched), and refusing a worktree holding work not committed, the checkout the
+  turn was made in, and another repository's.
+- **Other users and long OSCs:** as root, with every folder and socket opened to
+  everyone, another user gets nothing from the server or from a terminal's holder,
+  and root refuses a server that another user runs. A title of 32 MB leaves the
+  server's memory flat, and the text and title after it are right. Unit tests cover
+  the peer check, a link or another user's folder refused, and the OSC guard: it
+  draws what a plain parser draws, at every split point, and cuts every OSC vte would
+  keep. A call made after the server hung up fails instead of waiting.
+- **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
+  symlinks, glob characters in paths, repos with no commits, ignored and oversized
+  files. The index, HEAD and refs are verified unchanged.
+- **Turns end to end:** exact files per turn, edits between turns flagged and left
+  out, no commits, refs or staged changes left behind. Undo, redo and the conflict
+  guard (including the forced path and its backup) are covered, as are overlap flags
+  and the guard against editing under a working agent (its exact refusal, which names
+  `--force` and what it risks), turns outside git, the ledger switched off, and
+  keep/undo from the TUI's review queue.
+- **The saved ledger:** turns and their snapshots come back after a restart and a
+  `git gc`, with their reviews, and what corral saved carries over. Servers for two
+  sessions, with agents in one repository, each save and bring back only their own
+  runs; a turn saved before 0.17.1 goes to the session whose layout lists its
+  terminal, else to the default session. Unit tests cover what a save replaces and
+  what it leaves alone.
+- **What each turn ran:** a stand-in for Claude Code (`examples/fake-claude.py`)
+  keeps a session log the way Claude Code does, written a moment late. Each turn
+  lists only its own calls: commands that worked and failed, a prompt answered no,
+  and a subagent's calls under its task. The log is found from the agent's own
+  environment, read again once it has caught up, and still there after a restart.
+  Unit tests cover reading a log (whole lines only, results matched to calls, the
+  window, the cap, nothing that could act on a terminal) and finding one (a file left
+  by an earlier process with the same pid, a session id that is a path).
+- **Shared checkouts:** two of those stand-ins in one checkout, with turns that
+  overlap. Each file is credited to the agent that wrote it, or to both. Undo stops
+  at the file both wrote, and with `--force` leaves the other agent's own file alone.
+  A unit test covers what counts: edit calls that worked, made during the turn.
+- **Termaxa, offered:** with a stand-in `claude` and `termaxa`, `odnu run` starts
+  Claude Code with Termaxa's hooks once watching is on, and not before; not where the
+  plugin is on, nor with a `termaxa` too old or missing (and says why), nor when the
+  command has `--settings` of its own, nor for `claude update`; and a terminal started
+  again after `odnu termaxa off` comes back without them. In a terminal, the question
+  comes once: no answer keeps nothing, anything but y or n asks again, Not now is
+  kept, and Yes runs a stand-in `brew install` first and then watches. It isn't asked
+  without a terminal, for `--bg`, nor inside a stand-in agent's terminal. The
+  config's `watch` decides over the answer, and `odnu wrap` gets the same hooks. Unit
+  tests cover the version floor, where the settings go in the command line, the hooks
+  file, which settings decide the plugin, what a restart keeps, the installer and the
+  question's words.
+- **Termaxa on each turn:** a stand-in Claude Code whose stand-in Termaxa hook writes
+  verdicts as Termaxa's record has them, and a stand-in `termaxa log`. The turn shows
+  the floor's refusal, what enforcement would have refused (with the copy taken) and
+  asked, counts the allowed calls and leaves out another session's verdict; `odnu
+  show`, `odnu turns`, `odnu ran` and the review queue say so. `termaxa` was asked in
+  the repository, with the program's environment. A turn that ran nothing gets
+  nothing, a later read that fails keeps what was read, and the next server has it.
+  Unit tests cover which lines belong to a turn, what an ask's receipt says, the
+  verdicts' words, the cap, and running `termaxa log`: in the project, past a full
+  pipe, failing, too slow.
+- **A worktree for each agent:** `odnu run --worktree` starts a stand-in agent in a
+  worktree beside the repository, on a branch of its own from the commit checked out,
+  without what wasn't committed, and says so. Its turn is recorded there, and the
+  checkout is left as it was. The same name again finds it as it is and names who
+  works there. An agent started by name in a checkout where another works hears of
+  it; one in a worktree, a shell and `sh -c` don't count. Outside a repository, or
+  with a folder of that name that isn't a worktree, it is refused. The worktree is
+  kept through a server restart and shown in its pane's title. `odnu merge` squashes
+  what it committed and what it left uncommitted into the branch it came from as one
+  commit, and refuses a second time with nothing new, the reviewer, and a terminal
+  with no worktree. In the TUI, Ctrl-b `M` merges the terminal on screen, says so,
+  and says why not with nothing new or no worktree; `M` on the board merges the
+  picked card's, what it left uncommitted too. `odnu wrap --worktree` starts a wrapped
+  agent in its worktree and says where; its turn changes the worktree, a merge brings
+  it over, and where no worktree can be made nothing runs. `odnu rm` then removes the
+  worktree and its branch, and keeps one holding work not committed. Unit tests cover the names, starting in the same folder
+  inside it, finding one again, git hooks not running, which programs count as
+  agents, a merge's message, a second merge bringing only what is new, a conflict or
+  a change in the way leaving everything as it was, a checkout or worktree at no
+  branch, the squash done in the checkout for a git older than 2.38, signing, and
+  which worktrees go.
+- **Other machines:** a second server stands in for another machine, reached through
+  a command. The TUI lists its terminals after this machine's, each marked with its
+  machine; one picked from there shows in the pane as `NAME:ID`, takes what is typed,
+  and Ctrl-b c there starts a shell on that machine; when its server stops, its
+  terminals leave the list and the TUI says so. `odnu ls --all` lists its terminals after this machine's, as `NAME:ID`,
+  and says why a machine whose command fails didn't answer; `NAME:ID` and `--machine`
+  reach a terminal there, start one and read it; `odnu machines` gives each one's
+  version and terminals; a machine not in the config, and two servers named at once,
+  are refused. `odnu events --all` gives this machine's events, then each machine's
+  snapshot and events, ids `NAME:ID`, and a line for one that can't be reached;
+  `odnu turns --all` lists an agent's turn here, then one there as `NAME:ID`, and
+  why a machine didn't answer. A
+  machine listed that is this one is known, listed once, and not followed twice. A
+  terminal there that starts needing you is notified here, once, with its machine;
+  what needed you there before it answered isn't, and `machines = false` turns it
+  off. Unit tests cover the names a machine can have, `NAME:ID`, and machines asked
+  at once: one that answers, one whose command fails (its last words are why), one
+  whose server refuses, and one too slow.
+- **The one-line install:** CI runs `install.sh` on Linux and on macOS, once for a
+  pinned release and once for the latest, read from standard input as `curl … | sh`
+  reads it, and checks that the `odnu` it installs runs; `shellcheck` checks the
+  script too.
+
+Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
+PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the
+flood, and server memory stayed at about 21 MB with a client connected that never
+reads (slow viewers get a fresh snapshot instead of a growing queue).

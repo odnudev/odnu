@@ -1,0 +1,14 @@
+[book]
+title = "Odnu"
+description = "Odnu, a runtime for coding agents: every agent turn is a diff you can keep or undo."
+language = "en"
+src = "src"
+
+[output.html]
+site-url = "/docs/"
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/odnudev/odnu"
+edit-url-template = "https://github.com/odnudev/odnu/edit/main/docs/{path}"
+additional-css = ["theme/odnu.css"]
+no-section-label = true

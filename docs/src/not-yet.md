@@ -1,0 +1,37 @@
+# Not yet
+
+- **Persistence:** terminals survive a server restart, an upgrade and a crash, and
+  come back stopped after a reboot. A crash loses what a terminal printed after its
+  screen was last written down: two seconds after its output stops, or every 30
+  seconds while it keeps going. Its program is asked to draw its screen again. A
+  holder whose program ended waits for a server to hear it.
+- **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
+  and with Codex 0.175.0 and Gemini CLI 0.73.0 against a stand-in model ([Tested with Claude Code](claude-code-trials.md)). What
+  a Codex turn ran hasn't been read with a real model, whose patches the stand-in
+  couldn't make.
+- **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
+  Apple silicon runners; the Intel Mac build is built but not run, and nobody has
+  used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
+  process the agent's name, which herdr goes by on Linux. Windows is not supported
+  natively; the Docker image runs it there.
+- **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
+  stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
+  in a tmux window rather than a terminal app.
+- **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
+  ignored, but nothing stands between your own processes: anything running as you,
+  the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what
+  Odnu protects and what it doesn't, and how to report a problem.
+- **Notifications:** clicking one doesn't take you to the terminal. The real
+  notify-send has been tried against a stand-in desktop, and Windows' notifications
+  from WSL on a real Windows machine; osascript only with a stand-in so far. A machine
+  added to the config is followed for notifications once the server restarts.
+- **Reviews:** the review command and the reviewer agent are tested with stand-ins,
+  not yet with Claude Code itself (`claude -p` as the command, an interactive
+  Claude Code as the reviewer). A review the review command hasn't finished when the
+  server stops is lost: ask again with `odnu ask`.
+- **Worktrees:** `odnu merge` only squashes: a merge commit or a rebase is yours to
+  make, and so is a conflict to resolve.
+- **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`
+  typed into an Odnu shell doesn't, and Codex can't be watched this way yet. Odnu
+  holds a copy of the plugin's hooks, so a new hook in Termaxa's plugin reaches Odnu's
+  sessions with a new Odnu. Termaxa's verdicts show on Claude Code's turns only.

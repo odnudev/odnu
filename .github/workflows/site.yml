@@ -1,11 +1,11 @@
 name: Site
 
-# odnu.dev: site/ with install.sh beside it, on GitHub Pages. The repository's Pages
-# source is "GitHub Actions", and its custom domain is odnu.dev.
+# odnu.dev: site/ with install.sh beside it and the docs at /docs/, on GitHub Pages.
+# The repository's Pages source is "GitHub Actions", and its custom domain is odnu.dev.
 on:
   push:
     branches: [main]
-    paths: ["site/**", "install.sh", ".github/workflows/site.yml"]
+    paths: ["site/**", "docs/**", "install.sh", "scripts/site/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -26,11 +26,11 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: The page, and the install script beside it
+      - name: The page, the install script and the docs
         run: |
-          mkdir _site
-          cp -R site/. _site/
-          cp install.sh _site/install.sh
+          sh scripts/site/fetch-mdbook.sh "$RUNNER_TEMP/mdbook"
+          MDBOOK="$RUNNER_TEMP/mdbook/mdbook" sh scripts/site/build.sh _site
+          python3 scripts/site/check-links.py _site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

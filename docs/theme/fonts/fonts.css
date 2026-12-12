@@ -1,0 +1,21 @@
+/* The fonts of odnu.dev, served from the site itself. */
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("/fonts/instrument-sans.woff2") format("woff2");
+  font-weight: 400 700;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Martian Mono";
+  src: url("/fonts/martian-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Odnu Symbols";
+  src: url("/fonts/odnu-symbols.woff2") format("woff2");
+  unicode-range: U+21B6, U+21BB, U+22EF, U+2502, U+258C, U+25A0-25A1, U+25C6, U+25C9, U+25CB, U+25CF-25D3, U+2691, U+2713, U+2717;
+  font-display: swap;
+}
