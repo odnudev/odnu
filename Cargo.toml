@@ -3,6 +3,7 @@ name = "odnu"
 description = "A runtime for coding agents: terminals that outlive you, status from the agents themselves, and every turn a diff you can keep or undo."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/odnudev/odnu"
+homepage = "https://odnu.dev"
 readme = "README.md"
 keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
 categories = ["command-line-utilities", "development-tools"]
