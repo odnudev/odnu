@@ -31,8 +31,8 @@ anyone's machine.
    `v0.14.0: a second opinion on every turn`:
    - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
      both committed;
-   - the README's line counts recounted (below), and the test counts under "What is
-     tested" set to the totals `cargo test` prints.
+   - the line counts in `docs/src/design.md` recounted (below), and the test counts
+     in `docs/src/testing.md` set to the totals `cargo test` prints.
 
    Squash-merged, it is one commit on `main` with that title.
 2. Wait for CI on that commit, and for Advisories, which runs because the version
@@ -85,12 +85,12 @@ A tag with a suffix, such as `v0.14.0-rc.1`, makes a pre-release, which goes no
 further than GitHub: no crates.io, no tap. A published tag is never moved or reused; a
 bad release is followed by the next patch version.
 
-## The README's line counts
+## The line counts
 
-The "Small core" row counts production code (every line of `src/` before a file's
-`#[cfg(test)]` line) and tests (from that line on, plus `tests/`). crates.io shows the
-README of each published version for good, so the numbers are recounted in each
-release-prep commit:
+The "Small core" row of `docs/src/design.md` counts production code (every line of
+`src/` before a file's `#[cfg(test)]` line) and tests (from that line on, plus
+`tests/`). The numbers are recounted in each release-prep commit, so the docs say what
+the latest release holds:
 
 ```bash
 prod=0; tests=0

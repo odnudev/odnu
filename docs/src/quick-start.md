@@ -1,0 +1,100 @@
+# Quick start
+
+```sh
+odnu                          # the TUI; starts the server if needed
+```
+
+In the TUI, press **Ctrl-b** then:
+
+| Key | Action |
+|---|---|
+| `c` | new shell |
+| `n` / `p`, `1`–`9` | next / previous, pick |
+| `a` | jump to the next terminal that needs you |
+| `b` | the board: every terminal by what it needs (below) |
+| `%` / `"` | split the pane left and right / top and bottom (below) |
+| `o`, arrows | the next pane, the pane on that side |
+| Alt or Ctrl with an arrow | move the pane's border 5 cells or 1 that way |
+| `z` | the pane fills the screen, or the panes come back |
+| `!` | close the pane (its terminal keeps running) |
+| `v` | the review queue ([Review](review.md)) |
+| `[` or `PgUp` | read the scrollback (below) |
+| `x` | end the program (again to remove it) |
+| `r` | restart |
+| `M` | merge its worktree into your branch, as `odnu merge` does ([worktrees](worktrees.md)) |
+| `s` | toggle the sidebar |
+| `m` | mouse on or off |
+| `d` | detach (everything keeps running) |
+| `Ctrl-b` | send a literal Ctrl-b |
+
+The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
+◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
+from output timing. `!` means it needs you: blocked, an unseen error or done, a
+failed exit, a notice, or the bell. `◉3` counts its turns waiting for you to keep
+or undo. Looking at a terminal clears done, error and the bell; typing into it clears
+a notice, once it has been up for a few seconds. The [reviewer agent](reviewer-agent.md) says
+`reviewer` there, in its pane's title and in `odnu ls`.
+When there are more terminals than fit, the sidebar says how many more are above
+and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
+by itself to show the terminal you switch to.
+
+**The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
+in four columns by what it needs from you: **Needs you** (a question, an error, a
+failed exit, a refusal from Termaxa), **Working**, **To review** (a finished turn
+with files to keep or undo, or one you haven't looked at) and **Idle**. Each card
+says it in a few words: the question it asks, the prompt it is working on, how many
+files wait for review and the prompt that changed them, with how long it has been
+like that.
+Cards move between columns as their terminals change. The arrows or `h` `j` `k` `l`
+move, Enter (or a click) opens the terminal, `v` opens its turn in the review queue,
+`r` starts a stopped terminal again, `M` merges its worktree, and `q` goes back. The wheel scrolls the column
+under it, taking the selection along only if it would go off the board. A window
+narrower than about 90 columns shows the groups one under another.
+
+**Splits.** As in tmux: Ctrl-b `%` splits the pane left and right, Ctrl-b `"` top
+and bottom, as deep as there is room. The new half shows the next terminal not
+already on screen (a new shell if every one is) and gets the keys. Each pane shows
+its own terminal at its own size, with its name and status in its title, and the
+focused one marked. Keys, the mouse and scrollback go to the focused pane: Ctrl-b
+`o` or an arrow moves to another, and so does a click. Picking a terminal (from the
+sidebar, the board, `n`/`p` or `1`–`9`) shows it in the focused pane, or goes to the
+pane that already shows it. Ctrl-b `z` lets the focused pane fill the screen until
+you press it again. Ctrl-b `!` closes a pane and leaves its terminal running in the
+sidebar. A terminal that is removed takes its pane with it. A new split halves its
+pane. Ctrl-b and Alt with an arrow moves the focused pane's border five cells that
+way, Ctrl and an arrow one cell, and more of those right after go on without Ctrl-b,
+as in tmux. A border can be dragged too: the column between panes side by side, or
+the title of the lower of two. No pane gets smaller than 20 columns by 4 rows.
+`odnu ui` remembers its panes: started again, it shows the same panes at the same
+sizes, each with its terminal (found by name after a reboot), and the same one
+focused. A pane whose terminal is gone closes.
+
+**Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
+of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`
+or the arrows move a line, `PgUp`/`PgDn` (or space and `b`) a page, `g` and `G` go
+to the top and bottom, and `q` goes back. So does the wheel scrolling down to the
+bottom. `/` searches down and `?` up, from the edge of the screen, going round past
+the end; `n` finds the next match the same way and `N` the other way. Every match
+on screen is marked, and the footer says which of how many it is. A search in lower
+case matches either case; one with a capital matches exactly. A program that draws
+a full screen of its own (an editor, a pager) has no scrollback here; its own keys
+scroll it.
+
+**Restarts and upgrades.** `odnu server stop` stops only the server: every
+terminal keeps running, and the next server takes them all over as they were, with
+the same ids and names, screens, status and open turns. Any `odnu` command starts
+it, the TUI waits for it, and agents run through `odnu wrap` come back to it. So
+upgrading is installing the new version, then `odnu server stop`.
+`odnu server stop --kill` ends every terminal too. After the machine restarts, the
+terminals come back stopped, with their names, folders and commands: Ctrl-b `r` (or
+`odnu restart ID`) starts one again, and ones set to `--restart always` start by
+themselves. Each running terminal has a small `odnu-hold` process that keeps it
+open. One server runs per session: one started while the last is still stopping
+waits for it.
+
+**Mouse.** On by default. The wheel scrolls back, and over the sidebar or the board
+scrolls them; a click in the sidebar picks a terminal. In the review queue a click
+picks a turn and the wheel scrolls its diff. A
+program that asks for the mouse gets its clicks, drags and wheel at its own cells, and
+every move if it asks for that; Shift and the wheel still scroll back. To select text,
+drag with Shift held, or turn the mouse off with Ctrl-b `m` and drag as usual.

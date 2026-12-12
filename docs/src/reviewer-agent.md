@@ -1,0 +1,74 @@
+# A reviewer agent
+
+One agent can review the work of all the others: one model can check another's, and
+it keeps what it learns about the code from one review to the next. Start it in an
+Odnu terminal, in a worktree of its own beside the repository the other agents work
+in, and mark it:
+
+```sh
+odnu run --bg --name reviewer --cwd ~/code/app --worktree -- claude \
+  --setting-sources user --strict-mcp-config --permission-mode dontAsk \
+  --disallowedTools Edit Write NotebookEdit \
+  --allowedTools "Bash(odnu show *)" "Bash(odnu note *)" "Bash(cargo test *)"
+odnu attach reviewer      # once: past Claude Code's first questions, then Ctrl-b d
+odnu reviewer reviewer
+```
+
+From then on, each turn of another agent that changes files waits for it. When it is
+free, Odnu types in the next task: one line that names the turn, says to read it with
+`odnu show ID TURN` (what the agent was asked, what it ran and what it changed) and to
+answer with `odnu note ID TURN --verdict ...`. Turns of one agent that wait together
+go as one task, up to five. `odnu ask` and `a` go to the reviewer too, ahead of the
+rest, and the review command's `every_turn` waits while one is marked.
+
+```console
+$ odnu reviewer
+reviewer: reviewer t3
+reviewing: t1 turns 4, 5
+waiting: t2 turn 1
+```
+
+- **Free means:** running, no turn open, settled (idle, done or error), and nothing
+  typed into it for 2 s, so a task never lands in the middle of yours.
+- **Its tasks come from Odnu.** It says `reviewer` in the sidebar, on the board, in
+  its pane's title and in `odnu ls`. An Enter typed into it waits for a second one,
+  so a task meant for another agent isn't sent to it by mistake (answering its own
+  menu isn't held). The task tells it its own name and id, so it knows its own work
+  when it shows up in another agent's turn.
+- **Its answer is a note.** A note from its terminal on a turn it was given takes that
+  turn off its hands. A turn it ends without one gets a note from Odnu saying there
+  was no review, and so does a task it hasn't started on after a minute.
+- **In a worktree of its own, it checks.** Started with `--worktree`, it works in a
+  copy: before each task Odnu puts there the files as the task's last turn left them,
+  so it can rerun the tests and the build instead of trusting what the agent says it
+  ran, and the task tells it so. Allow the commands those take (`Bash(cargo test *)`
+  above). The copy is made afresh for every task: what isn't in the turn goes, but
+  ignored files (`target/`, `node_modules/`) stay, so builds stay warm, and
+  `git diff HEAD~1` there shows the change. Odnu doesn't make the copy where another
+  agent works, or over changes that aren't committed and aren't its own earlier copy;
+  the task then says the folder wasn't refreshed, and why.
+- **It changes nothing.** Its own turns are never reviewed, and one that changes files
+  gets a note from Odnu, ⚑ worth a look. In its own copy, what its checks write is
+  kept instead, with a note saying so: it is no one else's work.
+- **An undone turn leaves the queue.** Asking still reviews one.
+- **A later turn can answer a ⚑.** When an agent's last verdict was ⚑ or ✗, its next
+  turn sends that turn back to the reviewer for a second look, naming the later
+  turn to read first, even when the later turn changed nothing (it reran the checks,
+  say, or committed). The review command doesn't do this: ask it again with `a`.
+- **A plain note doesn't hide a verdict.** The mark a turn shows is its latest
+  verdict; a note without one (from Odnu, say) only adds words.
+- **Start it narrow.** It needs to read files, run `odnu` and, in its copy, the
+  checks, nothing more. Taking away Claude Code's tools that edit isn't enough: it can
+  still write through a shell command (one ran `cargo update`). In `dontAsk` mode
+  Claude Code refuses, without asking, every call that would otherwise ask, so the
+  flags above leave it reading files, the shell's read-only commands, `odnu show`,
+  `odnu note` and `cargo test`. Its folder holds what the agents wrote, `.claude/`
+  and `.mcp.json` included: `--setting-sources user` and `--strict-mcp-config` keep
+  Claude Code from taking hooks and servers from there. What it reads can carry text
+  aimed at it, so the worst a fooled reviewer can do is write a wrong note, or run the
+  tests (which run the agents' code, as you would to check it).
+- **A ✓ doesn't keep a turn.** Keeping or undoing stays yours, in the review queue.
+- **It stays the reviewer** through `odnu server stop`, as long as it runs, and its
+  work stays with it: the task in its hands, which its answer still takes off them,
+  and the turns waiting for it come back with the next server, even after a crash.
+  `odnu reviewer --off` ends that, and so does removing its terminal.

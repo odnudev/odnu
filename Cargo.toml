@@ -7,9 +7,9 @@ homepage = "https://odnu.dev"
 readme = "README.md"
 keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
 categories = ["command-line-utilities", "development-tools"]
-# The trial harness and its reports, the demo, and the site and its install script stay
-# in the repository.
-exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/", "site/", "install.sh"]
+# The trial harness and its reports, the demo, the site, its install script and the docs'
+# sources stay in the repository. The protocol (docs/PROTOCOL.md) goes with the crate.
+exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/", "docs/src/", "docs/theme/", "docs/book.toml", "site/", "install.sh"]
 version = "0.21.0"
 edition = "2024"
 rust-version = "1.88"

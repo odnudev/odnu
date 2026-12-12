@@ -56,6 +56,20 @@ jobs:
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
 
+  # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
+  # checked.
+  site:
+    name: odnu.dev and its docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sh scripts/site/fetch-mdbook.sh "$RUNNER_TEMP/mdbook"
+          MDBOOK="$RUNNER_TEMP/mdbook/mdbook" sh scripts/site/build.sh "$RUNNER_TEMP/site"
+      - name: Links
+        run: python3 scripts/site/check-links.py "$RUNNER_TEMP/site"
+
   # The one-line install, as curl -fsSL https://odnu.dev/install.sh | sh runs it.
   install:
     name: install.sh (${{ matrix.os }})
@@ -70,7 +84,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
-          shellcheck install.sh scripts/demo/*.sh
+          shellcheck install.sh scripts/demo/*.sh scripts/site/*.sh
       - name: A release named
         run: |
           ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh

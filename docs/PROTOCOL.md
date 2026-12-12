@@ -282,8 +282,8 @@ typed and what it prints instead, and are marked `inferred`:
   is still open, already being reviewed, or `empty`. A review that fails, gives no
   answer or runs past its `timeout` leaves a note saying so. With `every_turn`,
   each turn that ends `unreviewed` is asked about with no call, and one undone
-  before its review starts is passed over. The README describes what the command
-  reads and how it answers.
+  before its review starts is passed over. [A second opinion](https://odnu.dev/docs/second-opinion.html)
+  describes what the command reads and how it answers.
 - **The reviewer agent** (`turns.reviewer`) is one terminal's agent that reviews the
   others' turns. While one is marked, `turns.ask` queues the turn for it, ahead of
   the rest, and the review command's `every_turn` waits. Every other terminal's turn

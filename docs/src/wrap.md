@@ -1,0 +1,48 @@
+# Alongside herdr, tmux, or any terminal
+
+Keep the multiplexer you use. `odnu wrap` records an agent that runs in a tmux
+pane, a herdr pane or a plain window, with the same status, attention and review
+queue as Odnu's own terminals:
+
+```sh
+# in a tmux pane, a herdr pane, or any terminal
+odnu wrap -- claude
+```
+
+- **Nothing changes on screen.** The agent gets a PTY of its own, and every byte
+  reaches your terminal unchanged.
+- **Odnu keeps a copy.** It holds the agent's screen and records its turns.
+  `odnu ls` lists the agent, `odnu turns` and the review queue show its turns,
+  and input from `odnu send` or the TUI reaches it.
+- **Your terminal owns it.** The terminal it runs in decides its size, and Odnu
+  can't restart it.
+- **Your terminal answers the agent's questions,** as it would without Odnu, all
+  but one. Agents ask whether status is supported with the OSC 7501 probe followed
+  by `CSI c`, and take whichever answer arrives first. tmux doesn't know OSC 7501, so
+  `odnu wrap` passes the probe on as a `CSI c` of its own and turns tmux's answer
+  to it into the probe's answer, in the right place. Without that, Claude Code in
+  tmux reported no status at all.
+- **It goes by the agent's name.** herdr picks the agent in a pane by the name of
+  the pane's program, so on Linux the wrapper takes the agent's name (`claude`).
+  herdr then tracks it as it would without Odnu. The full command line still
+  says `odnu wrap`.
+- **An agent's own status reaches herdr too.** herdr's previews since Dec 5, 2026
+  read OSC 7501, and an agent that reports its status is shown as it reports, not
+  by its screen. The reports pass through `odnu wrap` like every other byte.
+- **It never gets in the agent's way:**
+  - With no server to reach, the agent runs anyway, with a one-line note.
+  - Inside one of Odnu's own terminals, it runs directly, since that terminal
+    already records it.
+  - If the server goes away mid-run, the agent carries on.
+  - When the pane closes, the agent gets the hangup a terminal would give it. If the
+    wrapper itself is killed, Odnu records a hangup and closes the open turn.
+
+Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
+prompt became one turn with the right files, and `odnu send`, resizing and closing
+the pane all came through (42 of 42 checks, [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-tmux-claude-code-2.1.332.md)).
+And in herdr 0.9.5: herdr saw each wrapped pane as Claude Code and showed it idle after
+every turn, while Odnu recorded the same turns (50 of 50 checks,
+[report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-claude-code-2.1.332.md)). With herdr's interface
+attached and the prompts typed through it, its sidebar showed each agent at rest after
+every turn, and resizing its window reached both agents and Odnu (57 of 57,
+[report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-interface-claude-code-2.1.332.md)).

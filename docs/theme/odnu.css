@@ -1,0 +1,55 @@
+/* odnu.dev's colours and type over mdBook's dark theme. */
+:root {
+  --mono-font: "Martian Mono", "Odnu Symbols", ui-monospace, Menlo, Consolas, monospace;
+  --code-font-size: 0.82em;
+  --content-max-width: 760px;
+}
+.coal {
+  --bg: #0A0C0F;
+  --fg: #C9D1D9;
+  --sidebar-bg: #0C0F13;
+  --sidebar-fg: #9AA4B2;
+  --sidebar-non-existant: #4A5360;
+  --sidebar-active: #FFB547;
+  --sidebar-spacer: #1E242C;
+  --sidebar-header-border-color: #FFB547;
+  --scrollbar: #2A313B;
+  --icons: #838D9A;
+  --icons-hover: #E6EDF3;
+  --links: #79C0FF;
+  --inline-code-color: #E6EDF3;
+  --theme-popup-bg: #0F1318;
+  --theme-popup-border: #2A313B;
+  --theme-hover: #19202A;
+  --quote-bg: #0F1318;
+  --quote-border: #2A313B;
+  --warning-border: #FFB547;
+  --table-border-color: #1E242C;
+  --table-header-bg: #19202A;
+  --table-alternate-bg: #0C0F13;
+  --searchbar-border-color: #2A313B;
+  --searchbar-bg: #0F1318;
+  --searchbar-fg: #E6EDF3;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #9AA4B2;
+  --searchresults-border-color: #2A313B;
+  --searchresults-li-bg: #0F1318;
+  --search-mark-bg: #6B4F1F;
+  --footnote-highlight: #FFB547;
+  --overlay-bg: rgba(10, 12, 15, 0.6);
+}
+html { font-family: "Instrument Sans", "Odnu Symbols", system-ui, sans-serif; }
+body { font-size: 1.7rem; line-height: 1.6; }
+.content h1, .content h2, .content h3, .content h4 {
+  font-weight: 600;
+  font-stretch: 86%;
+  letter-spacing: -0.01em;
+}
+.coal .content h1, .coal .content h2, .coal .content h3 { color: #E6EDF3; }
+.content h1 { font-size: 2.5em; line-height: 1.1; }
+code, pre { font-stretch: 87.5%; }
+.coal pre > code, .coal code.hljs, .coal .hljs { background: #0F1318; }
+.coal :not(pre) > code { background: #141A21; border-radius: 4px; padding: 0.1em 0.3em; }
+.content a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.coal .content a:hover { color: #FFB547; }
+.menu-title { font-family: "Martian Mono", monospace; font-weight: 800; font-stretch: 112.5%; letter-spacing: -0.03em; }

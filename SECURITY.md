@@ -31,9 +31,9 @@ while it runs, to notify you of the terminals there (not with `machines = false`
 **A review is a second opinion, not a guarantee.** A review command or a reviewer
 agent reads what the agent under review wrote, and that can carry text aimed at the
 reviewer. Its answer is only ever a note: keeping or undoing stays yours. The review
-command runs in the repository the agent changed, so pick one that can only read; the
-README says how to keep `claude -p` away from the hooks and MCP servers an agent can
-write there. The reviewer agent gets its tasks typed into its terminal, so start it
+command runs in the repository the agent changed, so pick one that can only read; [A second
+opinion](https://odnu.dev/docs/second-opinion.html) says how to keep `claude -p` away from
+the hooks and MCP servers an agent can write there. The reviewer agent gets its tasks typed into its terminal, so start it
 with the fewest permissions that still let it read files and run `odnu`.
 
 **Termaxa is offered, never on by itself.** Odnu asks once before it starts Claude
