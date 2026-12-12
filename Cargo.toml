@@ -6,8 +6,9 @@ repository = "https://github.com/odnudev/odnu"
 readme = "README.md"
 keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
 categories = ["command-line-utilities", "development-tools"]
-# The trial harness and its reports stay in the repository.
-exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/"]
+# The trial harness and its reports, the demo, and the site and its install script stay
+# in the repository.
+exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/", "site/", "install.sh"]
 version = "0.21.0"
 edition = "2024"
 rust-version = "1.88"

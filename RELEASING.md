@@ -58,6 +58,13 @@ anyone's machine.
    to have it, so install `gh` from GitHub's apt repository, or run that line where
    `gh` is current (PowerShell's, say).
 
+   The one-line install takes the new release from now on. This should say
+   `odnu 0.14.0 is in /tmp/odnu-v0.14.0/bin`:
+
+   ```bash
+   curl -fsSL https://odnu.dev/install.sh | ODNU_INSTALL_DIR=/tmp/odnu-v0.14.0/bin sh
+   ```
+
 5. `cargo publish` from that commit, so `cargo install odnu` gets it too.
 6. The Homebrew tap, odnudev/homebrew-tap: `Formula/odnu.rb` gets the new version
    and, for each binary, its URL and the sha256 computed from the downloaded asset
