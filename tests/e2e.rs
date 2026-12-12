@@ -4721,22 +4721,45 @@ fn in_a_shared_checkout_each_file_is_credited_and_undo_leaves_the_other_agents_a
     let beta = start("beta");
     std::thread::sleep(Duration::from_millis(600));
 
+    // Each stand-in waits at a gate (a file outside the repository) until the test
+    // opens it, so no step depends on how soon a turn's first snapshot is taken: an
+    // agent's writes start only once its turn has one.
+    let gate = |name: &str| s.dir.join(format!("gate-{name}")).display().to_string();
+    let open = |name: &str| std::fs::write(gate(name), "").unwrap();
+    let snapshotted = |id: &str| {
+        s.eventually(
+            "the turn's first snapshot",
+            Duration::from_secs(10),
+            || match s.turns(&[id]).first() {
+                Some(t) if t["base"].is_string() => None,
+                other => Some(format!("{other:?}")),
+            },
+        );
+    };
+
     // alpha writes two files and works on. Meanwhile beta writes one of its own, and
     // one that alpha wrote too.
-    s.ok(&[
-        "send",
-        &alpha,
-        "[write a.txt: from alpha] [write c.txt: alpha's] `sleep 2`",
-    ]);
-    std::thread::sleep(Duration::from_millis(900));
-    s.ok(&[
-        "send",
-        &beta,
-        "[write b.txt: from beta] [write c.txt: beta's]",
-        "--wait",
-        "--timeout",
-        "10",
-    ]);
+    let task = format!(
+        "[await {}] [write a.txt: from alpha] [write c.txt: alpha's] [await {}]",
+        gate("alpha-writes"),
+        gate("alpha-ends")
+    );
+    s.ok(&["send", &alpha, &task]);
+    snapshotted(&alpha);
+    open("alpha-writes");
+    s.eventually("alpha's writes", Duration::from_secs(10), || {
+        let c = std::fs::read_to_string(repo.join("c.txt")).unwrap_or_default();
+        (c != "alpha's\n").then_some(c)
+    });
+    let task = format!(
+        "[await {}] [write b.txt: from beta] [write c.txt: beta's]",
+        gate("beta-writes")
+    );
+    s.ok(&["send", &beta, &task]);
+    snapshotted(&beta);
+    open("beta-writes");
+    s.settled_turn(&beta, 1);
+    open("alpha-ends");
     let credited = |id: &str, want: Vec<(&str, Value)>| {
         let want: Vec<(String, Value)> =
             want.into_iter().map(|(p, b)| (p.to_string(), b)).collect();
