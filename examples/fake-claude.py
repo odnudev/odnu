@@ -10,6 +10,8 @@ fact, as Claude Code does (FAKE_CLAUDE_FLUSH_MS, 150 by default).
 Each task typed at it is logged as a prompt. Every `backquoted` command in it is then
 a Bash call: logged, run with sh in the working directory, and its result logged.
 Every [write PATH: TEXT] is a Write call that writes TEXT to PATH, in the order given.
+At [await PATH] it waits, calling nothing, until PATH exists: a test's way to hold it
+at a point of its own choosing.
 In a task that mentions "deny" it asks before each command, and logs the refusal
 unless the answer is y. A task that mentions "subagent" also hands `ls` to a
 subagent, which keeps a log of its own.
@@ -235,9 +237,13 @@ def main():
                       "message": {"role": "user", "content": task}})
             status("working", f"Working on: {task}")
             time.sleep(STEP)
-            for command, file, text in re.findall(r"`([^`]+)`|\[write ([^:\]]+): ([^\]]*)\]", task):
+            steps = r"`([^`]+)`|\[write ([^:\]]+): ([^\]]*)\]|\[await ([^\]]+)\]"
+            for command, file, text, gate in re.findall(steps, task):
                 if command:
                     bash(LOG, command, ask="deny" in task)
+                elif gate:
+                    while not os.path.exists(gate.strip()):
+                        time.sleep(0.05)
                 else:
                     write(LOG, file.strip(), text)
                 time.sleep(STEP / 2)
