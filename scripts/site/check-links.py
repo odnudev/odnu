@@ -1,9 +1,11 @@
 """Checks the links inside a built site: every link to a page, a file or an anchor of
-the site itself must lead somewhere. Links to other sites aren't followed.
+the site itself must lead somewhere. Links to other sites aren't followed. It also
+fails two months before .well-known/security.txt runs out, so it's moved on in time.
 Usage: check-links.py DIR"""
 
 import os
 import sys
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
@@ -71,7 +73,28 @@ for dirpath, _, files in os.walk(root):
             ):
                 broken.append(f"{rel}: {link} (no such anchor)")
 
+# security.txt says until when it holds (RFC 9116).
+stale = []
+security_txt = os.path.join(root, ".well-known", "security.txt")
+if os.path.exists(security_txt):
+    with open(security_txt, encoding="utf-8") as f:
+        expires = [
+            line.split(":", 1)[1].strip() for line in f if line.startswith("Expires:")
+        ]
+    if not expires:
+        stale.append(".well-known/security.txt: no Expires")
+    else:
+        when = datetime.fromisoformat(expires[0].replace("Z", "+00:00"))
+        days = (when - datetime.now(timezone.utc)).days
+        if days < 60:
+            stale.append(
+                f".well-known/security.txt: Expires {expires[0]} is {days} days away;"
+                " move it a year on, in site/.well-known/security.txt"
+            )
+
 for b in sorted(set(broken)):
     print(b)
+for s in stale:
+    print(s)
 print(f"{len(pages)} pages checked, {len(set(broken))} broken links", file=sys.stderr)
-sys.exit(1 if broken else 0)
+sys.exit(1 if broken or stale else 0)

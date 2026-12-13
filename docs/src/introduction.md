@@ -30,3 +30,8 @@ still gets its turns recorded, inferred from typing and quiet and marked the sam
 
 Start with [Install](install.md) and the [Quick start](quick-start.md). The site is
 [odnu.dev](https://odnu.dev).
+
+Stuck, or found a bug? Write to [support@odnu.dev](mailto:support@odnu.dev), or open an
+[issue](https://github.com/odnudev/odnu/issues). A vulnerability goes to
+[security@odnu.dev](mailto:security@odnu.dev), or privately through
+[GitHub](https://github.com/odnudev/odnu/security/advisories/new).

@@ -22,3 +22,6 @@ checksum in `SHA256SUMS` and is attested by GitHub (`gh release verify-asset`). 
 won't open a file a browser downloaded until it's let out of quarantine
 (`xattr -d com.apple.quarantine odnu-macos-arm64`); Homebrew and cargo need no such
 step. From a clone, `cargo install --path . --locked`. It's one binary, `odnu`.
+
+If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
+printed.
