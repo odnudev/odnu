@@ -10,19 +10,19 @@ $ pytest
 FF
 2 failed in 0.01s
 $ odnu turns
-t1   agent          turn 1   unreviewed  2 files  +13   -0    Added --json, with a test
-t1   agent          turn 2   unreviewed  2 files  +0    -10   Removed the config module
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
 $ odnu undo agent 2
 t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
 backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
 $ pytest
 ..
 2 passed in 0.01s
-$ odnu keep agent 1
-t1 turn 1 kept
 ```
 
 An agent's second turn broke the tests, and undoing that turn alone brought them back.
+Nothing waited on the way: with no reviewer set up, each turn keeps itself as it ends,
+and stays a command away from undo.
 This is a real run of [`scripts/demo/session.sh`](scripts/demo/session.sh), with a
 stand-in agent. The site is [odnu.dev](https://odnu.dev), and the docs are at
 [odnu.dev/docs](https://odnu.dev/docs/).

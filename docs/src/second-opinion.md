@@ -12,6 +12,7 @@ command = ["claude", "-p", "--setting-sources", "user", "--strict-mcp-config",
 # name = "claude"      # who its notes are by; the program's name by default
 # every_turn = false   # true: each turn that changed files gets a review, unasked
 # timeout = 300        # seconds; then it is stopped, and its note says so
+# keep = "auto"        # "you": every turn waits for you, whatever the review says
 ```
 
 Ask with `odnu ask alpha 1` (without the number, its latest finished turn), or `a`
@@ -29,7 +30,9 @@ While it works, the turn shows ⧗ in the queue and in `odnu turns`, and the ans
 appears above the diff when it comes. Reviews run one at a time, in the turn's
 repository. A review that fails, says nothing or runs past `timeout` still leaves a
 note that says so. With `every_turn`, a turn undone before its review starts is
-passed over.
+passed over, and each turn waits for its review: a ✓ keeps it, as long as nothing
+before it in the checkout still waits, and ⚑ or ✗ leave it for you ([Nothing waits on
+you](review.md#nothing-waits-on-you)).
 
 - **What it reads.** Instructions first: answer `VERDICT: ok`, `VERDICT: look` or
   `VERDICT: problem` on the first line, then a few short lines of what it found, and

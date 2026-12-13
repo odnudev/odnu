@@ -55,6 +55,22 @@ const DESKTOP_STAND_INS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The config a test server gets: as written, but with `keep = "you"` under [review]
+/// unless the test says who keeps turns, so that a finished turn waits for review as the
+/// tests of keep, undo and review expect. Tests of the automatic keep set `keep`.
+fn keep_you(config: &str) -> String {
+    if config.lines().any(|l| l.trim_start().starts_with("keep =")) {
+        return config.to_string();
+    }
+    match config.find("[review]\n") {
+        Some(at) => {
+            let end = at + "[review]\n".len();
+            format!("{}keep = \"you\"\n{}", &config[..end], &config[end..])
+        }
+        None => format!("{config}\n[review]\nkeep = \"you\"\n"),
+    }
+}
+
 impl Server {
     fn start(config: &str) -> Server {
         let dir = scratch_base().join(format!("odnu-e2e-{}-{}", std::process::id(), rand_suffix()));
@@ -62,7 +78,7 @@ impl Server {
         for (name, body) in DESKTOP_STAND_INS {
             script(&dir.join("desktop").join(name), body);
         }
-        std::fs::write(dir.join("config.toml"), config).unwrap();
+        std::fs::write(dir.join("config.toml"), keep_you(config)).unwrap();
         let s = Server { dir };
         let out = s.cli(&["server", "start"]);
         assert!(
@@ -1654,9 +1670,11 @@ fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
         (!text.contains("Review · 1 turn waiting")).then_some(text)
     });
     s.ok(&["send", &tui, "--no-enter", "u"]); // undo turn 2
-    s.eventually("empty", Duration::from_secs(5), || {
+    // Nothing waits now; the kept turn stays listed below, a key from undo.
+    s.eventually("nothing waiting", Duration::from_secs(5), || {
         let text = s.ok(&["read", &tui]);
-        (!text.contains("Nothing to review")).then_some(text)
+        (!(text.contains("Review · nothing waiting · 1 kept lately") && text.contains("kept · ")))
+            .then_some(text)
     });
     assert_eq!(
         std::fs::read_to_string(repo.join("NOTES.fake.md")).unwrap(),
@@ -3654,7 +3672,12 @@ fn turns_and_their_snapshots_survive_a_server_restart() {
             ),
         ]
     );
-    let waiting = s.turns(&[]);
+    // `odnu turns` lists the waiting turn, and the latest kept ones after it.
+    let waiting: Vec<Value> = s
+        .turns(&[])
+        .into_iter()
+        .filter(|t| t["review"] == "unreviewed")
+        .collect();
     assert_eq!(waiting.len(), 1, "{waiting:?}");
     assert_eq!(
         (waiting[0]["base"].clone(), waiting[0]["head"].clone()),
@@ -7369,4 +7392,218 @@ fn the_tui_shows_every_machines_terminals_and_types_into_one_there() {
     });
     s.ok(&["keys", &tui, "ctrl-b"]);
     s.ok(&["send", &tui, "--no-enter", "d"]);
+}
+
+/// An agent started in a repository of its own, ready for tasks.
+fn idle_agent(s: &Server) -> (String, PathBuf) {
+    let repo = s.repo(&format!("app{}", rand_suffix()));
+    let cwd = repo.to_str().unwrap().to_string();
+    let id = first_field(&s.ok(&["run", "--bg", "--cwd", &cwd, "--", "sh", FAKE]));
+    std::thread::sleep(Duration::from_millis(400));
+    (id, repo)
+}
+
+/// Its turn `n`, once settled, after sending it a task.
+fn take_turn(s: &Server, id: &str, task: &str, n: usize) -> Value {
+    s.ok(&["send", id, task, "--wait", "--timeout", "10"]);
+    s.settled_turn(id, n)
+}
+
+/// Wait until turn `n`'s latest verdict is `verdict`.
+fn reviewed(s: &Server, id: &str, n: usize, verdict: &str) {
+    s.eventually("the review", Duration::from_secs(10), || {
+        let t = &s.turns(&[id])[n - 1];
+        let last = t["notes"]
+            .as_array()
+            .and_then(|a| a.last())
+            .map(|x| x["verdict"].clone());
+        (last != Some(json!(verdict))).then(|| t.to_string())
+    });
+}
+
+/// Each turn's review, who kept it, and the turn it waits behind.
+fn kept_states(s: &Server, id: &str) -> Vec<(Value, bool, Value)> {
+    s.turns(&[id])
+        .iter()
+        .map(|t| {
+            (
+                t["review"].clone(),
+                t["auto_kept"] == true,
+                t["after"]["turn"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn with_no_review_coming_a_turn_keeps_itself_and_stays_a_command_from_undo() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let (id, repo) = idle_agent(&s);
+    let t = take_turn(&s, &id, "add the parser", 1);
+    assert_eq!(
+        (t["review"].clone(), t["auto_kept"].clone()),
+        (json!("kept"), json!(true)),
+        "{t}"
+    );
+    // `odnu turns` lists it though nothing waits, and says Odnu kept it.
+    let listed = s.ok(&["turns"]);
+    assert!(listed.contains("auto-kept"), "{listed}");
+    // Kept is no promise: it undoes as a waiting turn would.
+    s.ok(&["undo", &id, "1"]);
+    assert!(!repo.join("fake-out/1.txt").exists());
+    assert_eq!(s.turns(&[&id])[0]["review"], "undone");
+    // A ⚑ or ✗ later puts a turn Odnu kept back in the queue, for you.
+    let t = take_turn(&s, &id, "add the lexer", 2);
+    assert_eq!(t["review"], "kept");
+    s.ok(&[
+        "note",
+        &id,
+        "2",
+        "--verdict",
+        "problem",
+        "the lexer drops tabs",
+    ]);
+    assert_eq!(
+        kept_states(&s, &id)[1],
+        (json!("unreviewed"), false, Value::Null)
+    );
+}
+
+#[test]
+fn the_review_keeps_what_it_finds_fine_and_holds_a_problem_and_what_follows() {
+    let s = Server::start(&format!(
+        "[review]\ncommand = [\"sh\", \"{FAKE_REVIEWER}\"]\nevery_turn = true\nkeep = \"auto\"\n"
+    ));
+    let (id, _repo) = idle_agent(&s);
+    take_turn(&s, &id, "add the parser", 1);
+    reviewed(&s, &id, 1, "ok");
+    take_turn(&s, &id, "TODO add the lexer", 2);
+    reviewed(&s, &id, 2, "problem");
+    take_turn(&s, &id, "add the printer", 3);
+    reviewed(&s, &id, 3, "ok");
+    // Turn 3 is fine on its own, but it is built on turn 2: it waits, and says so.
+    s.eventually(
+        "turn 1 kept, 2 and 3 waiting",
+        Duration::from_secs(10),
+        || {
+            let now = kept_states(&s, &id);
+            let want = vec![
+                (json!("kept"), true, Value::Null),
+                (json!("unreviewed"), false, Value::Null),
+                (json!("unreviewed"), false, json!(2)),
+            ];
+            (now != want).then(|| format!("{now:?}"))
+        },
+    );
+    let name = s.turns(&[&id])[0]["name"].as_str().unwrap().to_string();
+    let listed = s.ok(&["turns", &id]);
+    assert!(
+        listed.contains(&format!(
+            "after {name} turn 2, ✗ a problem: this turn may be built on it"
+        )),
+        "{listed}"
+    );
+    // You keep turn 2 after all: turn 3, fine, keeps itself.
+    s.ok(&["keep", &id, "2"]);
+    s.eventually("all kept", Duration::from_secs(10), || {
+        let now = kept_states(&s, &id);
+        let want = vec![
+            (json!("kept"), true, Value::Null),
+            (json!("kept"), false, Value::Null),
+            (json!("kept"), true, Value::Null),
+        ];
+        (now != want).then(|| format!("{now:?}"))
+    });
+}
+
+#[test]
+fn keep_fine_keeps_the_fine_turns_as_far_as_the_first_that_waits() {
+    let s = Server::start(&format!(
+        "[review]\ncommand = [\"sh\", \"{FAKE_REVIEWER}\"]\nevery_turn = true\nkeep = \"you\"\n"
+    ));
+    let (id, _repo) = idle_agent(&s);
+    for (n, task, verdict) in [
+        (1, "add the parser", "ok"),
+        (2, "add the lexer", "ok"),
+        (3, "TODO add the printer", "problem"),
+        (4, "add the docs", "ok"),
+    ] {
+        take_turn(&s, &id, task, n);
+        reviewed(&s, &id, n, verdict);
+    }
+    // With keep = "you", nothing keeps itself.
+    let waiting: Vec<Value> = kept_states(&s, &id).into_iter().map(|k| k.0).collect();
+    assert_eq!(waiting, vec![json!("unreviewed"); 4]);
+    let name = s.turns(&[&id])[0]["name"].as_str().unwrap().to_string();
+    let said = s.ok(&["keep", "--fine"]);
+    assert!(
+        said.contains(&format!(
+            "kept 2 turns the review found fine: {name} turn 1, {name} turn 2"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "waiting: {name} turn 3 (✗ a problem), and the turn after it"
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        kept_states(&s, &id),
+        vec![
+            (json!("kept"), false, Value::Null),
+            (json!("kept"), false, Value::Null),
+            (json!("unreviewed"), false, Value::Null),
+            (json!("unreviewed"), false, json!(3)),
+        ]
+    );
+    // Again, there is nothing more to keep.
+    let said = s.ok(&["keep", "--fine"]);
+    assert!(said.starts_with("nothing to keep"), "{said}");
+}
+
+#[test]
+fn rewind_undoes_a_turn_and_every_later_one_in_its_checkout_newest_first() {
+    let s = Server::start("");
+    let (id, repo) = idle_agent(&s);
+    for (n, task) in [(1, "one"), (2, "two"), (3, "three")] {
+        take_turn(&s, &id, task, n);
+    }
+    // A kept turn rewinds as a waiting one does.
+    s.ok(&["keep", &id, "1"]);
+    let name = s.turns(&[&id])[0]["name"].as_str().unwrap().to_string();
+    let dry = s.ok(&["rewind", &id, "1", "--dry-run"]);
+    assert_eq!(
+        dry.trim(),
+        format!("would undo, newest first: {name} turn 3, {name} turn 2, {name} turn 1")
+    );
+    // A file edited since turn 3: the rewind stops there, having undone nothing.
+    std::fs::write(repo.join("fake-out/3.txt"), "mine\n").unwrap();
+    let out = s.cli(&["rewind", &id, "2"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(
+        said.contains(&format!(
+            "stopped at {name} turn 3: these files were edited after it: fake-out/3.txt"
+        )),
+        "{said}"
+    );
+    assert!(repo.join("fake-out/2.txt").exists(), "nothing was undone");
+    // With the edit taken back, it goes all the way, newest first.
+    std::fs::write(repo.join("fake-out/3.txt"), "three\n").unwrap();
+    let said = s.ok(&["rewind", &id, "1"]);
+    assert!(
+        said.starts_with(&format!(
+            "undid, newest first: {name} turn 3, {name} turn 2, {name} turn 1"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("backup of the files as they were: git restore --source="),
+        "{said}"
+    );
+    assert!(!repo.join("NOTES.fake.md").exists());
+    assert!(!repo.join("fake-out/1.txt").exists());
+    let reviews: Vec<Value> = kept_states(&s, &id).into_iter().map(|k| k.0).collect();
+    assert_eq!(reviews, vec![json!("undone"); 3]);
 }

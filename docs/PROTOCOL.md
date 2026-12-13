@@ -247,9 +247,11 @@ typed and what it prints instead, and are marked `inferred`:
 
 | method | params | result |
 |---|---|---|
-| `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `limit?` | `[TurnInfo]` |
+| `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `kept?` (with `unreviewed`: the latest kept turns too, as many as this; feature `turns.keep`), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[], busy[]` |
+| `turns.keep_fine` | (none) | `kept[]` (TurnInfo), `waiting[]` (`turn`: TurnInfo, `behind`: how many turns wait after it): in each checkout, every turn waiting with a ✓ kept, as far as the first that has to wait (feature `turns.keep`) |
+| `turns.rewind` | `id`, `turn`, `force?`, `dry?` | with `dry`: `turns[]` (TurnInfo), what it would undo, newest first. Else `applied, undone[]` (TurnInfo), `backup` (the files before the rewind), `stopped`: null, or the answer `turns.review` gave for the turn it couldn't undo, or `error, turn` (feature `turns.keep`) |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
 | `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started, by the reviewer agent if one is marked, else the review command (feature `turns.ask`) |
 | `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer) or `off?` (none); with neither, nothing changes | `reviewer` (`id, name`, or null), `task` (`terminal, turns[], sent_ms`: what it was given and hasn't answered, or null), `waiting[]` (`terminal, turn`, in order) (feature `turns.reviewer`) |
@@ -261,6 +263,24 @@ typed and what it prints instead, and are marked `inferred`:
 - Every undo or redo first snapshots the current state. Its tree id is `backup`,
   so `git restore --source=<backup> -- <path>` brings back anything a forced
   restore overwrote.
+- **Who keeps a turn.** With `keep = "auto"` under `[review]` in the server's config
+  (the default), the server keeps a turn that ends `unreviewed` when no review is
+  coming for it: no reviewer agent is marked, and the review command doesn't review
+  every turn. It sets `auto_kept`. With a review coming, the turn waits; a note with
+  the verdict `ok` keeps it, as long as every earlier finished turn in the same
+  checkout (`repo`), any terminal's, in the order they started, is kept, undone or
+  kept then too. One with `look` or `problem` waits, and so does every turn after it
+  in that checkout; their `after` names it. A note with `look` or `problem` on an
+  `auto_kept` turn makes it `unreviewed` again. Each keep sends a turn event
+  (`turns`). With `keep = "you"`, turns are kept only by `turns.review` and
+  `turns.keep_fine`.
+- **The bulk keep** (`turns.keep_fine`) keeps, in each checkout and in that order,
+  each waiting turn whose latest verdict is `ok` and that isn't being reviewed, and
+  stops at the first that isn't. These are kept as by `turns.review`: not `auto_kept`.
+- **A rewind** (`turns.rewind`) undoes the turn and every later finished turn in its
+  checkout, any terminal's, that is `unreviewed` or `kept`, newest first, each as
+  `turns.review` undoes one, `force` included. It stops at the first that isn't
+  undone, and answers what was.
 - **A note** is what a review found: a verdict, `ok` (fine), `look` (worth a look)
   or `problem`, or none for a plain note, and its words. Anyone may write one: you,
   a review command, an agent in another terminal. `by` says who in a few words; or
@@ -355,6 +375,8 @@ TurnInfo:
 | `overlaps[]` | other terminals' turns that overlapped in time in the same checkout |
 | `gap` | files changed between the previous turn and this one; not counted |
 | `review` | `open` · `unreviewed` · `kept` · `undone` · `empty` (no changes, or no repository) |
+| `auto_kept` | `true` when the server kept it, not a person (above); absent otherwise |
+| `after` | for an `unreviewed` turn: `terminal, name, turn, verdict` of the earliest turn before it in its checkout that waits with `look` or `problem`; it may be built on it. Absent otherwise |
 | `error` | why there is no diff, e.g. `not in a git repository` |
 | `backup` | the snapshot taken before the last undo or redo |
 | `ran[]` | the agent's tool calls, in order, as RanInfo (below); absent when there is no session log to read (feature `turns.ran`) |

@@ -461,8 +461,9 @@ pre .bad { color: var(--red); }
   <h2>Keep it, or undo it.</h2>
   <div class="prose">
     <p>A turn runs from the moment an agent reports working until it settles. Odnu snapshots the repository at both ends with a private index, so your index, HEAD and refs are never touched.</p>
+    <p>Nothing waits on you. With no reviewer, each turn keeps itself as it ends, and stays a key from undo. <code>odnu rewind</code> undoes a turn and everything after it at once.</p>
     <p>Undo refuses files you have edited since, and then nothing is touched. Undo anyway puts your edits in a backup snapshot first.</p>
-    <p>Turns carry notes with a verdict: ✓ fine, ⚑ worth a look or ✗ a problem. Plug in a review command of your own, or mark one agent as the reviewer: when it is free, Odnu types in the next turn for it to check. <kbd>Ctrl-b</kbd> <kbd>v</kbd> opens the queue, and <code>odnu keep</code>, <code>odnu undo</code> and <code>odnu ask</code> do the same from a script or an agent.</p>
+    <p>Turns carry notes with a verdict: ✓ fine, ⚑ worth a look or ✗ a problem. Plug in a review command of your own, or mark one agent as the reviewer: when it is free, Odnu types in the next turn for it to check. Turns it finds fine keep themselves; one with ⚑ or ✗ waits for you, and so do the turns after it. <kbd>Ctrl-b</kbd> <kbd>v</kbd> opens the queue, and <code>odnu keep</code>, <code>odnu undo</code> and <code>odnu ask</code> do the same from a script or an agent.</p>
   </div>
   <figure class="panel transcript">
     <figcaption id="cap-run">A real run of <a href="https://github.com/odnudev/odnu/blob/main/scripts/demo/session.sh">scripts/demo/session.sh</a>: an agent's second turn breaks the tests, and is undone</figcaption>
@@ -470,16 +471,14 @@ pre .bad { color: var(--red); }
 <span class="bad">FF
 2 failed in 0.01s</span>
 <span class="p">$</span> odnu turns
-t1   agent          turn 1   unreviewed  2 files  +13   -0    Added --json, with a test
-t1   agent          turn 2   unreviewed  2 files  +0    -10   Removed the config module
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
 <span class="p">$</span> odnu undo agent 2
 t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
 backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path&gt;
 <span class="p">$</span> pytest
 <span class="ok">..
-2 passed in 0.01s</span>
-<span class="p">$</span> odnu keep agent 1
-t1 turn 1 kept</pre>
+2 passed in 0.01s</span></pre>
   </figure>
 </section>
 

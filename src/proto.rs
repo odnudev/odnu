@@ -35,6 +35,7 @@ pub const FEATURES: &[&str] = &[
     "worktrees.merge",
     "termaxa",
     "turns.termaxa",
+    "turns.keep",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -170,6 +171,14 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "turns.review",
         "keep, undo or redo a turn. Undo refuses files changed since unless forced, and keeps a backup.",
+    ),
+    (
+        "turns.keep_fine",
+        "Keep every turn the review found fine, in each checkout as far as the first that has to wait.",
+    ),
+    (
+        "turns.rewind",
+        "Undo a turn and every later one in its checkout, newest first (dry: only list them).",
     ),
     (
         "turns.note",
@@ -539,7 +548,31 @@ pub struct TurnInfo {
     /// record: for Claude Code, once the turn has ended and Termaxa judged any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termaxa: Option<TermaxaInfo>,
+    /// Kept by Odnu rather than by a person: no review was coming, or the review found
+    /// it fine with nothing before it in its checkout still waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_kept: bool,
+    /// For a turn waiting for review: the earliest turn before it in the same checkout
+    /// that waits with ⚑ or ✗. This one may be built on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<TurnRef>,
 }
+
+/// A turn named from another: which terminal's, which turn, and its verdict.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnRef {
+    pub terminal: String,
+    #[serde(default)]
+    pub name: String,
+    pub turn: u32,
+    /// ok | look | problem
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// How many of the latest kept turns the review queue lists below the waiting ones,
+/// so that undoing one stays a key away.
+pub const RECENT_KEPT: usize = 20;
 
 /// A note on a turn: what a review found, by whoever wrote it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

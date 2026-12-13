@@ -38,8 +38,8 @@ $ odnu send box:t1 "and the tests"
   back. A service that follows it sees every machine's terminals.
 - **`odnu turns --all`** lists every turn here, reviewed or not, then every machine's,
   their terminals `NAME:ID`, and a line for one that didn't answer. `--json` adds each
-  one's `machine`. Without `--all` it lists this machine's turns waiting for review;
-  the TUI's review queue has every machine's.
+  one's `machine`. Without `--all` it lists this machine's turns waiting for review,
+  then the latest kept; the TUI's review queue has every machine's.
 - **`NAME:ID` names a terminal there** for any command that takes one: `odnu diff
   box:t1`, `odnu attach box:t2`. An id whose part before the `:` isn't a machine's
   name is this machine's.

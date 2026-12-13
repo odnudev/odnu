@@ -23,6 +23,19 @@ pub struct ReviewConfig {
     pub every_turn: bool,
     /// How long a review may take, in seconds.
     pub timeout: u64,
+    /// Who keeps a finished turn.
+    pub keep: Keep,
+}
+
+/// Who keeps a finished turn. `auto`: Odnu does, when no review is coming for it, or
+/// when the review finds it fine and nothing before it in its checkout is waiting;
+/// the rest wait for you. `you`: every turn waits for you.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Keep {
+    #[default]
+    Auto,
+    You,
 }
 
 impl Default for ReviewConfig {
@@ -32,6 +45,7 @@ impl Default for ReviewConfig {
             name: None,
             every_turn: false,
             timeout: 300,
+            keep: Keep::Auto,
         }
     }
 }

@@ -67,7 +67,11 @@ waiting: t2 turn 1
   Claude Code from taking hooks and servers from there. What it reads can carry text
   aimed at it, so the worst a fooled reviewer can do is write a wrong note, or run the
   tests (which run the agents' code, as you would to check it).
-- **A ✓ doesn't keep a turn.** Keeping or undoing stays yours, in the review queue.
+- **A ✓ keeps a turn; ⚑ and ✗ stay yours.** A turn it finds fine keeps itself, as
+  long as nothing before it in the checkout still waits. One it flags waits for you in
+  the review queue, and so do the turns after it ([Nothing waits on
+  you](review.md#nothing-waits-on-you)). With `keep = "you"` under `[review]`, every
+  turn waits for you.
 - **It stays the reviewer** through `odnu server stop`, as long as it runs, and its
   work stays with it: the task in its hands, which its answer still takes off them,
   and the turns waiting for it come back with the next server, even after a crash.

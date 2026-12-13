@@ -10,8 +10,9 @@ use crate::ledger;
 use crate::paths;
 use crate::proto::{
     self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TermaxaInfo,
-    TerminalInfo, TurnBrief, TurnInfo, WorktreeInfo, code, now_ms,
+    TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code, now_ms,
 };
+use crate::review::Keep;
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
 use crate::term::{Effect, Emulator};
@@ -158,6 +159,9 @@ struct Turn {
     overlaps: Vec<String>,
     gap: bool,
     review: Review,
+    /// Kept by Odnu, not by a person: no review was coming, or the review found it
+    /// fine with nothing before it waiting. A ⚑ or ✗ after that puts it back.
+    auto_kept: bool,
     error: Option<String>,
     backup: Option<String>,
     notices: Vec<NoticeInfo>,
@@ -201,6 +205,7 @@ impl Turn {
             overlaps: Vec::new(),
             gap: false,
             review: Review::Open,
+            auto_kept: false,
             error: None,
             backup: None,
             notices: Vec::new(),
@@ -252,6 +257,8 @@ impl Turn {
             notes: self.notes.clone(),
             reviewing: self.reviewing,
             termaxa: self.termaxa.clone(),
+            auto_kept: self.auto_kept,
+            after: None,
         }
     }
 }
@@ -296,6 +303,19 @@ pub enum Job {
         reviewed: bool,
         /// The terminal it came from: one from the reviewer agent answers its task.
         from: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+    /// Keep every turn the review found fine, in each checkout as far as the first
+    /// that has to wait (`odnu keep --fine`).
+    KeepFine {
+        reply: tokio::sync::oneshot::Sender<Reply>,
+    },
+    /// Undo a turn and every later one in its checkout, newest first; `dry` lists them.
+    Rewind {
+        term: u64,
+        turn: u32,
+        force: bool,
+        dry: bool,
         reply: tokio::sync::oneshot::Sender<Reply>,
     },
     /// Answered once every job sent before it is done, saves included.
@@ -2029,6 +2049,10 @@ struct TurnsParams {
     id: Option<String>,
     turn: Option<u32>,
     unreviewed: bool,
+    /// With `unreviewed`: the latest kept turns too, as many as this.
+    kept: usize,
+    /// turns.rewind: list what it would undo, and undo nothing.
+    dry: bool,
     limit: Option<usize>,
     path: Option<String>,
     /// keep | undo | redo
@@ -2377,15 +2401,28 @@ async fn dispatch(
                 None => None,
             };
             let mut out: Vec<TurnInfo> = Vec::new();
+            let mut kept: Vec<TurnInfo> = Vec::new();
             for t in core.terms.values().filter(|t| only.is_none_or(|o| o == t.id)) {
                 for turn in &t.turns {
-                    if q.unreviewed && turn.review != Review::Unreviewed
-                        || q.turn.is_some_and(|n| n != turn.n)
-                    {
+                    if q.turn.is_some_and(|n| n != turn.n) {
+                        continue;
+                    }
+                    if q.unreviewed && turn.review != Review::Unreviewed {
+                        if q.kept > 0 && turn.review == Review::Kept {
+                            kept.push(turn.info(&t.label(), &t.name));
+                        }
                         continue;
                     }
                     out.push(turn.info(&t.label(), &t.name));
                 }
+            }
+            // The latest kept turns, so that undoing one stays as near as the queue.
+            kept.sort_by_key(|x| std::cmp::Reverse(x.ended_ms));
+            kept.truncate(q.kept);
+            out.extend(kept);
+            let mut after = afters(&core);
+            for x in &mut out {
+                x.after = after.remove(&(x.terminal.clone(), x.turn));
             }
             if only.is_none() {
                 // Across terminals: oldest finished first, open ones last.
@@ -2491,6 +2528,26 @@ async fn dispatch(
                 Job::Diff { term, turn, path: q.path.clone(), reply: tx }
             } else {
                 Job::Review { term, turn, action: q.action.clone().unwrap_or_default(), force: q.force, reply: tx }
+            };
+            if lock(shared).jobs.send(job).is_err() {
+                return Some(Err((code::STOPPING, "the ledger is not running".into())));
+            }
+            rx.await.unwrap_or_else(|_| Err((code::STOPPING, "the ledger stopped".into())))
+        }
+        "turns.keep_fine" | "turns.rewind" => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let job = if req.method == "turns.keep_fine" {
+                Job::KeepFine { reply: tx }
+            } else {
+                let q: TurnsParams = match params(p) {
+                    Ok(q) => q,
+                    Err(e) => return Some(Err(e)),
+                };
+                let (term, turn) = match find_turn(&lock(shared), &q) {
+                    Ok(x) => x,
+                    Err(e) => return Some(Err(e)),
+                };
+                Job::Rewind { term, turn, force: q.force, dry: q.dry, reply: tx }
             };
             if lock(shared).jobs.send(job).is_err() {
                 return Some(Err((code::STOPPING, "the ledger is not running".into())));
@@ -3739,6 +3796,8 @@ struct TurnRecord {
     notes: Vec<NoteInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     termaxa: Option<TermaxaInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_kept: bool,
     /// Fields this version doesn't know, written by a newer one: kept as they are
     /// when another run's records are saved again.
     #[serde(flatten)]
@@ -3782,6 +3841,7 @@ impl TurnRecord {
             inferred: tr.inferred,
             notes: tr.notes.clone(),
             termaxa: tr.termaxa.clone(),
+            auto_kept: tr.auto_kept,
             extra: serde_json::Map::new(),
         }
     }
@@ -3809,6 +3869,7 @@ impl TurnRecord {
                 "undone" => Review::Undone,
                 _ => Review::Empty,
             },
+            auto_kept: self.auto_kept,
             error: self.error.clone(),
             backup: self.backup.clone(),
             notices: self.notices.clone(),
@@ -4666,6 +4727,7 @@ fn ledger_worker(
                     tr.review = Review::Kept;
                 }
                 let started_ms = tr.started_ms;
+                let root = tr.repo.clone();
                 // The agent's last verdict was ⚑ or ✗: this turn may answer it (by
                 // running the checks again, say, or committing), so that turn goes back
                 // to the reviewer for a second look.
@@ -4702,6 +4764,10 @@ fn ledger_worker(
                     }
                     end_review_task(&mut core, term, started_ms);
                 }
+                // With no review coming, it is kept now, as are any before it that can be.
+                if let Some(root) = &root {
+                    settle(&mut core, root, false);
+                }
                 if reread_later {
                     let jobs = core.jobs.clone();
                     std::thread::spawn(move || {
@@ -4728,44 +4794,79 @@ fn ledger_worker(
                 reply,
             } => {
                 let result = review_turn(&shared, &scratch, term, turn, &action, force);
-                let (root, stale) = {
-                    let mut core = lock(&shared);
-                    let tr = core
-                        .terms
-                        .get(&term)
-                        .and_then(|t| t.turns.get(turn as usize - 1));
-                    let root = tr.and_then(|tr| tr.repo.clone());
-                    // Undone, it leaves the reviewer agent's queue.
-                    if tr.is_some_and(|tr| tr.review == Review::Undone) {
-                        unqueue_review(&mut core, term, turn);
-                    }
-                    // What it wrote on disk may leave other turns' diffs behind.
-                    let stale = match (&result, root.as_deref()) {
-                        (Ok(v), Some(root))
-                            if v["applied"] == true
-                                && matches!(action.as_str(), "undo" | "redo") =>
-                        {
-                            let paths: BTreeSet<String> = ["restored", "deleted"]
-                                .iter()
-                                .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
-                                .filter_map(|p| p.as_str().map(String::from))
-                                .collect();
-                            stale_candidates(&core, term, turn, root, &paths, &action)
-                        }
-                        _ => None,
-                    };
-                    (root, stale)
-                };
-                if let (Some(stale), Some(repo)) =
-                    (stale, root.as_deref().and_then(ledger::find_repo))
-                {
-                    stale_notes(&shared, &repo, stale);
-                }
+                let root = after_review(&shared, term, turn, &action, &result);
                 // Saved before the answer, so a reviewed turn stays reviewed.
                 if let Some(repo) = root.and_then(|r| resolve(&r)) {
                     save_ledger(&shared, &repo, &mut known);
                 }
                 let _ = reply.send(result);
+                None
+            }
+            Job::KeepFine { reply } => {
+                let (answer, roots) = keep_fine(&shared);
+                for root in roots {
+                    if let Some(repo) = resolve(&root) {
+                        save_ledger(&shared, &repo, &mut known);
+                    }
+                }
+                let _ = reply.send(Ok(answer));
+                None
+            }
+            Job::Rewind {
+                term,
+                turn,
+                force,
+                dry,
+                reply,
+            } => {
+                let plan = rewind_plan(&lock(&shared), term, turn);
+                let (root, plan) = match plan {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                };
+                if dry {
+                    let core = lock(&shared);
+                    let turns: Vec<TurnInfo> = plan
+                        .iter()
+                        .filter_map(|&(t, n)| turn_info(&core, t, n))
+                        .collect();
+                    let _ = reply.send(Ok(json!({"applied": false, "turns": turns})));
+                    continue;
+                }
+                let mut undone = Vec::new();
+                let mut backup = Value::Null;
+                let mut stopped = Value::Null;
+                for &(t, n) in &plan {
+                    let result = review_turn(&shared, &scratch, t, n, "undo", force);
+                    after_review(&shared, t, n, "undo", &result);
+                    match result {
+                        Ok(v) if v["applied"] == true => {
+                            // The first undo's backup holds the files as they were before.
+                            if backup.is_null() {
+                                backup = v["backup"].clone();
+                            }
+                            undone.push(v["turn"].clone());
+                        }
+                        Ok(v) => {
+                            stopped = v;
+                            break;
+                        }
+                        Err((_, why)) => {
+                            stopped =
+                                json!({"error": why, "turn": turn_info(&lock(&shared), t, n)});
+                            break;
+                        }
+                    }
+                }
+                if let Some(repo) = resolve(&root) {
+                    save_ledger(&shared, &repo, &mut known);
+                }
+                let _ = reply.send(Ok(json!({
+                    "applied": !undone.is_empty(), "undone": undone, "backup": backup, "stopped": stopped,
+                })));
                 None
             }
             Job::Note {
@@ -4784,25 +4885,34 @@ fn ledger_worker(
                     }
                     match core.terms.get_mut(&term) {
                         Some(t) if (1..=t.turns.len()).contains(&(turn as usize)) => {
-                            let label = t.label();
-                            let name = t.name.clone();
                             let tr = &mut t.turns[turn as usize - 1];
                             if reviewed {
                                 tr.reviewing = false;
                             }
+                            // A ⚑ or ✗ on a turn Odnu kept puts it back: nobody chose it.
+                            let flags = matches!(note.verdict.as_deref(), Some("look" | "problem"));
+                            if flags && tr.review == Review::Kept && tr.auto_kept {
+                                tr.review = Review::Unreviewed;
+                                tr.auto_kept = false;
+                            }
                             tr.notes.push(note);
                             let past = tr.notes.len().saturating_sub(proto::MAX_NOTES);
                             tr.notes.drain(..past);
-                            let info = tr.info(&label, &name);
+                            let root = tr.repo.clone();
                             core.emit(term, "updated", vec!["turns"]);
-                            Ok((json!(info), info.repo.clone()))
+                            // A verdict may let this turn, and the ones after it, keep.
+                            if let Some(root) = &root {
+                                settle(&mut core, root, false);
+                            }
+                            let info = turn_info(&core, term, turn);
+                            Ok((json!(info), root))
                         }
                         _ => Err((code::NOT_FOUND, format!("t{term} is gone"))),
                     }
                 };
                 // Saved before the answer, as a review is.
                 let result = result.map(|(info, root)| {
-                    if let Some(repo) = root.and_then(|r| resolve(Path::new(&r))) {
+                    if let Some(repo) = root.and_then(|r| resolve(&r)) {
                         save_ledger(&shared, &repo, &mut known);
                     }
                     info
@@ -5065,6 +5175,10 @@ fn set_reviewer(core: &mut Core, new: Option<u64>) {
     }
     if new.is_none() {
         core.review_again.clear();
+        // No review is coming now: what waited only for one is kept, as far as it can be.
+        for root in waiting_roots(core) {
+            settle(core, &root, false);
+        }
     }
     for id in changed {
         core.emit(id, "updated", vec!["reviewer"]);
@@ -5404,6 +5518,231 @@ async fn send_review_task(shared: &Shared, task: ReviewSend) {
     }
 }
 
+/// Whether a turn that just finished gets a review without anyone asking: an agent is
+/// marked as the reviewer, or the review command reviews every turn.
+fn review_coming(core: &Core) -> bool {
+    core.reviewer_id().is_some()
+        || core.config.review.every_turn && !core.config.review.command.is_empty()
+}
+
+/// A turn's verdict: the latest note's that has one.
+fn verdict_of(tr: &Turn) -> Option<&str> {
+    tr.notes.iter().rev().find_map(|n| n.verdict.as_deref())
+}
+
+fn turn_info(core: &Core, term: u64, turn: u32) -> Option<TurnInfo> {
+    let t = core.terms.get(&term)?;
+    t.turns
+        .get(turn as usize - 1)
+        .map(|x| x.info(&t.label(), &t.name))
+}
+
+/// Every finished turn in one checkout, any agent's, in the order they started: each
+/// may be built on the ones before it.
+fn timeline(core: &Core, root: &Path) -> Vec<(u64, u32)> {
+    let mut all: Vec<(u64, u64, u32)> = core
+        .terms
+        .values()
+        .flat_map(|t| {
+            t.turns
+                .iter()
+                .filter(|tr| tr.ended_ms.is_some() && tr.repo.as_deref() == Some(root))
+                .map(move |tr| (tr.started_ms, t.id, tr.n))
+        })
+        .collect();
+    all.sort_unstable();
+    all.into_iter().map(|(_, term, n)| (term, n)).collect()
+}
+
+/// The checkouts with a turn waiting for review.
+fn waiting_roots(core: &Core) -> BTreeSet<PathBuf> {
+    core.terms
+        .values()
+        .flat_map(|t| t.turns.iter())
+        .filter(|tr| tr.review == Review::Unreviewed)
+        .filter_map(|tr| tr.repo.clone())
+        .collect()
+}
+
+/// What `settle` kept, and the first turn that has to wait.
+struct Settled {
+    kept: Vec<(u64, u32)>,
+    waits: Option<(u64, u32)>,
+}
+
+/// Keeps, in order, the turns of a checkout that wait for review and need not: those a
+/// review found fine (✓), and unless `by_you`, those no review is coming for. It goes
+/// only as far as every turn before is kept, undone, or kept now too, and stops at the
+/// first that has to wait: one with ⚑ or ✗, one a review is still coming for, and for
+/// `by_you` (the bulk keep, `odnu keep --fine`) any without a ✓. Without `by_you` it
+/// keeps nothing when the config says `keep = "you"`.
+fn settle(core: &mut Core, root: &Path, by_you: bool) -> Settled {
+    let mut out = Settled {
+        kept: Vec::new(),
+        waits: None,
+    };
+    if !by_you && core.config.review.keep != Keep::Auto {
+        return out;
+    }
+    let coming = review_coming(core);
+    for (term, n) in timeline(core, root) {
+        let Some(t) = core.terms.get_mut(&term) else {
+            continue;
+        };
+        let tr = &mut t.turns[n as usize - 1];
+        if tr.review != Review::Unreviewed {
+            continue;
+        }
+        let verdict = verdict_of(tr);
+        let fine = verdict == Some("ok") && !tr.reviewing;
+        let unasked = !by_you && !coming && verdict.is_none() && !tr.reviewing;
+        if !(fine || unasked) {
+            out.waits = Some((term, n));
+            break;
+        }
+        tr.review = Review::Kept;
+        tr.auto_kept = !by_you;
+        out.kept.push((term, n));
+    }
+    let terms: BTreeSet<u64> = out.kept.iter().map(|k| k.0).collect();
+    for term in terms {
+        core.emit(term, "updated", vec!["turns"]);
+    }
+    out
+}
+
+/// For each turn waiting for review behind one that waits with ⚑ or ✗ in the same
+/// checkout, by terminal and turn: the earliest such turn.
+fn afters(core: &Core) -> HashMap<(String, u32), TurnRef> {
+    let mut out = HashMap::new();
+    for root in waiting_roots(core) {
+        let mut first: Option<TurnRef> = None;
+        for (term, n) in timeline(core, &root) {
+            let t = &core.terms[&term];
+            let tr = &t.turns[n as usize - 1];
+            if tr.review != Review::Unreviewed {
+                continue;
+            }
+            if let Some(f) = &first {
+                out.insert((t.label(), n), f.clone());
+            } else if let Some(v @ ("look" | "problem")) = verdict_of(tr) {
+                first = Some(TurnRef {
+                    terminal: t.label(),
+                    name: t.name.clone(),
+                    turn: n,
+                    verdict: Some(v.to_string()),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The bulk keep: in each checkout, the turns the review found fine, as far as the first
+/// that has to wait. Answers what was kept, and each turn it stopped at with how many
+/// wait behind it; returns the checkouts whose ledgers changed.
+fn keep_fine(shared: &Shared) -> (Value, Vec<PathBuf>) {
+    let mut core = lock(shared);
+    let mut kept = Vec::new();
+    let mut waiting = Vec::new();
+    let mut changed = Vec::new();
+    for root in waiting_roots(&core) {
+        let s = settle(&mut core, &root, true);
+        if !s.kept.is_empty() {
+            changed.push(root.clone());
+        }
+        kept.extend(s.kept.iter().filter_map(|&(t, n)| turn_info(&core, t, n)));
+        if let Some((term, n)) = s.waits {
+            let line = timeline(&core, &root);
+            let at = line.iter().position(|&x| x == (term, n)).unwrap_or(0);
+            let behind = line[at + 1..]
+                .iter()
+                .filter(|(t, k)| core.terms[t].turns[*k as usize - 1].review == Review::Unreviewed)
+                .count();
+            waiting.push(json!({"turn": turn_info(&core, term, n), "behind": behind}));
+        }
+    }
+    (json!({"kept": kept, "waiting": waiting}), changed)
+}
+
+/// A rewind's checkout, and the turns it undoes in order.
+type Plan = (PathBuf, Vec<(u64, u32)>);
+
+/// What a rewind from a turn undoes, newest first: the turn and every later finished one
+/// in its checkout, any agent's, that is waiting or kept.
+fn rewind_plan(core: &Core, term: u64, turn: u32) -> Result<Plan, (i64, String)> {
+    let tr = core
+        .terms
+        .get(&term)
+        .and_then(|t| t.turns.get(turn as usize - 1))
+        .ok_or((code::NOT_FOUND, format!("t{term} has no turn {turn}")))?;
+    if tr.ended_ms.is_none() {
+        return Err((code::PARAMS, format!("t{term} turn {turn} hasn't finished")));
+    }
+    let root = tr.repo.clone().ok_or((
+        code::PARAMS,
+        format!("t{term} turn {turn} changed no files in a git repository"),
+    ))?;
+    let line = timeline(core, &root);
+    let from = line.iter().position(|&x| x == (term, turn)).unwrap_or(0);
+    let mut plan: Vec<(u64, u32)> = line[from..]
+        .iter()
+        .copied()
+        .filter(|(t, n)| {
+            matches!(
+                core.terms[t].turns[*n as usize - 1].review,
+                Review::Unreviewed | Review::Kept
+            )
+        })
+        .collect();
+    plan.reverse();
+    Ok((root, plan))
+}
+
+/// What follows a keep, undo or redo: an undone turn leaves the reviewer agent's
+/// queue, other turns whose diffs no longer match the files get a note, and what can be
+/// kept now is. Returns the turn's checkout.
+fn after_review(
+    shared: &Shared,
+    term: u64,
+    turn: u32,
+    action: &str,
+    result: &Reply,
+) -> Option<PathBuf> {
+    let (root, stale) = {
+        let mut core = lock(shared);
+        let tr = core
+            .terms
+            .get(&term)
+            .and_then(|t| t.turns.get(turn as usize - 1));
+        let root = tr.and_then(|tr| tr.repo.clone());
+        // Undone, it leaves the reviewer agent's queue.
+        if tr.is_some_and(|tr| tr.review == Review::Undone) {
+            unqueue_review(&mut core, term, turn);
+        }
+        // What it wrote on disk may leave other turns' diffs behind.
+        let stale = match (result, root.as_deref()) {
+            (Ok(v), Some(root)) if v["applied"] == true && matches!(action, "undo" | "redo") => {
+                let paths: BTreeSet<String> = ["restored", "deleted"]
+                    .iter()
+                    .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
+                    .filter_map(|p| p.as_str().map(String::from))
+                    .collect();
+                stale_candidates(&core, term, turn, root, &paths, action)
+            }
+            _ => None,
+        };
+        if let Some(root) = root.as_deref() {
+            settle(&mut core, root, false);
+        }
+        (root, stale)
+    };
+    if let (Some(stale), Some(repo)) = (stale, root.as_deref().and_then(ledger::find_repo)) {
+        stale_notes(shared, &repo, stale);
+    }
+    root
+}
+
 /// Of an agent's earlier turns, the one its last verdict is on, if that verdict was ⚑
 /// or ✗ and the turn isn't undone or being reviewed already: marked as being reviewed,
 /// for a second look.
@@ -5587,6 +5926,8 @@ fn review_turn(
             .and_then(|t| t.turns.get_mut(turn as usize - 1))
         {
             tr.review = review;
+            // Kept, undone or redone by a person now.
+            tr.auto_kept = false;
             if backup.is_some() {
                 tr.backup = backup;
             }
