@@ -1,6 +1,7 @@
 #!/bin/sh
 # Downloads mdBook for Linux on x86_64 into DIR, checked against the checksum pinned here.
 # Used by CI and by the Site workflow; to move to a new mdBook, change both lines below.
+# build.sh then says whether docs/theme/index.hbs has to be copied again.
 set -eu
 version=v0.5.4
 sha256=3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
