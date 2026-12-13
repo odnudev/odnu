@@ -121,8 +121,11 @@ instead of reading its screen. The stand-in reports itself, so with such a herdr
 blocked while it waits for an answer and idle once done, passed on by `odnu wrap`; with
 0.9.5 herdr goes by its process name, claude. `fake-herdr` and `fake-herdr-interface`
 passed with both herdr 0.9.5 and the Dec 5 preview (34 of 34 and 40 of 40 with 0.9.5,
-36 of 36 and 42 of 42 with the preview). Claude Code reports no OSC 7501, so herdr still
-reads its screen.
+36 of 36 and 42 of 42 with the preview). Claude Code reports its status too: in
+[the herdr run above](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-claude-code-2.1.332.md)
+it reported over OSC 7501 (`app=claude-code`), and `odnu wrap` passes reports on. So a
+preview should show Claude Code by its own reports as well, but that is still to be run
+with real Claude Code.
 
 `odnu-trial herdr-interface` attaches herdr's own interface as well, in a tmux
 window, and types each prompt through it after focusing the agent's pane with
