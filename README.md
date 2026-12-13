@@ -10,6 +10,8 @@ Code, Codex and Gemini CLI in terminals that keep running after you leave, and t
 a restart, upgrade or crash of Odnu itself. Each turn an agent takes becomes a diff you
 can keep or undo, shell edits included, in one review queue across all your agents.
 
+https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
+
 ```console
 $ pytest
 FF
