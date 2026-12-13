@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "development-tools"]
 # The trial harness and its reports, the demo, the site, its install script and the docs'
 # sources stay in the repository. The protocol (docs/PROTOCOL.md) goes with the crate.
 exclude = [".github/", ".dockerignore", "docker/", "scripts/", "docs/trials/", "docs/src/", "docs/theme/", "docs/book.toml", "site/", "install.sh"]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.88"
 
