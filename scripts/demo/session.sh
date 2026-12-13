@@ -1,8 +1,9 @@
 #!/bin/sh
 # The scripted session behind the transcript on odnu.dev. It copies project/ into a new
 # folder, starts an Odnu server of its own, and has agent.sh take two turns there: one adds
-# a --json flag, one removes a module the code still needs. The tests fail, the second turn
-# is undone, they pass, and the first turn is kept. It prints each command and its output.
+# a --json flag, one removes a module the code still needs. Each turn keeps itself as it
+# ends, as nothing reviews it. The tests fail, the second turn is undone, and they pass. It
+# prints each command and its output.
 # Needs git, pytest, and odnu on PATH (or ODNU=path/to/odnu).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,4 +34,3 @@ show "pytest" python3 -m pytest
 show "odnu turns" "$odnu" turns
 show "odnu undo agent 2" "$odnu" undo agent 2
 show "pytest" python3 -m pytest
-show "odnu keep agent 1" "$odnu" keep agent 1

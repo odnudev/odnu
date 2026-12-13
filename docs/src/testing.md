@@ -206,6 +206,15 @@ publishes. What they check:
   and the guard against editing under a working agent (its exact refusal, which names
   `--force` and what it risks), turns outside git, the ledger switched off, and
   keep/undo from the TUI's review queue.
+- **Who keeps a turn:** with no review coming, a turn is kept as it ends, `auto-kept`
+  in `odnu turns`, and still undoes; a ✗ noted later puts it back in the queue. With
+  the stand-in review command on every turn, a ✓ turn keeps itself, a ✗ turn waits, and
+  so does the ✓ turn after it, which names the one it waits behind; keeping the ✗ turn
+  lets it keep. With `keep = "you"` nothing keeps itself, and `odnu keep --fine` keeps
+  the ✓ turns as far as the first ✗ and says what waits. `odnu rewind` lists what it
+  would undo, stops at a turn whose file was edited since having undone nothing, and
+  then undoes three turns newest first, a kept one included. The other tests' servers
+  run with `keep = "you"`, so their turns wait as before.
 - **The saved ledger:** turns and their snapshots come back after a restart and a
   `git gc`, with their reviews, and what corral saved carries over. Servers for two
   sessions, with agents in one repository, each save and bring back only their own

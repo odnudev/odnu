@@ -9,28 +9,96 @@ becomes exactly what that agent changed in that turn, shell edits included:
 
 ```console
 $ odnu turns
-t1   alpha          turn 1   unreviewed  2 files  +2    -0    Finished: add the parser
-t2   beta           turn 1   unreviewed  2 files  +2    -1    Finished: write docs
+t1   alpha          turn 1   auto-kept   2 files  +2    -0    Finished: add the parser
+t2   beta           turn 1   auto-kept   2 files  +2    -1    Finished: write docs
 $ odnu diff alpha 1
 $ odnu undo beta 1
 t2 turn 1 undone: restored [NOTES.fake.md, fake-out/1.txt] deleted []
 backup of the files as they were: git restore --source=5b56e53f24… -- <path>
-$ odnu keep alpha 1
 ```
 
-In the TUI, **Ctrl-b v** (or `odnu review`) opens the queue: every unreviewed
-turn across all agents, each with its prompt, its result and a colored diff.
+In the TUI, **Ctrl-b v** (or `odnu review`) opens the queue: the turns waiting for
+review across all agents, then the latest kept ones, each with its prompt, its result
+and a colored diff.
 
 | Key | Action |
 |---|---|
 | `y` | keep |
-| `u` | undo (refuses files you edited since; nothing is touched) |
+| `u` | undo, a kept turn too (refuses files you edited since; nothing is touched) |
+| `R` | rewind: undo this turn and every later one in its checkout (press it twice) |
+| `Y` | keep every ✓ turn, as far as the first that waits |
 | `U` | undo anyway (your edits go to a backup snapshot first) |
 | `j` / `k` | move |
 | `J` / `K` | scroll the diff |
 | `o` | open that agent's terminal |
 | `a` | ask the review command for a [second opinion](second-opinion.md) |
 | `q` | back |
+
+## Nothing waits on you
+
+An agent never stops for a review: it goes straight on to its next turn. A finished
+turn waits in the queue only while a review is on its way to it.
+
+- **No reviewer, nothing waits.** With no [reviewer agent](reviewer-agent.md) marked,
+  and no [review command](second-opinion.md) set to review every turn, each turn is
+  kept as it ends: `auto-kept` in `odnu turns`. Kept is no promise: `odnu undo`, and
+  `u` in the queue, undo a kept turn as they do a waiting one, for 30 days.
+- **With a reviewer, ✓ turns keep themselves.** A turn waits for its verdict. One
+  found fine is kept, as long as every turn before it in the same checkout is kept or
+  undone.
+- **⚑ and ✗ wait for you, and so does what follows.** A turn with ⚑ or ✗ waits, and
+  so does every turn after it in that checkout, even a ✓ one: it may be built on the
+  problem. `odnu turns` and the queue say which turn it waits behind. Keep that turn,
+  undo it, or let a later turn answer it, and what can be kept after it is.
+- **A later ⚑ or ✗ brings a turn back.** A verdict like that for a turn Odnu kept
+  puts it back in the queue: nobody chose to keep it.
+- **One line of work per checkout.** Agents sharing a checkout count as one line, in
+  the order their turns started. An agent in a [worktree](worktrees.md) of its own has
+  its own.
+
+To look at every turn yourself, set this in the config, then run `odnu server stop`
+once so that the next server reads it:
+
+```toml
+[review]
+keep = "you"   # every turn waits for you; "auto", the default, is the above
+```
+
+**Keep the ✓ turns at once.** `odnu keep --fine`, or `Y` in the queue, keeps every
+turn the review found fine, in each checkout as far as the first that has to wait,
+and says where it stopped:
+
+```console
+$ odnu turns
+t1   alpha          turn 1   unreviewed  2 files  +2    -0    Finished: add the parser
+     ✓ fine · sh: looks right for: add the parser
+t1   alpha          turn 2   unreviewed  2 files  +2    -0    Finished: add the lexer
+     ✓ fine · sh: looks right for: add the lexer
+t1   alpha          turn 3   unreviewed  2 files  +2    -0    Finished: TODO add the printer
+     ✗ a problem · sh: a TODO was left in, for: TODO add the printer
+t1   alpha          turn 4   unreviewed  2 files  +2    -0    Finished: add the docs
+     ✓ fine · sh: looks right for: add the docs
+     after alpha turn 3, ✗ a problem: this turn may be built on it
+$ odnu keep --fine
+kept 2 turns the review found fine: alpha turn 1, alpha turn 2
+waiting: alpha turn 3 (✗ a problem), and the turn after it
+```
+
+**Rewind.** When a turn went wrong and later ones were built on it, undoing it alone
+leaves them standing on it. `odnu rewind alpha 3`, or `R` twice in the queue, undoes
+turn 3 and every turn after it in its checkout, any agent's, newest first.
+`--dry-run` lists them first. It stops at the first turn it can't undo, as `undo`
+does, and `--force` undoes anyway.
+
+```console
+$ odnu rewind alpha 3 --dry-run
+would undo, newest first: alpha turn 4, alpha turn 3
+$ odnu rewind alpha 3
+undid, newest first: alpha turn 4, alpha turn 3
+backup of the files as they were: git restore --source=49085245f2… -- <path>
+```
+
+## Notes, and what keeps it safe
 
 **Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,
 ⚑ worth a look or ✗ a problem. Anyone can write one, you or an agent in another

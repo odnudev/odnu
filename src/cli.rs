@@ -657,7 +657,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let client = open().await?;
             let params = match &id {
                 Some(id) => json!({"id": id}),
-                None => json!({"unreviewed": !all}),
+                // The turns waiting, and the latest kept: undo stays a command away.
+                None => json!({"unreviewed": !all, "kept": proto::RECENT_KEPT}),
             };
             // With --all here, every machine's turns in the config too, asked at once.
             let others = match all && id.is_none() && local {
@@ -734,7 +735,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 outln!(
                     "{}",
                     if id.is_none() && !all {
-                        "nothing waiting for review"
+                        "nothing waiting for review, and nothing kept yet"
                     } else {
                         "no turns yet"
                     }
@@ -751,7 +752,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     t.name.chars().take(14).collect::<String>(),
                     // `~`: inferred from typing and quiet, as in `odnu ls`.
                     format!("{}{}", t.turn, if t.inferred { "~" } else { "" }),
-                    t.review,
+                    if t.auto_kept { "auto-kept" } else { &t.review },
                     t.files.len(),
                     t.added,
                     t.removed,
@@ -774,6 +775,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 if t.reviewing {
                     outln!("     ⧗ being reviewed");
+                }
+                // A turn waiting behind one with ⚑ or ✗ in its checkout may be built on it.
+                if let Some(a) = &t.after {
+                    outln!(
+                        "     after {} turn {}, {} {}: this turn may be built on it",
+                        a.name,
+                        a.turn,
+                        proto::verdict_mark(a.verdict.as_deref()),
+                        verdict_word(a.verdict.as_deref())
+                    );
                 }
                 // Desktop notifications sent during the turn, e.g. Termaxa refusing a command.
                 for n in t.notices.iter().take(3) {
@@ -1120,7 +1131,16 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Keep { id, turn } => review(open().await?, &id, turn, "keep", false).await,
+        Cmd::Keep { fine: true, .. } => keep_fine(open().await?).await,
+        Cmd::Keep { id, turn, .. } => {
+            review(open().await?, &id.unwrap_or_default(), turn, "keep", false).await
+        }
+        Cmd::Rewind {
+            id,
+            turn,
+            force,
+            dry_run,
+        } => rewind(open().await?, &id, turn, force, dry_run).await,
         Cmd::Undo { id, turn, force } => review(open().await?, &id, turn, "undo", force).await,
         Cmd::Redo { id, turn, force } => review(open().await?, &id, turn, "redo", force).await,
         cmd @ (Cmd::Review | Cmd::Board) => {
@@ -1403,6 +1423,130 @@ pub fn emit(
     let mut out = std::io::stdout();
     let _ = out.write_all(&bytes).and_then(|_| out.flush());
     0
+}
+
+/// A verdict in words: fine, worth a look, a problem.
+fn verdict_word(verdict: Option<&str>) -> &'static str {
+    proto::NoteInfo {
+        verdict: verdict.map(String::from),
+        ..Default::default()
+    }
+    .word()
+}
+
+/// Why a turn waits: its verdict, a review on its way, or none yet.
+fn why_waiting(t: &proto::TurnInfo) -> String {
+    match proto::leading_note(&t.notes).and_then(|n| n.verdict.as_deref()) {
+        _ if t.reviewing => "⧗ being reviewed".into(),
+        Some(v @ ("look" | "problem")) => {
+            format!("{} {}", proto::verdict_mark(Some(v)), verdict_word(Some(v)))
+        }
+        _ => "no ✓ yet".into(),
+    }
+}
+
+/// `odnu keep --fine`: what the bulk keep kept, and where each checkout waits.
+async fn keep_fine(client: Client) -> Result<i32> {
+    let r = client.call("turns.keep_fine", json!({})).await?;
+    let kept: Vec<proto::TurnInfo> = serde_json::from_value(r["kept"].clone())?;
+    let named = |t: &proto::TurnInfo| format!("{} turn {}", t.name, t.turn);
+    match kept.len() {
+        0 => outln!(
+            "nothing to keep: no turn waiting for review has a ✓ with nothing before it still waiting"
+        ),
+        n => outln!(
+            "kept {n} turn{} the review found fine: {}",
+            if n == 1 { "" } else { "s" },
+            kept.iter().map(named).collect::<Vec<_>>().join(", ")
+        ),
+    }
+    for w in r["waiting"].as_array().into_iter().flatten() {
+        let Ok(t) = serde_json::from_value::<proto::TurnInfo>(w["turn"].clone()) else {
+            continue;
+        };
+        let behind = w["behind"].as_u64().unwrap_or(0);
+        outln!(
+            "waiting: {} ({}){}",
+            named(&t),
+            why_waiting(&t),
+            match behind {
+                0 => String::new(),
+                1 => ", and the turn after it".into(),
+                n => format!(", and the {n} turns after it"),
+            }
+        );
+    }
+    Ok(0)
+}
+
+/// `odnu rewind`: a turn and every later one in its checkout, undone newest first.
+async fn rewind(client: Client, id: &str, turn: u32, force: bool, dry: bool) -> Result<i32> {
+    let r = client
+        .call(
+            "turns.rewind",
+            json!({"id": id, "turn": turn, "force": force, "dry": dry}),
+        )
+        .await?;
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| serde_json::from_value::<proto::TurnInfo>(t.clone()).ok())
+            .map(|t| format!("{} turn {}", t.name, t.turn))
+            .collect()
+    };
+    if dry {
+        match names(&r["turns"]) {
+            list if list.is_empty() => outln!("nothing to undo"),
+            list => outln!("would undo, newest first: {}", list.join(", ")),
+        }
+        return Ok(0);
+    }
+    let undone = names(&r["undone"]);
+    if !undone.is_empty() {
+        outln!("undid, newest first: {}", undone.join(", "));
+        if let Some(b) = r["backup"].as_str() {
+            outln!("backup of the files as they were: git restore --source={b} -- <path>");
+        }
+    }
+    let stopped = &r["stopped"];
+    if stopped.is_null() {
+        if undone.is_empty() {
+            outln!("nothing to undo");
+        }
+        return Ok(0);
+    }
+    let which = serde_json::from_value::<proto::TurnInfo>(stopped["turn"].clone())
+        .map(|t| format!("{} turn {}", t.name, t.turn))
+        .unwrap_or_else(|_| "a turn".into());
+    let list = |k: &str| {
+        stopped[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(e) = stopped["error"].as_str() {
+        outln!("stopped at {which}: {e}");
+    } else if !list("busy").is_empty() {
+        outln!(
+            "stopped at {which}: {} working in this checkout. Wait until its turn ends, or use --force.",
+            list("busy")
+        );
+    } else if !list("shared").is_empty() {
+        outln!(
+            "stopped at {which}: another agent wrote these files too: {}. Use --force to undo anyway (what it wrote is kept in a backup snapshot).",
+            list("shared")
+        );
+    } else {
+        outln!(
+            "stopped at {which}: these files were edited after it: {}. Use --force to undo anyway (your edits are kept in a backup snapshot).",
+            list("conflicts")
+        );
+    }
+    Ok(3)
 }
 
 async fn review(

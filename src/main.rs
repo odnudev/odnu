@@ -288,10 +288,14 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Mark a turn as reviewed and kept.
+    /// Mark a turn as reviewed and kept. With --fine, keep every turn the review found
+    /// fine (✓), in each checkout as far as the first turn that has to wait.
     Keep {
-        id: String,
+        #[arg(required_unless_present = "fine")]
+        id: Option<String>,
         turn: Option<u32>,
+        #[arg(long, conflicts_with_all = ["id", "turn"])]
+        fine: bool,
     },
     /// Put back the files a turn changed. Refuses files changed since unless --force.
     Undo {
@@ -299,6 +303,17 @@ pub enum Cmd {
         turn: Option<u32>,
         #[arg(long)]
         force: bool,
+    },
+    /// Undo a turn and every turn after it in the same checkout, any agent's, newest
+    /// first. Stops at the first it can't undo; --force undoes over later edits.
+    Rewind {
+        id: String,
+        turn: u32,
+        #[arg(long)]
+        force: bool,
+        /// Only list the turns it would undo.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Re-apply an undone turn.
     Redo {
@@ -412,14 +427,14 @@ impl Cmd {
             | Cmd::Status { id, .. }
             | Cmd::Diff { id, .. }
             | Cmd::Ran { id, .. }
-            | Cmd::Keep { id, .. }
             | Cmd::Undo { id, .. }
+            | Cmd::Rewind { id, .. }
             | Cmd::Redo { id, .. }
             | Cmd::Note { id, .. }
             | Cmd::Ask { id, .. }
             | Cmd::Show { id, .. }
             | Cmd::Notes { id, .. } => Some(id),
-            Cmd::Turns { id, .. } | Cmd::Reviewer { id, .. } => id.as_mut(),
+            Cmd::Turns { id, .. } | Cmd::Reviewer { id, .. } | Cmd::Keep { id, .. } => id.as_mut(),
             _ => None,
         }
     }
