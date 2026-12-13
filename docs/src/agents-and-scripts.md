@@ -15,6 +15,9 @@ odnu keys "$id" down enter                               # answer a menu
 `odnu run` without `--bg` attaches when you're at a terminal. In a script, it
 waits for the program to exit, prints the screen, and passes the exit code through.
 
+[An agent skill](agent-skill.md) teaches an agent these commands, and how to check and
+undo its own turns.
+
 A script can report its own status in-band:
 
 ```sh

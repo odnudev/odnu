@@ -13,6 +13,7 @@
 - [Alongside herdr, tmux, or any terminal](wrap.md)
 - [Termaxa, if you want it](termaxa.md)
 - [Driving it from agents and scripts](agents-and-scripts.md)
+  - [An agent skill](agent-skill.md)
 - [Notifications](notifications.md)
 - [Services](services.md)
 - [Other machines](other-machines.md)

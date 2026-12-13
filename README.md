@@ -90,6 +90,7 @@ as the code. Odnu is meant to sit beside herdr and tmux, not to replace them.
   [a second opinion](https://odnu.dev/docs/second-opinion.html) and
   [a reviewer agent](https://odnu.dev/docs/reviewer-agent.html).
 - [Driving it from agents and scripts](https://odnu.dev/docs/agents-and-scripts.html),
+  with [an agent skill](https://odnu.dev/docs/agent-skill.html),
   [notifications](https://odnu.dev/docs/notifications.html),
   [services](https://odnu.dev/docs/services.html) and
   [other machines](https://odnu.dev/docs/other-machines.html).
@@ -133,6 +134,8 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports |
 | `scripts/site/` | Builds odnu.dev (the page, the docs, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
 | `RELEASING.md` | How a release is cut, checked and published |
+| `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
+| `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
 
 ## Help
 
