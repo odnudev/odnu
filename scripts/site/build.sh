@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds odnu.dev into DIR (default _site): the page and its files, install.sh beside
-# them, the docs at /docs/, a sitemap and robots.txt. Run from the repository's root,
-# with mdbook on PATH or MDBOOK set to it.
+# them, the docs at /docs/, the blog at /blog/, a sitemap and robots.txt. Run from the
+# repository's root, with mdbook on PATH or MDBOOK set to it, and Python-Markdown
+# installed for the blog (pip install --require-hashes -r scripts/site/requirements.txt).
 set -eu
 out=${1:-_site}
 mdbook=${MDBOOK:-mdbook}
@@ -24,5 +25,6 @@ sed 's|<h1 class="menu-title"><a href="/">{{ book_title }}</a></h1>|<h1 class="m
 }
 rm -rf "$own"
 "$mdbook" build docs --dest-dir "$(cd "$out" && pwd)/docs"
+python3 scripts/site/blog.py blog "$out" https://odnu.dev
 python3 scripts/site/sitemap.py "$out" https://odnu.dev > "$out/sitemap.xml"
 printf 'User-agent: *\nAllow: /\n\nSitemap: https://odnu.dev/sitemap.xml\n' > "$out/robots.txt"

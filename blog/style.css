@@ -1,0 +1,153 @@
+/* odnu.dev/blog: the home page's type, colours, top and foot, and a column to read in. */
+@font-face {
+  font-family: "Martian Mono";
+  src: url(/fonts/martian-mono.woff2) format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Instrument Sans";
+  src: url(/fonts/instrument-sans.woff2) format("woff2");
+  font-weight: 400 700;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+/* The status marks Odnu draws (✓ ✗ ◆ ◐ ◉ ▌ │ ⚑ …), which neither face has. */
+@font-face {
+  font-family: "Odnu Symbols";
+  src: url(/fonts/odnu-symbols.woff2) format("woff2");
+  unicode-range: U+21B6, U+21BB, U+22EF, U+2502, U+258C, U+25A0-25A1, U+25C6, U+25C9, U+25CB, U+25CF-25D3, U+2691, U+2713, U+2717;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0A0C0F;
+  --term: #0C0F13;
+  --rule: #1E242C;
+  --rule-2: #2A313B;
+  --text: #C9D1D9;
+  --bright: #E6EDF3;
+  --muted: #9AA4B2;
+  --dim: #838D9A;
+  --undo: #FFB547;
+  --sans: "Instrument Sans", "Odnu Symbols", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Martian Mono", "Odnu Symbols", ui-monospace, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 18px/1.6 var(--sans);
+}
+h1, h2, h3 { color: var(--bright); margin: 0; text-wrap: balance; }
+p { margin: 0; }
+a { color: var(--bright); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+a:hover { color: var(--undo); }
+:focus-visible { outline: 2px solid var(--undo); outline-offset: 3px; border-radius: 4px; }
+code, kbd, pre { font-family: var(--mono); font-stretch: 87.5%; }
+code { font-size: 0.82em; color: var(--bright); }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+
+/* Top, as on the home page */
+.nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+.brand { display: inline-flex; align-items: baseline; gap: 9px; font: 800 21px/1 var(--mono); font-stretch: 112.5%; letter-spacing: -0.03em; text-decoration: none; }
+.mark { flex: none; width: 27px; height: 14px; }
+.nav nav { display: flex; align-items: center; gap: 22px; font-size: 15px; }
+.nav nav a { color: var(--muted); text-decoration: none; }
+.nav nav a:hover, .nav nav a[aria-current] { color: var(--bright); }
+.nav .gh { display: inline-flex; width: 40px; height: 40px; align-items: center; justify-content: center; color: var(--bright); }
+
+/* The column a post or the list is read in: about 70 characters a line */
+.col { max-width: 700px; margin: 0 auto; padding: 56px 0 96px; }
+.meta { font: 400 13px/1.5 var(--mono); color: var(--dim); }
+.col h1 {
+  margin-top: 14px;
+  font-size: clamp(38px, 6vw, 58px);
+  font-weight: 600;
+  font-stretch: 84%;
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+}
+.lead { margin-top: 18px; font-size: 20px; color: var(--muted); }
+
+/* A post */
+.prose { margin-top: 36px; }
+.prose > * + * { margin-top: 1.15em; }
+.prose h2 {
+  margin-top: 2.2em;
+  font-size: 28px;
+  font-weight: 600;
+  font-stretch: 84%;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+.prose h3 { margin-top: 1.8em; font-size: 21px; font-weight: 600; }
+.prose h2 + *, .prose h3 + * { margin-top: 0.7em; }
+.prose ul, .prose ol { padding-left: 1.3em; margin-bottom: 0; }
+.prose li + li { margin-top: 0.4em; }
+.prose blockquote { margin: 1.15em 0 0; padding-left: 18px; border-left: 2px solid var(--undo); color: var(--muted); }
+.prose pre {
+  margin: 1.4em 0 0;
+  padding: 16px 18px;
+  overflow-x: auto;
+  background: var(--term);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  font-size: 13px;
+  font-stretch: 75%;
+  line-height: 1.65;
+}
+.prose pre code { font-size: inherit; font-stretch: inherit; color: var(--text); }
+.prose figure { margin: 2em 0 0; }
+.prose video, .prose img { display: block; width: 100%; height: auto; background: var(--term); border: 1px solid var(--rule); border-radius: 10px; }
+.prose figcaption { margin-top: 10px; font-size: 15px; color: var(--dim); }
+.prose hr { border: 0; border-top: 1px solid var(--rule); margin: 2.4em 0; }
+.after { display: flex; gap: 22px; margin-top: 64px; padding-top: 22px; border-top: 1px solid var(--rule); font-size: 15px; }
+.after a { color: var(--muted); }
+
+/* The list of posts */
+.posts { list-style: none; margin: 48px 0 0; padding: 0; }
+.posts li { padding: 26px 0; border-top: 1px solid var(--rule); }
+.posts li:last-child { border-bottom: 1px solid var(--rule); }
+.posts h2 { margin-top: 6px; font-size: 28px; font-weight: 600; font-stretch: 84%; line-height: 1.15; letter-spacing: -0.01em; }
+.posts h2 a { text-decoration: none; }
+.posts p { margin-top: 8px; color: var(--muted); }
+.feed { margin-top: 28px; font-size: 15px; color: var(--dim); }
+.feed a { color: var(--muted); }
+
+/* Foot, as on the home page */
+.foot { border-top: 1px solid var(--rule); }
+.foot .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 32px; padding-top: 30px; padding-bottom: 40px; font-size: 15px; color: var(--dim); }
+.foot .left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.foot .lockup { display: inline-flex; align-items: baseline; gap: 9px; color: var(--bright); font: 800 21px/1 var(--mono); font-stretch: 112.5%; letter-spacing: -0.03em; }
+.foot nav { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+.foot nav a { color: var(--muted); }
+.foot .write { flex-basis: 100%; margin: 0; }
+.foot .write a { color: var(--muted); }
+
+/* On a wide screen a code block reaches a little past the text, so a line of terminal
+   output, 88 characters, fits without scrolling, and lines up with the text. */
+@media (min-width: 860px) {
+  .prose pre { margin-left: -24px; margin-right: -24px; padding-left: 24px; padding-right: 24px; }
+}
+@media (max-width: 560px) {
+  body { font-size: 17px; }
+  .nav nav { gap: 16px; }
+  .col { padding-top: 32px; padding-bottom: 72px; }
+  .lead { font-size: 18px; }
+  .prose h2, .posts h2 { font-size: 24px; }
+  .prose pre { font-size: 12.5px; padding: 14px; }
+}

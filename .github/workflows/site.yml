@@ -1,11 +1,12 @@
 name: Site
 
-# odnu.dev: site/ with install.sh beside it and the docs at /docs/, on GitHub Pages.
+# odnu.dev: site/ with install.sh beside it, the docs at /docs/ and the blog at /blog/,
+# on GitHub Pages.
 # The repository's Pages source is "GitHub Actions", and its custom domain is odnu.dev.
 on:
   push:
     branches: [main]
-    paths: ["site/**", "docs/**", "install.sh", "scripts/site/**", ".github/workflows/site.yml"]
+    paths: ["site/**", "docs/**", "blog/**", "install.sh", "scripts/site/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -26,8 +27,13 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: The page, the install script and the docs
+      # The blog's posts are Markdown, turned into pages with Python-Markdown.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The page, the install script, the docs and the blog
         run: |
+          python3 -m pip install --require-hashes -r scripts/site/requirements.txt
           sh scripts/site/fetch-mdbook.sh "$RUNNER_TEMP/mdbook"
           MDBOOK="$RUNNER_TEMP/mdbook/mdbook" sh scripts/site/build.sh _site
           python3 scripts/site/check-links.py _site

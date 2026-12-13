@@ -63,8 +63,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The blog's posts are Markdown, turned into pages with Python-Markdown.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build
         run: |
+          python3 -m pip install --require-hashes -r scripts/site/requirements.txt
           sh scripts/site/fetch-mdbook.sh "$RUNNER_TEMP/mdbook"
           MDBOOK="$RUNNER_TEMP/mdbook/mdbook" sh scripts/site/build.sh "$RUNNER_TEMP/site"
       - name: Links

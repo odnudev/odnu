@@ -20,7 +20,8 @@ check and undo its turns or to run other agents, has a skill for that:
 - `examples/`: stand-in agents for tests and trials. `fake-claude.py` keeps a session
   log like Claude Code's.
 - `docs/src`: the docs at <https://odnu.dev/docs>. `docs/PROTOCOL.md`: the API.
-- `site/` and `scripts/site/`: odnu.dev and how it's built.
+- `site/` and `scripts/site/`: odnu.dev and how it's built. `blog/`: the blog at
+  <https://odnu.dev/blog/>, and how to write a post (`blog/README.md`).
 - The README's Layout table names every other file, and `docs/src/design.md` says why
   Odnu is built the way it is.
 
@@ -52,9 +53,13 @@ cargo package --locked
 shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh
 ```
 
-When `site/`, `docs/` or `scripts/site/` change, build the site and check its links:
+When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
+links. The blog needs Python-Markdown, at the version and hash pinned in
+`scripts/site/requirements.txt`:
 
 ```sh
+python3 -m venv /tmp/site-venv && . /tmp/site-venv/bin/activate
+pip install --require-hashes -r scripts/site/requirements.txt
 sh scripts/site/fetch-mdbook.sh /tmp/mdbook
 MDBOOK=/tmp/mdbook/mdbook sh scripts/site/build.sh /tmp/site
 python3 scripts/site/check-links.py /tmp/site

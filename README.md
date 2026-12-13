@@ -98,6 +98,7 @@ as the code. Odnu is meant to sit beside herdr and tmux, not to replace them.
   [the protocol](https://odnu.dev/docs/protocol.html),
   [what is tested](https://odnu.dev/docs/testing.html) and
   [what isn't done yet](https://odnu.dev/docs/not-yet.html).
+- [The blog](https://odnu.dev/blog/): what we're building into Odnu, and why.
 
 The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `main`.
 
@@ -128,11 +129,12 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `scripts/demo/` | The session on odnu.dev and in the demo video: a small project and a stand-in agent whose second turn breaks it, run by `session.sh`, and filmed in the TUI by `film/` |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
-| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev and its docs, published from `site/` and `docs/` |
+| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
 | `site/` | odnu.dev's home page, its icons and the logo, and `.well-known/security.txt`, served by GitHub Pages with `install.sh` and the docs beside it |
+| `blog/` | The blog at odnu.dev/blog: a Markdown file for each post, its pictures and video, and how to write one |
 | `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports |
-| `scripts/site/` | Builds odnu.dev (the page, the docs, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
+| `scripts/site/` | Builds odnu.dev (the page, the docs, the blog and its feed, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
 | `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
