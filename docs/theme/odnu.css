@@ -52,4 +52,14 @@ code, pre { font-stretch: 87.5%; }
 .coal :not(pre) > code { background: #141A21; border-radius: 4px; padding: 0.1em 0.3em; }
 .content a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .coal .content a:hover { color: #FFB547; }
-.menu-title { font-family: "Martian Mono", monospace; font-weight: 800; font-stretch: 112.5%; letter-spacing: -0.03em; }
+.menu-title { font-family: "Martian Mono", monospace; font-weight: 800; font-stretch: 112.5%; letter-spacing: -0.03em; text-transform: lowercase; }
+.coal .menu-title { color: #E6EDF3; }
+/* The mark before the name, as on odnu.dev: four bars, sitting on the baseline. */
+.menu-title::before {
+  content: "";
+  display: inline-block;
+  width: 31px;
+  height: 16px;
+  margin-right: 10px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 31 16'%3E%3Crect width='7' height='16' fill='%23ffb000'/%3E%3Crect x='8' width='7' height='16' fill='%23a77404'/%3E%3Crect x='16' width='7' height='16' fill='%236b4c07'/%3E%3Crect x='24' width='7' height='16' fill='%2346320a'/%3E%3C/svg%3E") no-repeat;
+}

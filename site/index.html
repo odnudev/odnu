@@ -14,11 +14,14 @@
 <meta property="og:image" content="https://odnu.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="odnu: Every agent turn, a diff you can keep or undo. Beside it, Odnu's review queue with a turn flagged as a problem, and below, the install command.">
+<meta property="og:image:alt" content="The Odnu mark and the word odnu, over the line Every agent turn, a diff you can keep or undo. Beside it, Odnu's review queue with a turn flagged as a problem, and below, the install command.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0A0C0F">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
 <link rel="preload" href="fonts/martian-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <script>document.documentElement.className = 'js';</script>
@@ -147,7 +150,8 @@ kbd {
   padding-top: 18px;
   padding-bottom: 18px;
 }
-.brand { font: 800 21px/1 var(--mono); font-stretch: 112.5%; letter-spacing: -0.03em; text-decoration: none; }
+.brand { display: inline-flex; align-items: baseline; gap: 9px; font: 800 21px/1 var(--mono); font-stretch: 112.5%; letter-spacing: -0.03em; text-decoration: none; }
+.mark { flex: none; width: 27px; height: 14px; }
 .nav nav { display: flex; align-items: center; gap: 22px; font-size: 15px; }
 .nav nav a { color: var(--muted); text-decoration: none; }
 .nav nav a:hover { color: var(--bright); }
@@ -367,6 +371,7 @@ pre .bad { color: var(--red); }
 .foot .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 32px; padding-top: 30px; padding-bottom: 40px; font-size: 15px; color: var(--dim); }
 .foot .flip { font: 800 21px/1 var(--mono); font-stretch: 112.5%; letter-spacing: -0.03em; }
 .foot .left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.foot .lockup { display: inline-flex; align-items: baseline; gap: 9px; }
 .foot nav { display: flex; gap: 22px; }
 .foot nav a { color: var(--muted); }
 
@@ -395,7 +400,7 @@ pre .bad { color: var(--red); }
 </head>
 <body>
 <header class="wrap nav">
-  <a class="brand" href="#top">odnu</a>
+  <a class="brand" href="#top"><svg class="mark" viewBox="0 0 27 14" aria-hidden="true"><rect width="6" height="14" fill="#ffb000"/><rect x="7" width="6" height="14" fill="#a77404"/><rect x="14" width="6" height="14" fill="#6b4c07"/><rect x="21" width="6" height="14" fill="#46320a"/></svg>odnu</a>
   <nav aria-label="Sections">
     <a href="#review">Review</a>
     <a href="#how">How it works</a>
@@ -610,7 +615,7 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
 <footer class="foot">
   <div class="wrap">
     <div class="left">
-      <button class="flip" type="button" aria-pressed="false" data-flip><span class="flip-in"><span class="face">odnu</span><span class="face back" aria-hidden="true">undo</span></span><span class="visually-hidden">, undo backwards: flip it</span></button>
+      <span class="lockup"><svg class="mark" viewBox="0 0 27 14" aria-hidden="true"><rect width="6" height="14" fill="#ffb000"/><rect x="7" width="6" height="14" fill="#a77404"/><rect x="14" width="6" height="14" fill="#6b4c07"/><rect x="21" width="6" height="14" fill="#46320a"/></svg><button class="flip" type="button" aria-pressed="false" data-flip><span class="flip-in"><span class="face">odnu</span><span class="face back" aria-hidden="true">undo</span></span><span class="visually-hidden">, undo backwards: flip it</span></button></span>
       <span>Odnu is undo, backwards. Open source, under MIT or Apache-2.0.</span>
     </div>
     <nav aria-label="Elsewhere"><a href="/docs/">Docs</a><a href="https://github.com/odnudev/odnu">GitHub</a><a href="https://github.com/odnudev/odnu/releases">Releases</a><a href="https://crates.io/crates/odnu">crates.io</a></nav>
