@@ -4,6 +4,7 @@ description = "A runtime for coding agents: terminals that outlive you, status f
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/odnudev/odnu"
 homepage = "https://odnu.dev"
+documentation = "https://odnu.dev/docs/"
 readme = "README.md"
 keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
 categories = ["command-line-utilities", "development-tools"]

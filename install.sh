@@ -15,6 +15,7 @@ say() {
 
 die() {
     printf 'odnu: %s\n' "$*" >&2
+    printf 'odnu: stuck? Write to support@odnu.dev with what this printed.\n' >&2
     exit 1
 }
 

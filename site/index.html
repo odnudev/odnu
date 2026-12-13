@@ -374,6 +374,8 @@ pre .bad { color: var(--red); }
 .foot .lockup { display: inline-flex; align-items: baseline; gap: 9px; }
 .foot nav { display: flex; gap: 22px; }
 .foot nav a { color: var(--muted); }
+.foot .write { flex-basis: 100%; margin: 0; }
+.foot .write a { color: var(--muted); }
 
 @media (max-width: 860px) {
   .split, .install .panelx, .pair, .pillars, .agents { grid-template-columns: minmax(0, 1fr); }
@@ -619,6 +621,7 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
       <span>Odnu is undo, backwards. Open source, under MIT or Apache-2.0.</span>
     </div>
     <nav aria-label="Elsewhere"><a href="/docs/">Docs</a><a href="https://github.com/odnudev/odnu">GitHub</a><a href="https://github.com/odnudev/odnu/releases">Releases</a><a href="https://crates.io/crates/odnu">crates.io</a></nav>
+    <p class="write">Write to <a href="mailto:support@odnu.dev">support@odnu.dev</a> for help, <a href="mailto:security@odnu.dev">security@odnu.dev</a> for a vulnerability, or <a href="mailto:founder@odnu.dev">founder@odnu.dev</a> for anything else.</p>
   </div>
 </footer>
 <p class="visually-hidden" aria-live="polite" data-say></p>

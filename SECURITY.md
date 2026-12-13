@@ -110,5 +110,6 @@ in a patch release.
 ## Reporting a vulnerability
 
 Use [private vulnerability reporting](https://github.com/odnudev/odnu/security/advisories/new):
-it opens a private thread with the maintainers. Anything that isn't sensitive can go in
+it opens a private thread with the maintainers. Without a GitHub account, write to
+[security@odnu.dev](mailto:security@odnu.dev). Anything that isn't sensitive can go in
 an issue.

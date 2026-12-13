@@ -1,0 +1,9 @@
+# Where to report a vulnerability in Odnu. What Odnu protects, and how a report goes:
+# https://github.com/odnudev/odnu/security/policy
+# Expires moves a year on at a time: the site's checks fail two months before it.
+Contact: https://github.com/odnudev/odnu/security/advisories/new
+Contact: mailto:security@odnu.dev
+Expires: 2027-12-01T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://odnu.dev/.well-known/security.txt
+Policy: https://github.com/odnudev/odnu/security/policy

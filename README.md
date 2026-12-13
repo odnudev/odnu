@@ -129,10 +129,17 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
 | `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev and its docs, published from `site/` and `docs/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
-| `site/` | odnu.dev's home page, its icons and the logo, served by GitHub Pages with `install.sh` and the docs beside it |
+| `site/` | odnu.dev's home page, its icons and the logo, and `.well-known/security.txt`, served by GitHub Pages with `install.sh` and the docs beside it |
 | `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports |
-| `scripts/site/` | Builds odnu.dev (the page, the docs, a sitemap) and checks every link inside it |
+| `scripts/site/` | Builds odnu.dev (the page, the docs, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
 | `RELEASING.md` | How a release is cut, checked and published |
+
+## Help
+
+Stuck, or found a bug? Write to [support@odnu.dev](mailto:support@odnu.dev), or open an
+[issue](https://github.com/odnudev/odnu/issues). Report a vulnerability as
+[SECURITY.md](SECURITY.md) says, or to [security@odnu.dev](mailto:security@odnu.dev).
+Anything else goes to the founder, at [founder@odnu.dev](mailto:founder@odnu.dev).
 
 ## License
 
