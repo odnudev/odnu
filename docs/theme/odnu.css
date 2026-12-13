@@ -54,8 +54,10 @@ code, pre { font-stretch: 87.5%; }
 .coal .content a:hover { color: #FFB547; }
 .menu-title { font-family: "Martian Mono", monospace; font-weight: 800; font-stretch: 112.5%; letter-spacing: -0.03em; text-transform: lowercase; }
 .coal .menu-title { color: #E6EDF3; }
-/* The mark before the name, as on odnu.dev: four bars, sitting on the baseline. */
-.menu-title::before {
+/* The name links home to odnu.dev, with the mark before it as there: four bars,
+   sitting on the baseline. The link is in docs/theme/index.hbs. */
+.menu-title a { color: inherit; text-decoration: none; }
+.menu-title a::before {
   content: "";
   display: inline-block;
   width: 31px;
