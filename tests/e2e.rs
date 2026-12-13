@@ -1226,8 +1226,8 @@ fn panes_split_like_tmux_and_each_shows_its_own_terminal_at_its_size() {
 /// Asks for mouse reports (press and release, SGR), then shows each read it gets.
 const MOUSE_ECHO: &str = r#"
 import os, tty
-os.write(1, b"\x1b[?1000h\x1b[?1006hready\r\n")
 tty.setraw(0)
+os.write(1, b"\x1b[?1000h\x1b[?1006hready\r\n")
 while True:
     b = os.read(0, 1024)
     if not b:
@@ -1263,6 +1263,17 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
     s.eventually("clicky selected", Duration::from_secs(5), || {
         let h = header();
         (!h.trim_start().starts_with("clicky")).then_some(h)
+    });
+    // The program may still be starting when its name comes up, and the TUI passes a
+    // click on only once the program has asked for the mouse, as it says ready: wait
+    // for that on the TUI's screen.
+    s.eventually("clicky's screen", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        let shown = right_of_sidebar(&text)
+            .iter()
+            .skip(1)
+            .any(|l| l.contains("ready"));
+        (!shown).then_some(text)
     });
     // A click at column 41, row 6 is column 10, row 5 of the program's screen.
     let got = || inner(&["read", &clicky]);
