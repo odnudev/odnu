@@ -20,7 +20,7 @@ class Page(HTMLParser):
         for key in ("id", "name"):
             if a.get(key):
                 self.ids.add(a[key])
-        for key in ("href", "src"):
+        for key in ("href", "src", "poster"):
             if a.get(key) and not (
                 tag == "link" and a.get("rel") in ("canonical", "preconnect")
             ):
