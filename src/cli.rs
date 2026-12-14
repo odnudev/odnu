@@ -1059,6 +1059,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 "reviewer: {} {rid}",
                 r["reviewer"]["name"].as_str().unwrap_or("")
             );
+            if r["reviewer"]["running"] == false {
+                outln!(
+                    "not running: turns go on without review; Ctrl-b r or `odnu restart {rid}` starts it again"
+                );
+            }
             if let Some(task) = r["task"].as_object() {
                 let turns: Vec<String> = task["turns"]
                     .as_array()

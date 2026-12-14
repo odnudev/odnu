@@ -76,3 +76,12 @@ waiting: t2 turn 1
   work stays with it: the task in its hands, which its answer still takes off them,
   and the turns waiting for it come back with the next server, even after a crash.
   `odnu reviewer --off` ends that, and so does removing its terminal.
+- **One that isn't running holds nothing up.** Once its program has ended (Ctrl-b x,
+  say, or a crash with no restart) or was gone when the server started (the machine
+  restarted), it stays marked but takes nothing. What waited for it, and every turn
+  after that, goes on without a review: Odnu notes on the turn that the reviewer
+  isn't running, and keeps it as it keeps any turn no review is coming for.
+  `odnu reviewer` and the review queue say it isn't running, and so does asking for
+  a second opinion. Ctrl-b r or `odnu restart` starts it again, as the reviewer. One
+  restarting by itself, or a wrapped one whose wrapper isn't back yet, still takes
+  turns.

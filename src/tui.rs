@@ -3080,12 +3080,21 @@ impl Ui {
         );
         let kept = r.items.iter().filter(|t| t.review == "kept").count();
         let n = r.items.len() - kept;
-        // Who reviews them, when an agent was marked as the reviewer.
+        // Who reviews them, when an agent was marked as the reviewer, and whether it
+        // can: one that isn't running takes nothing.
         let by = self
             .terms
             .iter()
             .find(|t| t.reviewer)
-            .map(|t| format!(" · reviewer {} {}", t.name, t.id))
+            .map(|t| {
+                let off = !matches!(t.life.as_str(), "running" | "restarting" | "waiting");
+                format!(
+                    " · reviewer {} {}{}",
+                    t.name,
+                    t.id,
+                    if off { " isn't running" } else { "" }
+                )
+            })
             .unwrap_or_default();
         let waiting = match n {
             0 => "nothing waiting".to_string(),

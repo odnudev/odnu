@@ -2329,6 +2329,168 @@ fn a_later_turn_sends_a_flagged_one_back_for_a_second_look() {
 }
 
 #[test]
+fn a_reviewer_that_isnt_running_holds_nothing_up() {
+    // Odnu keeps what no review is coming for, as it does unless told otherwise.
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    // A slow reviewer: it reads each task for 8 s, so a turn waits behind the one it has.
+    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
+    let repo = s.repo("app");
+    let alpha = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &alpha, "one", "--wait", "--timeout", "10"]);
+    s.eventually(
+        "turn 1 in the reviewer's hands",
+        Duration::from_secs(10),
+        || {
+            let out = s.ok(&["reviewer"]);
+            (!out.contains(&format!("reviewing: {alpha} turn 1\n"))).then_some(out)
+        },
+    );
+    s.ok(&["send", &alpha, "two", "--wait", "--timeout", "10"]);
+    s.settled_turn(&alpha, 2);
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: rev {rev}\nreviewing: {alpha} turn 1\nwaiting: {alpha} turn 2\n")
+    );
+    // Its program ends: what waited for it is kept, each turn saying there was no review.
+    s.ok(&["kill", &rev]);
+    s.eventually("both kept", Duration::from_secs(10), || {
+        let t = s.turns(&[&alpha]);
+        (t[0]["review"] != "kept" || t[1]["review"] != "kept" || t[1]["reviewing"] == true)
+            .then(|| format!("{t:?}"))
+    });
+    let gone = format!("No review: rev {rev} isn't running.");
+    s.eventually("the notes", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &alpha);
+        let said = |n: &Vec<(String, String, String)>, what: &str| {
+            n.iter().any(|(by, verdict, text)| {
+                by == "odnu" && verdict.is_empty() && text.starts_with(what)
+            })
+        };
+        // Turn 1 was in its hands as it ended: that turn's end may say so first.
+        (!said(&notes[0], &format!("No review: rev {rev} ")) || !said(&notes[1], &gone))
+            .then(|| format!("{notes:?}"))
+    });
+    let off = format!(
+        "reviewer: rev {rev}\nnot running: turns go on without review; Ctrl-b r or `odnu restart {rev}` starts it again\nwaiting: nothing\n"
+    );
+    assert_eq!(s.ok(&["reviewer"]), off);
+    // A turn while it isn't running doesn't wait for it, and says why.
+    s.ok(&["send", &alpha, "three", "--wait", "--timeout", "10"]);
+    s.settled_turn(&alpha, 3);
+    s.eventually(
+        "turn 3 kept, with the note",
+        Duration::from_secs(10),
+        || {
+            let t = s.turns(&[&alpha]);
+            let notes = notes_of(&s, &alpha);
+            (t[2]["review"] != "kept"
+                || notes[2] != [("odnu".to_string(), String::new(), gone.clone())])
+            .then(|| format!("{t:?} {notes:?}"))
+        },
+    );
+    assert_eq!(s.ok(&["reviewer"]), off);
+    // Asked, it can't answer, and asking says how to start it again.
+    let out = s.cli(&["ask", &alpha, "3"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "the reviewer, rev {rev}, isn't running: Ctrl-b r or `odnu restart {rev}` starts it again"
+        )),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Started again, it is still the reviewer, and the next turn goes to it.
+    s.ok(&["restart", &rev]);
+    s.eventually("the reviewer back", Duration::from_secs(10), || {
+        let out = s.ok(&["reviewer"]);
+        (out != format!("reviewer: rev {rev}\nwaiting: nothing\n")).then_some(out)
+    });
+    s.ok(&["send", &alpha, "four", "--wait", "--timeout", "10"]);
+    s.eventually("turn 4 reviewed", Duration::from_secs(30), || {
+        let notes = notes_of(&s, &alpha);
+        (notes
+            .get(3)
+            .and_then(|n| n.last())
+            .map(|n| (n.0.as_str(), n.1.as_str()))
+            != Some((format!("rev {rev}").as_str(), "ok")))
+        .then(|| format!("{notes:?}"))
+    });
+}
+
+#[test]
+fn a_reviewer_gone_when_the_server_starts_holds_nothing_up() {
+    // As after the machine restarted: the reviewer's program is gone when the next server
+    // starts, and what waited for it goes on.
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
+    let repo = s.repo("app");
+    let alpha = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "alpha",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    s.ok(&["send", &alpha, "one", "--wait", "--timeout", "10"]);
+    s.eventually(
+        "turn 1 in the reviewer's hands",
+        Duration::from_secs(10),
+        || {
+            let out = s.ok(&["reviewer"]);
+            (!out.contains(&format!("reviewing: {alpha} turn 1\n"))).then_some(out)
+        },
+    );
+    s.ok(&["send", &alpha, "two", "--wait", "--timeout", "10"]);
+    s.settled_turn(&alpha, 2);
+    let pid = s.get(&rev)["pid"].as_u64().unwrap();
+    s.ok(&["server", "stop"]);
+    unsafe { libc_kill(pid as i32, 9) };
+    std::thread::sleep(Duration::from_millis(600));
+    s.ok(&["server", "start"]);
+    s.eventually("both kept", Duration::from_secs(10), || {
+        let t = s.turns(&[&alpha]);
+        (t[0]["review"] != "kept" || t[1]["review"] != "kept").then(|| format!("{t:?}"))
+    });
+    s.eventually("the notes", Duration::from_secs(10), || {
+        let notes = notes_of(&s, &alpha);
+        let first = notes[0].iter().any(|(by, verdict, text)| {
+            by == "odnu"
+                && verdict.is_empty()
+                && text.starts_with(&format!("No review: rev {rev} "))
+        });
+        let second = notes[1]
+            == [(
+                "odnu".to_string(),
+                String::new(),
+                format!("No review: rev {rev} isn't running."),
+            )];
+        (!first || !second).then(|| format!("{notes:?}"))
+    });
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!(
+            "reviewer: rev {rev}\nnot running: turns go on without review; Ctrl-b r or `odnu restart {rev}` starts it again\nwaiting: nothing\n"
+        )
+    );
+}
+
+#[test]
 fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
     let s = Server::start("");
     let quiet = reviewer_agent(
