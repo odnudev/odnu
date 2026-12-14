@@ -91,6 +91,13 @@ publishes. What they check:
   in the middle of a turn left it running and `working`, and the turn ended on the
   new server as one turn, with the file written before the restart and the one after,
   and both calls.
+- **Five more agents, against a stand-in model** (December 2026): Crush 1.0.0, Qwen
+  Code 0.30.0, pi 1.10.0, OpenCode 2.5.1 and goose 1.63.0 each reported its status in
+  an Odnu terminal. Each of two turns was recorded with the file it wrote, and undoing
+  the second left the first in place. Asked to approve a change, Crush, Qwen Code (in
+  its `default` approval mode), OpenCode and goose showed as blocked, with their own
+  words; pi doesn't ask. No real model was used, and what each turn ran is read only
+  from Claude Code's, Codex's and Gemini CLI's logs.
 - **Stop with `--kill`:** ends every process in each terminal's session, including
   `nohup` jobs (Linux and macOS), and nothing comes back.
 - **Services:** start from config, labelled and supervised.

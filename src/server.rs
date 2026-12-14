@@ -57,6 +57,7 @@ const STREAK_GAP_MS: u64 = 500;
 /// first argument (`npx @google/gemini-cli`).
 const INFERRED_AGENTS: &[&str] = &["gemini", "gemini-cli"];
 /// Coding agents by their program's name: one started where another works hears so.
+/// Past `npx` a program is its package's name, so the unscoped ones are here too.
 const AGENTS: &[&str] = &[
     "claude",
     "claude-code",
@@ -65,13 +66,33 @@ const AGENTS: &[&str] = &[
     "gemini-cli",
     "aider",
     "opencode",
+    "opencode-ai",
     "amp",
     "goose",
     "cursor-agent",
     "qwen",
+    "qwen-code",
     "crush",
     "copilot",
     "pi",
+    "pi-coding-agent",
+    // Factory Droid, Antigravity CLI, Grok Build, Kiro CLI, Mistral Vibe, MiniMax Code,
+    // Qoder CLI, Kilo Code, Kimi Code, Hermes Agent, OpenClaw and Docker Agent.
+    "droid",
+    "agy",
+    "grok",
+    "kiro-cli",
+    "vibe",
+    "mcode",
+    "qoder",
+    "qodercli",
+    "kilo",
+    "kilocode",
+    "kimi",
+    "kimi-code",
+    "hermes",
+    "openclaw",
+    "docker-agent",
 ];
 
 fn b64() -> base64::engine::GeneralPurpose {
@@ -7327,6 +7348,10 @@ mod tests {
             &["env", "OPENAI_API_KEY=x", "codex"],
             &["gemini"],
             &["aider", "--model", "x"],
+            &["droid"],
+            &["/home/me/.local/bin/kiro-cli"],
+            &["npx", "-y", "@qwen-code/qwen-code"],
+            &["agy", "--resume"],
         ] {
             assert!(is_agent(&argv(yes)), "{yes:?}");
         }
