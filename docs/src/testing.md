@@ -191,8 +191,9 @@ publishes. What they check:
   answer shows above the diff. Unit tests cover the input and its cut, reading the
   verdict, notes from a failure or an empty answer, and a command that hangs stopped
   with everything it started.
-- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`)
-  marked as the reviewer while another agent works: the first turn goes to it at
+- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`,
+  which takes its input as it comes, so a task past the 1024 bytes a macOS terminal
+  holds of a line arrives whole) marked as the reviewer while another agent works: the first turn goes to it at
   once, the next two come in while it reviews and go as one task, and it reads each
   with `odnu show` and answers each with `odnu note`. The review queue names it.
   Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn

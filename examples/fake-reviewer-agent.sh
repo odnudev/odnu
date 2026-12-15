@@ -9,6 +9,10 @@
 # FAKE_REVIEWER_TASKS=FILE keeps each task it is given there.
 # Try:  odnu run -- sh examples/fake-reviewer-agent.sh   then  odnu reviewer <its id>
 odnu=${ODNU_BIN:-odnu}
+# A task is one line, often past the 1024 bytes a macOS terminal holds of a line it
+# edits itself: past that it drops the rest, Enter too. Taken as it comes, a line of
+# any length arrives whole.
+stty -icanon min 1 time 0 2>/dev/null
 status() { # status STATE [MSG]
   msg=""
   [ -n "${2:-}" ] && msg=":msg=$(printf '%s' "$2" | base64 | tr -d '\n')"
