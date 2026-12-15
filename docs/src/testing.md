@@ -56,7 +56,8 @@ publishes. What they check:
   it.
 - **Notifications:** a terminal that starts needing you sends one notification,
   through a command in the config with it in the environment: a question, a
-  permission prompt, a finish, a program that fails, and a notice from any program.
+  permission prompt, a finish, a program that fails, and a notice from any program,
+  each titled with the terminal, its project and what it needs.
   The same report again sends nothing, nor does the same reason right after it was
   answered or with another in between, nor a finish right after typing. A wrapped
   program that fails sends one, and a wrapper whose window is closed doesn't. The
@@ -64,10 +65,12 @@ publishes. What they check:
   notifies what's new. With a display, the desktop's own tool gets the title and
   text, for the reasons the config names only. Stand-ins for notify-send, osascript
   and Windows' PowerShell come first on every test server's PATH, so no test shows
-  one on the desktop of whoever runs it. Unit tests check that a program's words
-  reach each tool as arguments or in its environment, never inside a script, that
-  each way sends them one at a time in the order things happened, however long one
-  takes, and that Windows is reached through a WSL session still open.
+  one on the desktop of whoever runs it; Windows' gets only what WSLENV lets cross,
+  as WSL does. Unit tests check that a program's words reach each tool as arguments
+  or in its environment, never inside a script, that WSLENV lets them cross to
+  Windows (a name flagged `/u` alone doesn't), that each way sends them one at a time
+  in the order things happened, however long one takes, and that Windows is reached
+  through a WSL session still open.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,

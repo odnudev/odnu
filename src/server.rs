@@ -1360,6 +1360,7 @@ impl Core {
         let moment = crate::notify::Moment {
             id: &label,
             name: &t.name,
+            project: t.project.as_ref().map(|p| p.name.as_str()),
             machine: None,
             attention: t.need(),
             last_input_ms: t.last_input_ms,

@@ -51,7 +51,9 @@ const DESKTOP_STAND_INS: &[(&str, &str)] = &[
     ),
     (
         "powershell.exe",
-        "#!/bin/sh\nprintf '%s|%s\\n' \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"${0%/*}/../desktop-notes\"\n",
+        // A variable reaches Windows as WSL passes it on: named in WSLENV, without
+        // `/u` alone, which is for Windows starting a Linux program only.
+        "#!/bin/sh\nseen() {\n  for e in $(printf '%s' \"$WSLENV\" | tr ':' ' '); do\n    [ \"${e%%/*}\" = \"$1\" ] || continue\n    f=${e#\"$1\"}\n    case $f in *w*) ;; *u*) return ;; esac\n    eval \"printf '%s' \\\"\\$$1\\\"\"\n    return\n  done\n}\nprintf '%s|%s\\n' \"$(seen ODNU_TITLE)\" \"$(seen ODNU_BODY)\" >> \"${0%/*}/../desktop-notes\"\n",
     ),
 ];
 
@@ -87,6 +89,12 @@ impl Server {
             String::from_utf8_lossy(&out.stderr)
         );
         s
+    }
+
+    /// The project a terminal started in this test's folder works in, by name: the
+    /// folder itself, which is in no repository.
+    fn project(&self) -> String {
+        self.dir.file_name().unwrap().to_string_lossy().into_owned()
     }
 
     fn cmd(&self) -> Command {
@@ -3391,6 +3399,7 @@ command = ["sh", "-c", "printf '%s|%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_KIND
 #[test]
 fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let s = Server::start(NOTES);
+    let here = s.project();
     let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
     assert_eq!(status["notify"], json!(["command"]));
     let deploy = first_field(&s.ok(&["run", "--bg", "--name", "deploy", "--", "sleep", "600"]));
@@ -3410,7 +3419,7 @@ fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     assert_eq!(
         s.settled_lines("notes", 1),
         [format!(
-            "blocked|question|{deploy}|deploy has a question|Staging is red: deploy anyway?"
+            "blocked|question|{deploy}|deploy in {here} has a question|Staging is red: deploy anyway?"
         )]
     );
 
@@ -3432,9 +3441,12 @@ fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let notes = s.settled_lines("notes", 3);
     assert_eq!(
         notes[1],
-        format!("blocked|permission|{deploy}|deploy needs your permission|Push to main?")
+        format!("blocked|permission|{deploy}|deploy in {here} needs your permission|Push to main?")
     );
-    assert_eq!(notes[2], format!("done||{deploy}|deploy is done|Deployed"));
+    assert_eq!(
+        notes[2],
+        format!("done||{deploy}|deploy in {here} is done|Deployed")
+    );
     // The prompt again: it was sent just now, whatever came between.
     report(&["blocked", "--kind", "permission", "--msg", "Push to main?"]);
     s.settled_lines("notes", 3);
@@ -3454,7 +3466,7 @@ fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let notes = s.settled_lines("notes", 4);
     assert_eq!(
         notes[3],
-        format!("exited||{build}|build stopped|exited with status 3")
+        format!("exited||{build}|build in {here} stopped|exited with status 3")
     );
     let agent = first_field(&s.ok(&[
         "run",
@@ -3469,7 +3481,7 @@ fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let notes = s.settled_lines("notes", 5);
     assert_eq!(
         notes[4],
-        format!("notice||{agent}|agent needs you|Termaxa: refused: git push --force")
+        format!("notice||{agent}|agent in {here} needs you|Termaxa: refused: git push --force")
     );
 
     // The next server takes the terminals over, the notice still needing you, and
@@ -3483,7 +3495,7 @@ fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let notes = s.settled_lines("notes", 6);
     assert_eq!(
         notes[5],
-        format!("error||{deploy}|deploy hit an error|Rollback failed")
+        format!("error||{deploy}|deploy in {here} hit an error|Rollback failed")
     );
 
     // Typed into, then finished at once: you're there.
@@ -3514,7 +3526,8 @@ fn a_wrapped_program_that_fails_is_notified_but_a_closed_wrapper_is_not() {
     assert_eq!(
         s.settled_lines("notes", 1),
         [format!(
-            "exited||{failed}|failed stopped|exited with status 2"
+            "exited||{failed}|failed in {} stopped|exited with status 2",
+            s.project()
         )]
     );
     // The window another ran in is closed, and its wrapper with it.
@@ -3576,7 +3589,10 @@ fn a_desktop_notification_goes_where_the_server_has_a_desktop() {
     ]));
     assert_eq!(
         s.settled_lines("desktop-notes", 1),
-        ["agent needs you|Termaxa: refused: rm -rf ~"]
+        [format!(
+            "agent in {} needs you|Termaxa: refused: rm -rf ~",
+            s.project()
+        )]
     );
     // Only for the reasons the config names.
     let quiet = first_field(&s.ok(&["run", "--bg", "--name", "quiet", "--", "sleep", "600"]));
@@ -3596,7 +3612,10 @@ fn a_desktop_notification_goes_where_the_server_has_a_desktop() {
         "Run it?",
     ]);
     let notes = s.settled_lines("desktop-notes", 2);
-    assert_eq!(notes[1], "quiet needs your permission|Run it?");
+    assert_eq!(
+        notes[1],
+        format!("quiet in {} needs your permission|Run it?", s.project())
+    );
     assert_eq!(attention(&s, &agent), "notice");
 }
 
@@ -7831,7 +7850,8 @@ fn a_terminal_on_another_machine_is_notified_on_this_one() {
     assert_eq!(
         s.settled_lines("notes", 1),
         [format!(
-            "blocked|permission|box:{far}|box|far on box needs your permission|Push?"
+            "blocked|permission|box:{far}|box|far in {} on box needs your permission|Push?",
+            s.project()
         )]
     );
     // This machine's own, once: not again through here.
@@ -7842,7 +7862,10 @@ fn a_terminal_on_another_machine_is_notified_on_this_one() {
     let notes = s.settled_lines("notes", 2);
     assert_eq!(
         notes[1],
-        format!("error||{near}||near hit an error|It broke")
+        format!(
+            "error||{near}||near in {} hit an error|It broke",
+            s.project()
+        )
     );
 
     // With `machines = false`, this machine's only.
