@@ -208,9 +208,12 @@ publishes. What they check:
   project takes its place while the other's stays, `--off` with an id lets one go,
   and asking about a turn in a project with none says how to get one.
   `odnu reviewer --start`, from a folder of a repository, starts one in a worktree
-  named `reviewer` and marks it, says so again when run twice, reviews the next turn,
-  and refuses outside any repository. A unit test covers the checks it may run for
-  npm, pnpm, Cargo and make projects, and Claude Code's flags. Each task names the
+  named `reviewer` and marks it, says so again when run twice, reviews the next turn
+  with a task that names what its `--allowedTools` let it run, and refuses outside
+  any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
+  make projects (a build among them, with any arguments), Claude Code's flags,
+  reading those rules back from a reviewer's command line, and the task's words for
+  them. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A

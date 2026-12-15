@@ -57,19 +57,25 @@ waiting: nothing
 - **What `--start` lets it run,** besides reading and `odnu show` and `odnu note`:
   the checks the project's files show. For `package.json`, what installs its
   packages in the copy (`npm ci` with a `package-lock.json`, else `npm install`;
-  pnpm, yarn and bun by their lock files) and its `test`, `lint`, `typecheck` and
-  `check` scripts; for `Cargo.toml`, `cargo test` and `cargo clippy`; for `go.mod`,
-  `go test ./...` and `go vet ./...`; for Python, `pytest`; and `make test` when the
-  `Makefile` has it. It says which.
+  pnpm, yarn and bun by their lock files) and its `test`, `lint`, `typecheck`,
+  `check` and `build` scripts; for `Cargo.toml`, `cargo test` and `cargo clippy`; for
+  `go.mod`, `go test` and `go vet`; for Python, `pytest`; and `make test` when the
+  `Makefile` has it. All but the install and `make test` take any arguments (one test
+  file, say). It says which.
 - **In a worktree of its own, it checks.** Started with `--worktree`, it works in a
   copy: before each task Odnu puts there the files as the task's last turn left them,
   so it can rerun the tests and the build instead of trusting what the agent says it
   ran, and the task tells it so. Allow the commands those take (`Bash(cargo test *)`
-  above). The copy is made afresh for every task: what isn't in the turn goes, but
-  ignored files (`target/`, `node_modules/`) stay, so builds stay warm, and
-  `git diff HEAD~1` there shows the change. Odnu doesn't make the copy where another
-  agent works, or over changes that aren't committed and aren't its own earlier copy;
-  the task then says the folder wasn't refreshed, and why.
+  above): the task names the ones its `--allowedTools` allow, each to run on its own,
+  the install first, and says that one refusal says nothing about the others, since
+  a reviewer that knew only that one command was refused took it that all were, and
+  ran none. The agent's files that git ignores, such as
+  `.env` files, don't come with the copy, and the task says so. The copy is made
+  afresh for every task: what isn't in the turn goes, but the reviewer's own ignored
+  files (`target/`, `node_modules/`) stay, so builds stay warm, and `git diff HEAD~1`
+  there shows the change. Odnu doesn't make the copy where another agent works, or
+  over changes that aren't committed and aren't its own earlier copy; the task then
+  says the folder wasn't refreshed, and why.
 - **It changes nothing.** Its own turns are never reviewed, and one that changes files
   gets a note from Odnu, ⚑ worth a look. In its own copy, what its checks write is
   kept instead, with a note saying so: it is no one else's work.
