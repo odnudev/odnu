@@ -182,7 +182,11 @@ publishes. What they check:
   undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
   `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
   one that writes a file gets its turn flagged and is never given that turn; marking
-  another moves the mark, and removing it lets go of what it had. Each task names the
+  another moves the mark, and removing it lets go of what it had. One whose program
+  ended, or was gone when the next server started, holds nothing up: what waited for
+  it is kept with a note saying it isn't running, and so is the next turn;
+  `odnu reviewer` says so, asking says how to start it, and started again it takes
+  the turn after. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A
