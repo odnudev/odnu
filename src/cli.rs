@@ -1728,24 +1728,25 @@ fn reviewer_checks(root: &std::path::Path) -> Vec<String> {
             ("npm", "npm install")
         };
         checks.push(install.into());
-        for script in ["test", "lint", "typecheck", "check"] {
+        // With any arguments (` *` takes none too): one test file, say.
+        for script in ["test", "lint", "typecheck", "check", "build"] {
             if scripts.iter().any(|k| k == script) {
                 checks.push(match (tool, script) {
-                    ("npm", "test") => "npm test".into(),
-                    ("npm" | "bun", _) => format!("{tool} run {script}"),
-                    _ => format!("{tool} {script}"),
+                    ("npm", "test") => "npm test *".into(),
+                    ("npm" | "bun", _) => format!("{tool} run {script} *"),
+                    _ => format!("{tool} {script} *"),
                 });
             }
         }
     }
     if has("Cargo.toml") {
-        checks.extend(["cargo test", "cargo test *", "cargo clippy *"].map(String::from));
+        checks.extend(["cargo test *", "cargo clippy *"].map(String::from));
     }
     if has("go.mod") {
-        checks.extend(["go test ./...", "go vet ./..."].map(String::from));
+        checks.extend(["go test *", "go vet *"].map(String::from));
     }
     if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
-        checks.extend(["pytest", "pytest *"].map(String::from));
+        checks.push("pytest *".into());
     }
     let make_test = std::fs::read_to_string(root.join("Makefile"))
         .is_ok_and(|t| t.lines().any(|l| l.starts_with("test:")));
@@ -2115,22 +2116,33 @@ mod tests {
         // The scripts it has, after what installs what they need.
         fs::write(
             dir.join("package.json"),
-            r#"{"scripts": {"test": "vitest run", "lint": "eslint .", "dev": "next dev"}}"#,
+            r#"{"scripts": {"test": "vitest run", "lint": "eslint .", "dev": "next dev",
+                "build": "next build"}}"#,
         )
         .unwrap();
         assert_eq!(
             reviewer_checks(&dir),
-            ["npm install", "npm test", "npm run lint"]
+            [
+                "npm install",
+                "npm test *",
+                "npm run lint *",
+                "npm run build *"
+            ]
         );
         fs::write(dir.join("package-lock.json"), "{}").unwrap();
         assert_eq!(
             reviewer_checks(&dir),
-            ["npm ci", "npm test", "npm run lint"]
+            ["npm ci", "npm test *", "npm run lint *", "npm run build *"]
         );
         fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
         assert_eq!(
             reviewer_checks(&dir),
-            ["pnpm install --frozen-lockfile", "pnpm test", "pnpm lint"]
+            [
+                "pnpm install --frozen-lockfile",
+                "pnpm test *",
+                "pnpm lint *",
+                "pnpm build *"
+            ]
         );
         for f in ["pnpm-lock.yaml", "package-lock.json", "package.json"] {
             fs::remove_file(dir.join(f)).unwrap();
@@ -2139,10 +2151,10 @@ mod tests {
         fs::write(dir.join("Makefile"), "build:\n\ttrue\ntest:\n\ttrue\n").unwrap();
         assert_eq!(
             reviewer_checks(&dir),
-            ["cargo test", "cargo test *", "cargo clippy *", "make test"]
+            ["cargo test *", "cargo clippy *", "make test"]
         );
         // Claude Code, reading, writing nothing, asking nothing, and running those.
-        let argv = reviewer_argv(&["npm test".into()]);
+        let argv = reviewer_argv(&["npm test *".into()]);
         assert_eq!(argv[0], "claude");
         assert!(
             argv.windows(2)
@@ -2153,7 +2165,7 @@ mod tests {
                 .any(|w| w == ["--disallowedTools", "Edit", "Write", "NotebookEdit"])
         );
         assert!(argv.contains(&"Bash(odnu note *)".to_string()));
-        assert_eq!(argv.last().unwrap(), "Bash(npm test)");
+        assert_eq!(argv.last().unwrap(), "Bash(npm test *)");
         let _ = fs::remove_dir_all(&dir);
     }
 }

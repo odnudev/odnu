@@ -2851,11 +2851,15 @@ fn reviewer_start_starts_one_for_the_project_here_in_a_worktree() {
     let s = Server::start("[review]\nkeep = \"auto\"\n");
     let repo = s.repo("app");
     std::fs::create_dir_all(repo.join("src")).unwrap();
+    let tasks = s.dir.join("tasks.txt");
+    // Allowed what Claude Code would be: the task says what it may run.
     let start = |dir: &Path| {
         s.cmd()
             .current_dir(dir)
             .env("ODNU_BIN", BIN)
+            .env("FAKE_REVIEWER_TASKS", &tasks)
             .args(["reviewer", "--start", "--", "sh", FAKE_REVIEWER_AGENT])
+            .args(["--allowedTools", "Bash(odnu show *)", "Bash(npm test *)"])
             .output()
             .unwrap()
     };
@@ -2900,6 +2904,14 @@ fn reviewer_start_starts_one_for_the_project_here_in_a_worktree() {
         (notes[0].is_empty()).then(|| format!("{notes:?}"))
     });
     assert_eq!(notes_of(&s, &alpha)[0][0].0, format!("reviewer {id}"));
+    let task = std::fs::read_to_string(&tasks).unwrap();
+    assert!(
+        task.contains(
+            "Besides `odnu show` and `odnu note`, you may run `npm test *` there, each as a \
+             command of its own; `*` stands for any arguments. Read-only commands run as well"
+        ),
+        "{task}"
+    );
     // Outside every repository there is nothing to start.
     let out = start(&s.dir);
     assert!(!out.status.success());

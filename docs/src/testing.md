@@ -191,8 +191,9 @@ publishes. What they check:
   answer shows above the diff. Unit tests cover the input and its cut, reading the
   verdict, notes from a failure or an empty answer, and a command that hangs stopped
   with everything it started.
-- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`)
-  marked as the reviewer while another agent works: the first turn goes to it at
+- **The reviewer agent:** a stand-in reviewer (`examples/fake-reviewer-agent.sh`,
+  which takes its input as it comes, so a task past the 1024 bytes a macOS terminal
+  holds of a line arrives whole) marked as the reviewer while another agent works: the first turn goes to it at
   once, the next two come in while it reviews and go as one task, and it reads each
   with `odnu show` and answers each with `odnu note`. The review queue names it.
   Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
@@ -208,9 +209,12 @@ publishes. What they check:
   project takes its place while the other's stays, `--off` with an id lets one go,
   and asking about a turn in a project with none says how to get one.
   `odnu reviewer --start`, from a folder of a repository, starts one in a worktree
-  named `reviewer` and marks it, says so again when run twice, reviews the next turn,
-  and refuses outside any repository. A unit test covers the checks it may run for
-  npm, pnpm, Cargo and make projects, and Claude Code's flags. Each task names the
+  named `reviewer` and marks it, says so again when run twice, reviews the next turn
+  with a task that names what its `--allowedTools` let it run, and refuses outside
+  any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
+  make projects (a build among them, with any arguments), Claude Code's flags,
+  reading those rules back from a reviewer's command line, and the task's words for
+  them. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A
