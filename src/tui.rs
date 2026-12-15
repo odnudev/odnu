@@ -79,7 +79,7 @@ const MOVES_ON: &[u8] = b"\x1b[?1003h";
 const MOVES_OFF: &[u8] = b"\x1b[?1003l\x1b[?1000h\x1b[?1002h";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · M merge · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · , rename · M merge · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · M merge · c new · q back";
 const SCROLL_KEYS: &str =
@@ -399,6 +399,8 @@ struct Ui {
     scroll: Option<Scrollback>,
     /// The last search in scrollback, and which way it went, for n and N.
     last_search: Option<(String, bool)>,
+    /// A new name being typed (Ctrl-b `,`): the terminal's id, and the name so far.
+    renaming: Option<(String, Vec<u8>)>,
     /// The mouse is ours (on by default); Ctrl-b m hands it back to the terminal.
     mouse: bool,
     /// The terminal the TUI runs in reports every move (`MOVES_ON`), for the program in
@@ -1653,6 +1655,13 @@ impl Ui {
     async fn on_keys(&mut self, bytes: &[u8], prefix: &mut bool) -> Result<Flow> {
         let mut rest = bytes;
         loop {
+            if self.renaming.is_some() {
+                match self.on_rename_keys(rest).await {
+                    Some(at) => rest = &rest[at..],
+                    None => return Ok(Flow::Continue),
+                }
+                continue;
+            }
             if self.review.is_some() {
                 return self.on_review_keys(rest, prefix).await;
             }
@@ -1758,6 +1767,13 @@ impl Ui {
                     Ok(())
                 }
                 b"x" => self.kill_or_remove().await,
+                b"," => {
+                    if let Some(t) = self.current() {
+                        self.renaming = Some((t.id.clone(), t.name.clone().into_bytes()));
+                    }
+                    // Whatever followed in this read is the name being typed.
+                    return Ok(Step::Rest(i));
+                }
                 b"M" => match self.current().cloned() {
                     Some(t) => self.merge(&t).await,
                     None => Ok(()),
@@ -1951,6 +1967,50 @@ impl Ui {
             [b] if *b >= 0x20 => text.push(*b),
             _ => {}
         }
+    }
+
+    /// Keys while a new name is typed: Enter names the terminal (an empty name gives
+    /// back the automatic one), Esc lets it go. Returns where the keys after it start,
+    /// or None when the read ended first.
+    async fn on_rename_keys(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
+            let key = next_key(bytes, &mut i);
+            let Some((id, text)) = self.renaming.as_mut() else {
+                return Some(i);
+            };
+            match key {
+                b"\r" => {
+                    let (id, name) = (id.clone(), String::from_utf8_lossy(text).trim().to_string());
+                    self.renaming = None;
+                    match self
+                        .call("terminal.rename", json!({"id": id, "name": name}))
+                        .await
+                    {
+                        Ok(info) if name.is_empty() => self.flash(format!(
+                            "{id} is {}, after what runs in it",
+                            info["name"].as_str().unwrap_or("")
+                        )),
+                        Ok(_) => {}
+                        Err(e) => self.flash(format!("{e:#}")),
+                    }
+                    return Some(i);
+                }
+                b"\x1b" | b"\x03" => {
+                    self.renaming = None;
+                    return Some(i);
+                }
+                b"\x7f" | b"\x08" => {
+                    let mut t = String::from_utf8_lossy(text).into_owned();
+                    t.pop();
+                    *text = t.into_bytes();
+                }
+                b"\x15" => text.clear(),
+                [b] if *b >= 0x20 => text.push(*b),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Look for `query` going down or up: on from the match shown, or from the edge of
@@ -3420,6 +3480,25 @@ impl Ui {
             );
             return;
         }
+        if let Some((id, text)) = &self.renaming {
+            let prompt = format!("rename {id}: {}", String::from_utf8_lossy(text));
+            buf.set_stringn(
+                area.x + 1,
+                area.y,
+                &prompt,
+                area.width.saturating_sub(1) as usize,
+                Style::default(),
+            );
+            let w = prompt.chars().count() as u16 + 1;
+            buf.set_stringn(
+                area.x + w,
+                area.y,
+                " Enter names it · empty: named after what runs in it · Esc lets go",
+                area.width.saturating_sub(w) as usize,
+                style,
+            );
+            return;
+        }
         let text = match &self.flash {
             Some((m, at, ttl)) if at.elapsed() < *ttl => {
                 buf.set_stringn(area.x + 1, area.y, m, area.width.saturating_sub(1) as usize, Style::default().fg(Color::Yellow));
@@ -3448,7 +3527,7 @@ impl Ui {
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
                 let review = if waiting > 0 { format!("v review ({waiting})") } else { "v review".into() };
-                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · x kill · r restart · s sidebar · d detach")
+                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · x kill · r restart · , rename · s sidebar · d detach")
             }
             _ => match self.current() {
                 Some(t) if t.reviewer => format!("{} {} · the reviewer: Odnu types its tasks in · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
@@ -3601,6 +3680,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         height,
         scroll: None,
         last_search: None,
+        renaming: None,
         mouse: true,
         moves: false,
         pending: Vec::new(),

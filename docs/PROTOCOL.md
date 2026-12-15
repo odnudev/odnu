@@ -35,7 +35,10 @@ what is described here; there is no private client channel.
 | 4 | server stopping |
 | 5 | merge refused (`terminal.merge`): a turn is open, there is nothing to merge, or it doesn't merge cleanly |
 
-Terminals are addressed by id (`t3`) or by name.
+Terminals are addressed by id (`t3`) or by name. A name given (`run`'s `name`,
+`terminal.rename`) stays; any other is made from what runs in front in the terminal
+and follows it, as tmux names its windows (`bash`, then `claude` while Claude Code
+runs in that shell), so an id is what scripts should keep.
 
 ## Methods
 
@@ -69,7 +72,7 @@ Terminals are addressed by id (`t3`) or by name.
 | `terminal.restart` | `id` | TerminalInfo |
 | `terminal.rm` | `id`, `force?` | TerminalInfo (the last one); with a worktree, its `removed` and `kept` (below) |
 | `terminal.merge` | `id`, `message?` | `id, branch, into, commit, files, committed, message` (below) |
-| `terminal.rename` | `id`, `name` | TerminalInfo |
+| `terminal.rename` | `id`, `name` (empty: the automatic name again) | TerminalInfo |
 | `terminal.label` | `id`, `set?`, `unset?` | TerminalInfo |
 
 Notes:

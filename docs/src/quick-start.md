@@ -21,6 +21,7 @@ In the TUI, press **Ctrl-b** then:
 | `[` or `PgUp` | read the scrollback (below) |
 | `x` | end the program (again to remove it) |
 | `r` | restart |
+| `,` | rename it (below) |
 | `M` | merge its worktree into your branch, as `odnu merge` does ([worktrees](worktrees.md)) |
 | `s` | toggle the sidebar |
 | `m` | mouse on or off |
@@ -37,6 +38,13 @@ a notice, once it has been up for a few seconds. The [reviewer agent](reviewer-a
 When there are more terminals than fit, the sidebar says how many more are above
 and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
 by itself to show the terminal you switch to.
+
+**Names.** A terminal you didn't name is named after what runs in front in it, as
+tmux names its windows: a new shell is `bash`, then `claude` while Claude Code runs in
+it, then `bash` again, and one running a dev server is `npm`. A second at once is
+`claude-2`. A name you give (Ctrl-b `,`, `odnu rename`, `odnu run --name`) stays, and
+an empty one gives back the automatic name. Commands take a name or an id (`t6`), and
+ids never change.
 
 **The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
 in four columns by what it needs from you: **Needs you** (a question, an error, a

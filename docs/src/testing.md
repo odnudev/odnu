@@ -109,6 +109,13 @@ publishes. What they check:
   get JSON-RPC errors.
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
   Ctrl-b c, and exits cleanly on Ctrl-b d.
+- **Names:** two shells no one named are `bash` and `bash-2`; one running `sleep` is
+  `sleep` until Ctrl-c, then `bash-2` again. A name given with `odnu rename` stays
+  while `sleep` runs and through a new server, an empty one gives the automatic name
+  back, and one that reads as an id is refused. In the TUI, Ctrl-b `,` offers the
+  name to change, Enter names it, Esc lets a new one go, and an empty one is
+  automatic again. Unit tests cover the name a program gives (past `node`, a login
+  shell's `-`, npm's rewritten title) and which saved names were made by Odnu.
 - **The board:** `odnu board` shows an agent asking a question under Needs you
   with its question, one with a finished turn under To review with "2 files" and its
   prompt, and a shell under Idle. Enter opens the selected terminal, Ctrl-b `b`

@@ -127,7 +127,10 @@ pub const METHODS: &[(&str, &str)] = &[
         "terminal.merge",
         "Squash a terminal's worktree branch into the branch of the checkout it came from, as one commit (message).",
     ),
-    ("terminal.rename", "Give a terminal a new name."),
+    (
+        "terminal.rename",
+        "Give a terminal a name that stays, or an empty one for its automatic name.",
+    ),
     ("terminal.label", "Set or remove labels."),
     (
         "wrap.open",
