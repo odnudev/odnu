@@ -141,9 +141,7 @@ pub enum Cmd {
     /// The machines in the config ([[machine]]), and whether each answers.
     Machines,
     /// One terminal's facts as JSON.
-    Get {
-        id: String,
-    },
+    Get { id: String },
     /// Print the screen, plus --lines of scrollback.
     Read {
         id: String,
@@ -165,10 +163,7 @@ pub enum Cmd {
         timeout: Option<f64>,
     },
     /// Press named keys: enter esc tab up down left right ctrl-c ...
-    Keys {
-        id: String,
-        keys: Vec<String>,
-    },
+    Keys { id: String, keys: Vec<String> },
     /// Wait until settled (status not working, or quiet), attention, or exit.
     Wait {
         id: String,
@@ -183,17 +178,11 @@ pub enum Cmd {
         json: bool,
     },
     /// Attach full-screen (Ctrl-b d detaches).
-    Attach {
-        id: String,
-    },
+    Attach { id: String },
     /// End a terminal's program and its whole session.
-    Kill {
-        id: String,
-    },
+    Kill { id: String },
     /// Kill if running, then start the same command again.
-    Restart {
-        id: String,
-    },
+    Restart { id: String },
     /// Forget a finished terminal. Its worktree and branch go too, once merged.
     Rm {
         id: String,
@@ -209,18 +198,12 @@ pub enum Cmd {
         message: Option<String>,
     },
     /// Mark as looked at (clears notice/done/error/bell attention).
-    Ack {
-        id: String,
-    },
-    Rename {
-        id: String,
-        name: String,
-    },
+    Ack { id: String },
+    /// Name a terminal; the name stays. An empty name ("") gives back its automatic
+    /// one: a shell's after what runs in it, any other's its program's.
+    Rename { id: String, name: String },
     /// Set labels (key=value) or remove them (key=).
-    Label {
-        id: String,
-        pairs: Vec<String>,
-    },
+    Label { id: String, pairs: Vec<String> },
     /// Report status for a terminal from outside it (hooks, gates, CI).
     Status {
         id: String,
@@ -349,10 +332,7 @@ pub enum Cmd {
     },
     /// Show a turn as a review reads it: what the agent was asked, what it ran, how it
     /// ended, and its diff (default: the latest finished turn).
-    Show {
-        id: String,
-        turn: Option<u32>,
-    },
+    Show { id: String, turn: Option<u32> },
     /// Mark the agent in a terminal as the reviewer: every other agent's turn that
     /// changes files goes to it as a task, and it answers with notes. Without an id,
     /// show the reviewer and its queue.

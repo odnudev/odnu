@@ -750,6 +750,11 @@ struct Term {
     /// The reviewer's worktree holds the copy Odnu made for its latest task: what
     /// changes there is no one else's work. Not saved.
     copied: bool,
+    /// Its name was chosen (`--name`, `odnu rename`, Ctrl-b `,`), so it stays.
+    /// Otherwise it follows what runs in front in it ([`rename_automatically`]).
+    named: bool,
+    /// What its automatic name was last made from: a change makes a new one.
+    auto_base: String,
 }
 
 impl Term {
@@ -827,6 +832,8 @@ impl Term {
             worktree: None,
             checkout: None,
             copied: false,
+            named: false,
+            auto_base: String::new(),
         }
     }
 
@@ -841,7 +848,7 @@ impl Term {
             "id": self.id, "name": self.name, "labels": self.labels, "parent": self.parent,
             "restart": self.restart.as_str(), "ledger": self.ledger_on,
             "infer_turns": self.infer_turns, "session": self.session,
-            "created_ms": self.created_ms,
+            "created_ms": self.created_ms, "named": self.named,
         })
     }
 
@@ -1165,6 +1172,8 @@ pub struct Core {
     notifier: Option<crate::notify::Notifier>,
     /// When this machine's terminals get one.
     notify_rules: crate::notify::Rules,
+    /// When the terminals no one named last looked at what runs in them.
+    names_ms: u64,
 }
 
 /// A name for this server process alone, unlike any other's: from the random keys the
@@ -1362,6 +1371,11 @@ impl Core {
     }
 
     fn unique_name(&self, base: &str) -> String {
+        self.unique_name_except(base, None)
+    }
+
+    /// The same for terminal `except`, whose own name doesn't count as taken.
+    fn unique_name_except(&self, base: &str, except: Option<u64>) -> String {
         let base: String = base.chars().filter(|c| !c.is_control()).take(40).collect();
         let base = if base.is_empty() {
             "term".to_string()
@@ -1369,7 +1383,11 @@ impl Core {
             base
         };
         // Restored terminals don't take names: a new `claude` is still `claude`.
-        let taken = |n: &str| self.terms.values().any(|t| t.name == n && !t.restored);
+        let taken = |n: &str| {
+            self.terms
+                .values()
+                .any(|t| t.name == n && !t.restored && Some(t.id) != except)
+        };
         if !taken(&base) {
             return base;
         }
@@ -2401,11 +2419,28 @@ async fn dispatch(
         "terminal.rename" => params::<RenameParams>(p).and_then(|q| {
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
-            if q.name.trim().is_empty() || q.name.starts_with('t') && q.name[1..].parse::<u64>().is_ok() {
-                return Err((code::PARAMS, "names must be non-empty and not look like an id".into()));
+            let asked = q.name.trim();
+            if looks_like_id(asked) {
+                return Err((code::PARAMS, "names must not look like an id".into()));
             }
-            let name = core.unique_name(q.name.trim());
-            core.terms.get_mut(&id).unwrap().name = name;
+            // A name stays; no name gives back the automatic one: a shell's after what
+            // runs in it, any other's its program's.
+            let (name, named, base) = if asked.is_empty() {
+                let t = &core.terms[&id];
+                let base = t
+                    .pty
+                    .as_deref()
+                    .filter(|_| is_shell(&t.spec.argv))
+                    .and_then(foreground_name)
+                    .unwrap_or_else(|| base_name(None, &t.spec.argv));
+                (core.unique_name_except(&base, Some(id)), false, base)
+            } else {
+                (core.unique_name_except(asked, Some(id)), true, String::new())
+            };
+            let t = core.terms.get_mut(&id).unwrap();
+            t.name = name;
+            t.named = named;
+            t.auto_base = base;
             core.emit(id, "updated", vec!["name"]);
             core.save_layout();
             Ok(json!(core.terms[&id].info()))
@@ -2695,6 +2730,101 @@ fn base_name(name: Option<&str>, argv: &[String]) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "term".into())
     })
+}
+
+fn looks_like_id(s: &str) -> bool {
+    s.strip_prefix('t')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A terminal's automatic name for what `argv` runs: the program past a launcher
+/// ([`program_name`]), without a login shell's `-`, and only its first word, as a
+/// program that rewrote its title keeps it there (npm's `npm run dev` is `npm`).
+fn name_of(argv: &[String]) -> Option<String> {
+    let first: String = program_name(argv)?
+        .trim_start_matches('-')
+        .split_whitespace()
+        .next()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect();
+    (!first.is_empty() && !looks_like_id(&first)).then_some(first)
+}
+
+/// What runs in front in a terminal, named by [`name_of`]: the leader of its foreground
+/// process group, as tmux names its windows. `claude` while Claude Code runs in a
+/// shell, `npm` for a dev server, the shell at its prompt; none when it can't be read.
+fn foreground_name(pty: &OwnedFd) -> Option<String> {
+    // SAFETY: tcgetpgrp only reads, from a descriptor the terminal keeps open.
+    let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+    if group <= 0 {
+        return None;
+    }
+    name_of(&crate::agentlog::proc_argv(group as u32)?)
+}
+
+/// Whether `argv` starts a shell to type into (`bash`, `zsh -l`), not a program or a
+/// script: only such a terminal is named after what runs in it, as a program started
+/// in a terminal of its own, a script's included, keeps its name.
+fn is_shell(argv: &[String]) -> bool {
+    const SHELLS: [&str; 16] = [
+        "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "oksh", "yash", "tcsh", "csh",
+        "nu", "elvish", "xonsh", "pwsh",
+    ];
+    let Some((first, rest)) = argv.split_first() else {
+        return false;
+    };
+    let name = Path::new(first.trim_start_matches('-'))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    SHELLS.contains(&name.as_str()) && rest.iter().all(|a| a.starts_with('-'))
+}
+
+/// Whether a saved name is one Odnu made from the terminal's program (`bash`,
+/// `bash-3`) rather than one chosen for it: such a terminal follows what runs in it.
+/// For layouts written before names were marked chosen.
+fn looks_automatic(name: &str, argv: &[String]) -> bool {
+    let base = base_name(None, argv);
+    name == base
+        || name
+            .strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// How often the terminals no one named look at what runs in them.
+const NAMES_EVERY_MS: u64 = 1_000;
+
+/// Each running shell no one named ([`is_shell`]) takes the name of what runs in front
+/// in it ([`foreground_name`]) when that changes: `bash`, then `claude` while Claude
+/// Code runs in it, then `bash` again. Names stay unique; a wrapped terminal, whose
+/// program runs elsewhere, keeps its own.
+fn rename_automatically(core: &mut Core) {
+    let seen: Vec<(u64, String)> = core
+        .terms
+        .values()
+        .filter(|t| !t.named && is_shell(&t.spec.argv) && matches!(t.life, Life::Running { .. }))
+        .filter_map(|t| {
+            let base = foreground_name(t.pty.as_deref()?)?;
+            (base != t.auto_base).then_some((t.id, base))
+        })
+        .collect();
+    let mut renamed = false;
+    for (id, base) in seen {
+        let name = core.unique_name_except(&base, Some(id));
+        let t = core.terms.get_mut(&id).unwrap();
+        t.auto_base = base;
+        if t.name != name {
+            t.name = name;
+            core.emit(id, "updated", vec!["name"]);
+            renamed = true;
+        }
+    }
+    if renamed {
+        core.save_layout();
+    }
 }
 
 /// Forget a terminal, ending its program first with `force`. Its worktree goes too, with
@@ -3153,6 +3283,11 @@ fn start(
         q.ledger.unwrap_or(true),
     );
     t.infer_turns = infer_turns;
+    // A name asked for stays; any other follows what runs in it.
+    t.named = q.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    if !t.named {
+        t.auto_base = base_name(None, &t.spec.argv);
+    }
     t.worktree = made.as_ref().map(|m| WorktreeInfo {
         path: m.root.display().to_string(),
         branch: m.branch.clone(),
@@ -3330,6 +3465,7 @@ async fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     let tx = wrap_input(conn, t.label())?;
     t.session = Some(session_key(&t, core.started_ms));
     t.wrapped = true;
+    t.named = q.name.is_some();
     t.infer_turns = infer_turns;
     t.input = Some(tx);
     t.generation = 1;
@@ -6153,6 +6289,9 @@ struct Placed {
     reviewer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree: Option<WorktreeInfo>,
+    /// Its name was chosen; absent in layouts from before names followed programs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    named: Option<bool>,
 }
 
 /// What a terminal takes to the next server besides its program: its screen, status
@@ -6291,6 +6430,7 @@ impl Core {
                     env: (saved_env && !t.wrapped).then(|| t.spec.env.clone()),
                     reviewer: t.reviewer,
                     worktree: t.worktree.clone(),
+                    named: Some(t.named),
                 }
             })
             .collect();
@@ -6395,6 +6535,12 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         );
         t.infer_turns = p.infer_turns;
         t.reviewer = p.reviewer;
+        t.named = p
+            .named
+            .unwrap_or_else(|| !looks_automatic(&p.name, &p.argv));
+        if !t.named {
+            t.auto_base = base_name(None, &p.argv);
+        }
         t.worktree = p.worktree.clone();
         t.checkout = p.worktree.as_ref().map(|w| PathBuf::from(&w.path));
         t.session = p.session.clone();
@@ -6466,6 +6612,12 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         );
         t.infer_turns = m["infer_turns"].as_bool().unwrap_or(false);
         t.session = m["session"].as_str().map(String::from);
+        t.named = m["named"]
+            .as_bool()
+            .unwrap_or_else(|| !looks_automatic(&base, &held.spec.argv));
+        if !t.named {
+            t.auto_base = base_name(None, &held.spec.argv);
+        }
         t.holder = Some(path.clone());
         t.life = Life::Running { pid: held.pid };
         core.next_id = core.next_id.max(id + 1);
@@ -6746,6 +6898,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
         notifier: None,
         notify_rules: crate::notify::Rules::default(),
+        names_ms: 0,
     }));
     {
         let shared = shared.clone();
@@ -6844,6 +6997,11 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
                 .collect();
             for id in gone {
                 core.hang_up(id);
+            }
+            // A terminal no one named is named after what runs in front in it.
+            if now.saturating_sub(core.names_ms) >= NAMES_EVERY_MS {
+                core.names_ms = now;
+                rename_automatically(&mut core);
             }
             // A reviewer agent that isn't running holds nothing up.
             if let Some(r) = core.reviewer_id()
@@ -6976,8 +7134,8 @@ mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, Review, Saved, Spec, Term, Turn,
         TurnRecord, WorktreeInfo, capture_input, clean_input, credit, infers_by_default, is_agent,
-        listed_runs, merge_message, merged, own_output, owner, quiet_close, review_task_text,
-        reviews_from, save_due, typed,
+        is_shell, listed_runs, looks_automatic, looks_like_id, merge_message, merged, name_of,
+        own_output, owner, quiet_close, review_task_text, reviews_from, save_due, typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -6997,6 +7155,55 @@ mod tests {
             at_ms: 0,
         }));
         assert!(!reviews_from(&Life::Stopped));
+    }
+
+    #[test]
+    fn a_terminal_is_named_after_the_program_in_front_in_it() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let name = |a: &[&str]| name_of(&argv(a));
+        assert_eq!(name(&["claude", "--resume"]).as_deref(), Some("claude"));
+        assert_eq!(
+            name(&["/usr/bin/node", "/home/me/.npm/bin/gemini"]).as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(
+            name(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"]).as_deref(),
+            Some("codex")
+        );
+        // A login shell, and a program that rewrote its title, as npm does.
+        assert_eq!(name(&["-bash"]).as_deref(), Some("bash"));
+        assert_eq!(name(&["npm run dev"]).as_deref(), Some("npm"));
+        // Nothing to name it by, or a name that would read as an id.
+        assert_eq!(name(&[]), None);
+        assert_eq!(name(&["t3"]), None);
+    }
+
+    #[test]
+    fn only_a_shell_to_type_into_follows_what_runs_in_it() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_shell(&argv(&["bash"])));
+        assert!(is_shell(&argv(&["/bin/zsh", "-l"])));
+        assert!(is_shell(&argv(&["-bash"])));
+        assert!(is_shell(&argv(&["bash", "--norc", "--noprofile", "-i"])));
+        // A script, a command line, or another program keeps its name.
+        assert!(!is_shell(&argv(&["sh", "/home/me/bin/claude"])));
+        assert!(!is_shell(&argv(&["bash", "-c", "sleep 60"])));
+        assert!(!is_shell(&argv(&["claude"])));
+        assert!(!is_shell(&argv(&[])));
+    }
+
+    #[test]
+    fn a_saved_name_made_from_the_program_follows_it_and_a_chosen_one_stays() {
+        let bash = vec!["/bin/bash".to_string()];
+        assert!(looks_automatic("bash", &bash));
+        assert!(looks_automatic("bash-3", &bash));
+        assert!(!looks_automatic("bash-x", &bash));
+        assert!(!looks_automatic("worker", &bash));
+        let try_ = ["sh", "-c", "sleep 60"].map(String::from);
+        assert!(!looks_automatic("try", &try_));
+        assert!(looks_like_id("t12"));
+        assert!(!looks_like_id("t"));
+        assert!(!looks_like_id("try"));
     }
 
     #[test]

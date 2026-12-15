@@ -683,6 +683,104 @@ fn the_tui_is_just_another_client() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+#[test]
+fn a_terminal_no_one_named_is_named_after_what_runs_in_it() {
+    let s = Server::start("");
+    let shell =
+        || first_field(&s.ok(&["run", "--bg", "--", "bash", "--norc", "--noprofile", "-i"]));
+    let name = |id: &str| s.get(id)["name"].as_str().unwrap_or("").to_string();
+    let named = |id: &str, want: &str| {
+        s.eventually(
+            &format!("{id} named {want}"),
+            Duration::from_secs(6),
+            || {
+                let n = name(id);
+                (n != want).then_some(n)
+            },
+        )
+    };
+    let a = shell();
+    let b = shell();
+    named(&a, "bash");
+    named(&b, "bash-2");
+    // What runs in front names it, and names stay unique.
+    s.ok(&["send", &b, "sleep 30"]);
+    named(&b, "sleep");
+    s.ok(&["keys", &b, "ctrl-c"]);
+    named(&b, "bash-2");
+    // A program started on its own keeps its name, though a shell runs the script.
+    let script = s.dir.join("serve");
+    std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let serve = first_field(&s.ok(&["run", "--bg", "--", script.to_str().unwrap()]));
+    // A name given stays, whatever runs, and through a new server.
+    s.ok(&["rename", &a, "dev server"]);
+    s.ok(&["send", &a, "sleep 30"]);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(name(&a), "dev server");
+    assert_eq!(name(&serve), "serve");
+    s.ok(&["server", "stop"]);
+    s.ok(&["server", "start"]);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(name(&a), "dev server");
+    assert_eq!(name(&b), "bash-2");
+    // An empty name gives back the automatic one.
+    s.ok(&["rename", &a, ""]);
+    named(&a, "sleep");
+    let out = s.cli(&["rename", &a, "t9"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("names must not look like an id"));
+}
+
+#[test]
+fn the_tui_renames_a_terminal_and_gives_back_its_automatic_name() {
+    let s = Server::start("");
+    let inner_name = |id: &str| -> String {
+        let info: Value = serde_json::from_str(&s.ok(&["--session", "inner", "get", id])).unwrap();
+        info["name"].as_str().unwrap_or("").to_string()
+    };
+    let id = first_field(&s.ok(&["--session", "inner", "run", "--bg", "--", "sleep", "60"]));
+    let tui = tui_on_inner(&s);
+    s.eventually("sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("sleep")).then_some(text)
+    });
+    // Ctrl-b , offers the name to change; Ctrl-u clears it, Enter names it.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", ","]);
+    s.eventually("the prompt", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains(&format!("rename {id}: sleep"))).then_some(text)
+    });
+    s.ok(&["keys", &tui, "ctrl-u"]);
+    s.ok(&["send", &tui, "dev server"]);
+    s.eventually("renamed", Duration::from_secs(5), || {
+        let n = inner_name(&id);
+        (n != "dev server").then_some(n)
+    });
+    s.eventually("the sidebar says so", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("dev server")).then_some(text)
+    });
+    // Esc lets a new name go.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", ","]);
+    s.ok(&["send", &tui, "--no-enter", "x"]);
+    s.ok(&["keys", &tui, "esc"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(inner_name(&id), "dev server");
+    // An empty name: named after what runs in it again.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", ","]);
+    s.ok(&["keys", &tui, "ctrl-u"]);
+    s.ok(&["send", &tui, "--no-enter", "\r"]);
+    s.eventually("automatic again", Duration::from_secs(5), || {
+        let n = inner_name(&id);
+        (n != "sleep").then_some(n)
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// The TUI (with its sidebar) in a 24x100 terminal of the outer session, showing the
 /// inner session. The pane starts at column 32, row 2; the sidebar takes columns 1-30.
 fn tui_on_inner(s: &Server) -> String {
