@@ -1,9 +1,20 @@
 # A reviewer agent
 
-One agent can review the work of all the others: one model can check another's, and
-it keeps what it learns about the code from one review to the next. Start it in an
-Odnu terminal, in a worktree of its own beside the repository the other agents work
-in, and mark it:
+One agent can review the work of all the others in a project: one model can check
+another's, and it keeps what it learns about the code from one review to the next.
+Each project (the git repository its agents work in) has its own, since it checks in
+a copy of that project and runs that project's checks. In the project, run:
+
+```sh
+odnu reviewer --start
+```
+
+That starts Claude Code in an Odnu terminal named `reviewer`, in a worktree of its own
+beside the repository, made to read and to run the project's own checks only (below),
+and marks it as the project's reviewer. Claude Code asks a question or two the first
+time: answer them in its terminal, and from then on it takes turns. Run again, it says
+which one reviews the project already. A program after `--` runs instead of Claude
+Code (`odnu reviewer --start -- codex ...`). By hand, the same is:
 
 ```sh
 odnu run --bg --name reviewer --cwd ~/code/app --worktree -- claude \
@@ -14,19 +25,24 @@ odnu attach reviewer      # once: past Claude Code's first questions, then Ctrl-
 odnu reviewer reviewer
 ```
 
-From then on, each turn of another agent that changes files waits for it. When it is
-free, Odnu types in the next task: one line that names the turn, says to read it with
-`odnu show ID TURN` (what the agent was asked, what it ran and what it changed) and to
-answer with `odnu note ID TURN --verdict ...`. Turns of one agent that wait together
-go as one task, up to five. `odnu ask` and `a` go to the reviewer too, ahead of the
-rest, and the review command's `every_turn` waits while one is marked.
+From then on, each turn of another agent in the project that changes files waits for
+it. When it is free, Odnu types in the next task: one line that names the turn, says
+to read it with `odnu show ID TURN` (what the agent was asked, what it ran and what it
+changed) and to answer with `odnu note ID TURN --verdict ...`. Turns of one agent
+that wait together go as one task, up to five. `odnu ask` and `a` go to the turn's
+project's reviewer too, ahead of the rest, and the review command's `every_turn`
+waits in a project that has one. A turn in a project with no reviewer gets none.
 
 ```console
 $ odnu reviewer
-reviewer: reviewer t3
+reviewer: reviewer t3 (app)
 reviewing: t1 turns 4, 5
 waiting: t2 turn 1
+reviewer: reviewer-2 t9 (api)
+waiting: nothing
 ```
+
+(With one reviewer, its line names no project.)
 
 - **Free means:** running, no turn open, settled (idle, done or error), and nothing
   typed into it for 2 s, so a task never lands in the middle of yours.
@@ -38,6 +54,13 @@ waiting: t2 turn 1
 - **Its answer is a note.** A note from its terminal on a turn it was given takes that
   turn off its hands. A turn it ends without one gets a note from Odnu saying there
   was no review, and so does a task it hasn't started on after a minute.
+- **What `--start` lets it run,** besides reading and `odnu show` and `odnu note`:
+  the checks the project's files show. For `package.json`, what installs its
+  packages in the copy (`npm ci` with a `package-lock.json`, else `npm install`;
+  pnpm, yarn and bun by their lock files) and its `test`, `lint`, `typecheck` and
+  `check` scripts; for `Cargo.toml`, `cargo test` and `cargo clippy`; for `go.mod`,
+  `go test ./...` and `go vet ./...`; for Python, `pytest`; and `make test` when the
+  `Makefile` has it. It says which.
 - **In a worktree of its own, it checks.** Started with `--worktree`, it works in a
   copy: before each task Odnu puts there the files as the task's last turn left them,
   so it can rerun the tests and the build instead of trusting what the agent says it
@@ -72,10 +95,13 @@ waiting: t2 turn 1
   the review queue, and so do the turns after it ([Nothing waits on
   you](review.md#nothing-waits-on-you)). With `keep = "you"` under `[review]`, every
   turn waits for you.
+- **One per project.** Marking another in the same project moves the mark, and what
+  the first had in hand goes to the new one; one in another project stays.
 - **It stays the reviewer** through `odnu server stop`, as long as it runs, and its
   work stays with it: the task in its hands, which its answer still takes off them,
   and the turns waiting for it come back with the next server, even after a crash.
-  `odnu reviewer --off` ends that, and so does removing its terminal.
+  `odnu reviewer ID --off` ends that for one, `odnu reviewer --off` for all, and so
+  does removing its terminal: what waited for it is kept as far as it can be.
 - **One that isn't running holds nothing up.** Once its program has ended (Ctrl-b x,
   say, or a crash with no restart) or was gone when the server started (the machine
   restarted), it stays marked but takes nothing. What waited for it, and every turn

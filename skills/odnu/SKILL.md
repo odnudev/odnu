@@ -75,7 +75,8 @@ odnu rewind "$ODNU_TERMINAL_ID" 2              # undo turn 2 and every later tur
   words, they come from stdin.
 - `odnu ask ID TURN --wait` asks the review command in the user's config for a second
   opinion, and prints its note.
-- `odnu reviewer` shows whether a terminal reviews every agent's turns, and its queue.
+- `odnu reviewer` shows which terminals review each project's turns, and their
+  queues; `odnu reviewer --start`, in a project, starts one there.
 - `odnu keep ID TURN` marks a turn reviewed and kept. Keeping is the user's call: do it
   when asked.
 

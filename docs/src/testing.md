@@ -203,7 +203,14 @@ publishes. What they check:
   ended, or was gone when the next server started, holds nothing up: what waited for
   it is kept with a note saying it isn't running, and so is the next turn;
   `odnu reviewer` says so, asking says how to start it, and started again it takes
-  the turn after. Each task names the
+  the turn after. Each project has its own: two reviewers take their own projects'
+  turns, a project with none keeps its turns unreviewed, a second marked in one
+  project takes its place while the other's stays, `--off` with an id lets one go,
+  and asking about a turn in a project with none says how to get one.
+  `odnu reviewer --start`, from a folder of a repository, starts one in a worktree
+  named `reviewer` and marks it, says so again when run twice, reviews the next turn,
+  and refuses outside any repository. A unit test covers the checks it may run for
+  npm, pnpm, Cargo and make projects, and Claude Code's flags. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A
