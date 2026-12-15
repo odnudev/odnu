@@ -895,7 +895,7 @@ fn session_pids(_: u32) -> Vec<u32> {
 }
 
 /// A process's arguments.
-fn proc_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn proc_argv(pid: u32) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;

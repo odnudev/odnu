@@ -17,8 +17,8 @@ The commands here are Odnu 0.22.0's. `odnu --version` says which you have, and
 
 Every Odnu terminal sets `ODNU_TERMINAL_ID` (its id, such as `t3`) and `ODNU_SOCKET`.
 If `ODNU_TERMINAL_ID` is set, you're running in Odnu and your turns are being recorded.
-Every command that takes an `ID` accepts a terminal's id or its name. A name no one
-gave follows what runs in the terminal (`bash`, then `claude`), so keep ids.
+Every command that takes an `ID` accepts a terminal's id or its name. A shell's name,
+when no one gave one, follows what runs in it (`bash`, then `claude`), so keep ids.
 
 `odnu ls` lists the terminals:
 

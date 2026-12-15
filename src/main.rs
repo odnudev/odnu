@@ -200,7 +200,7 @@ pub enum Cmd {
     /// Mark as looked at (clears notice/done/error/bell attention).
     Ack { id: String },
     /// Name a terminal; the name stays. An empty name ("") gives back its automatic
-    /// one, after what runs in it.
+    /// one: a shell's after what runs in it, any other's its program's.
     Rename { id: String, name: String },
     /// Set labels (key=value) or remove them (key=).
     Label { id: String, pairs: Vec<String> },

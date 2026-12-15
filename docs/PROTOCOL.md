@@ -36,9 +36,10 @@ what is described here; there is no private client channel.
 | 5 | merge refused (`terminal.merge`): a turn is open, there is nothing to merge, or it doesn't merge cleanly |
 
 Terminals are addressed by id (`t3`) or by name. A name given (`run`'s `name`,
-`terminal.rename`) stays; any other is made from what runs in front in the terminal
+`terminal.rename`) stays. A shell's other name is made from what runs in front in it
 and follows it, as tmux names its windows (`bash`, then `claude` while Claude Code
-runs in that shell), so an id is what scripts should keep.
+runs in that shell); any other terminal's is its program's. So an id is what scripts
+should keep.
 
 ## Methods
 

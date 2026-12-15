@@ -39,9 +39,10 @@ When there are more terminals than fit, the sidebar says how many more are above
 and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
 by itself to show the terminal you switch to.
 
-**Names.** A terminal you didn't name is named after what runs in front in it, as
-tmux names its windows: a new shell is `bash`, then `claude` while Claude Code runs in
-it, then `bash` again, and one running a dev server is `npm`. A second at once is
+**Names.** A shell you didn't name is named after what runs in front in it, as tmux
+names its windows: a new shell is `bash`, then `claude` while Claude Code runs in it,
+then `bash` again, and `npm` while it runs a dev server. A program started in a
+terminal of its own (`odnu run -- claude`) keeps its name. A second at once is
 `claude-2`. A name you give (Ctrl-b `,`, `odnu rename`, `odnu run --name`) stays, and
 an empty one gives back the automatic name. Commands take a name or an id (`t6`), and
 ids never change.

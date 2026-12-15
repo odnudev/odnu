@@ -708,11 +708,17 @@ fn a_terminal_no_one_named_is_named_after_what_runs_in_it() {
     named(&b, "sleep");
     s.ok(&["keys", &b, "ctrl-c"]);
     named(&b, "bash-2");
+    // A program started on its own keeps its name, though a shell runs the script.
+    let script = s.dir.join("serve");
+    std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let serve = first_field(&s.ok(&["run", "--bg", "--", script.to_str().unwrap()]));
     // A name given stays, whatever runs, and through a new server.
     s.ok(&["rename", &a, "dev server"]);
     s.ok(&["send", &a, "sleep 30"]);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(name(&a), "dev server");
+    assert_eq!(name(&serve), "serve");
     s.ok(&["server", "stop"]);
     s.ok(&["server", "start"]);
     std::thread::sleep(Duration::from_millis(2500));

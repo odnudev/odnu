@@ -2423,12 +2423,14 @@ async fn dispatch(
             if looks_like_id(asked) {
                 return Err((code::PARAMS, "names must not look like an id".into()));
             }
-            // A name stays; no name gives back the automatic one, after what runs there.
+            // A name stays; no name gives back the automatic one: a shell's after what
+            // runs in it, any other's its program's.
             let (name, named, base) = if asked.is_empty() {
                 let t = &core.terms[&id];
                 let base = t
                     .pty
                     .as_deref()
+                    .filter(|_| is_shell(&t.spec.argv))
                     .and_then(foreground_name)
                     .unwrap_or_else(|| base_name(None, &t.spec.argv));
                 (core.unique_name_except(&base, Some(id)), false, base)
@@ -2759,13 +2761,25 @@ fn foreground_name(pty: &OwnedFd) -> Option<String> {
     if group <= 0 {
         return None;
     }
-    let raw = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
-    let argv: Vec<String> = raw
-        .split(|b| *b == 0)
-        .filter(|a| !a.is_empty())
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    name_of(&argv)
+    name_of(&crate::agentlog::proc_argv(group as u32)?)
+}
+
+/// Whether `argv` starts a shell to type into (`bash`, `zsh -l`), not a program or a
+/// script: only such a terminal is named after what runs in it, as a program started
+/// in a terminal of its own, a script's included, keeps its name.
+fn is_shell(argv: &[String]) -> bool {
+    const SHELLS: [&str; 16] = [
+        "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "oksh", "yash", "tcsh", "csh",
+        "nu", "elvish", "xonsh", "pwsh",
+    ];
+    let Some((first, rest)) = argv.split_first() else {
+        return false;
+    };
+    let name = Path::new(first.trim_start_matches('-'))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    SHELLS.contains(&name.as_str()) && rest.iter().all(|a| a.starts_with('-'))
 }
 
 /// Whether a saved name is one Odnu made from the terminal's program (`bash`,
@@ -2783,15 +2797,15 @@ fn looks_automatic(name: &str, argv: &[String]) -> bool {
 /// How often the terminals no one named look at what runs in them.
 const NAMES_EVERY_MS: u64 = 1_000;
 
-/// Each running terminal no one named takes the name of what runs in front in it
-/// ([`foreground_name`]) when that changes: a shell is `bash`, then `claude` while
-/// Claude Code runs in it, then `bash` again. Names stay unique; a wrapped terminal,
-/// whose program runs elsewhere, keeps its own.
+/// Each running shell no one named ([`is_shell`]) takes the name of what runs in front
+/// in it ([`foreground_name`]) when that changes: `bash`, then `claude` while Claude
+/// Code runs in it, then `bash` again. Names stay unique; a wrapped terminal, whose
+/// program runs elsewhere, keeps its own.
 fn rename_automatically(core: &mut Core) {
     let seen: Vec<(u64, String)> = core
         .terms
         .values()
-        .filter(|t| !t.named && matches!(t.life, Life::Running { .. }))
+        .filter(|t| !t.named && is_shell(&t.spec.argv) && matches!(t.life, Life::Running { .. }))
         .filter_map(|t| {
             let base = foreground_name(t.pty.as_deref()?)?;
             (base != t.auto_base).then_some((t.id, base))
@@ -7120,8 +7134,8 @@ mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, Review, Saved, Spec, Term, Turn,
         TurnRecord, WorktreeInfo, capture_input, clean_input, credit, infers_by_default, is_agent,
-        listed_runs, looks_automatic, looks_like_id, merge_message, merged, name_of, own_output,
-        owner, quiet_close, review_task_text, reviews_from, save_due, typed,
+        is_shell, listed_runs, looks_automatic, looks_like_id, merge_message, merged, name_of,
+        own_output, owner, quiet_close, review_task_text, reviews_from, save_due, typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -7162,6 +7176,20 @@ mod tests {
         // Nothing to name it by, or a name that would read as an id.
         assert_eq!(name(&[]), None);
         assert_eq!(name(&["t3"]), None);
+    }
+
+    #[test]
+    fn only_a_shell_to_type_into_follows_what_runs_in_it() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_shell(&argv(&["bash"])));
+        assert!(is_shell(&argv(&["/bin/zsh", "-l"])));
+        assert!(is_shell(&argv(&["-bash"])));
+        assert!(is_shell(&argv(&["bash", "--norc", "--noprofile", "-i"])));
+        // A script, a command line, or another program keeps its name.
+        assert!(!is_shell(&argv(&["sh", "/home/me/bin/claude"])));
+        assert!(!is_shell(&argv(&["bash", "-c", "sleep 60"])));
+        assert!(!is_shell(&argv(&["claude"])));
+        assert!(!is_shell(&argv(&[])));
     }
 
     #[test]
