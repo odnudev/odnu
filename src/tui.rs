@@ -851,41 +851,238 @@ struct KeptLayout {
 /// Rows the sidebar gives each terminal.
 const SIDE_ROWS: u16 = 2;
 
-/// What the sidebar shows of `n` terminals in `height` rows, starting at `top`. When
-/// they don't all fit, the first row says how many more are above and the row after
-/// the last terminal how many are below.
+/// One entry of the sidebar: a project's line, a terminal on two rows, or a project
+/// where nothing runs, folded into one line.
+#[derive(Clone, Debug, PartialEq)]
+enum SideRow {
+    /// A project (the git repository its terminals work in) and what it needs from
+    /// you, most pressing first.
+    Project {
+        name: String,
+        says: Vec<(String, Color)>,
+    },
+    /// A terminal, by its place in the list.
+    Term(usize),
+    /// A project where nothing runs: its name, how many terminals, and the first.
+    Folded {
+        name: String,
+        count: usize,
+        first: usize,
+    },
+}
+
+impl SideRow {
+    fn height(&self) -> u16 {
+        match self {
+            SideRow::Term(_) => SIDE_ROWS,
+            _ => 1,
+        }
+    }
+
+    /// The terminals it stands for, as "↑ 3 more" counts them.
+    fn count(&self) -> usize {
+        match self {
+            SideRow::Term(_) => 1,
+            SideRow::Folded { count, .. } => *count,
+            SideRow::Project { .. } => 0,
+        }
+    }
+}
+
+/// Whether a terminal's program runs, or will again by itself.
+fn runs(t: &TerminalInfo) -> bool {
+    matches!(t.life.as_str(), "running" | "restarting" | "waiting")
+}
+
+/// Which project a terminal goes with: its machine, and its project's root.
+fn project_key(t: &TerminalInfo) -> (Option<&str>, &str) {
+    (
+        far::machine_of(&t.id),
+        t.project.as_ref().map_or("", |p| p.root.as_str()),
+    )
+}
+
+/// A project's name in the sidebar, with its machine when that isn't this one.
+fn project_name(t: &TerminalInfo) -> String {
+    let name = t.project.as_ref().map_or("other", |p| p.name.as_str());
+    match far::machine_of(&t.id) {
+        Some(m) => format!("{name} · {m}"),
+        None => name.to_string(),
+    }
+}
+
+/// What a project needs from you, most pressing first: a terminal that needs you,
+/// turns a review flagged, turns to review; then whether its agents are working.
+fn project_says(group: &[TerminalInfo]) -> Vec<(String, Color)> {
+    let needs = group.iter().filter(|t| t.attention.is_some()).count();
+    let flagged: u32 = group.iter().map(|t| t.turns_flagged).sum();
+    let review = group
+        .iter()
+        .map(|t| t.turns_unreviewed)
+        .sum::<u32>()
+        .saturating_sub(flagged);
+    let working = group.iter().any(|t| t.summary == "working");
+    let mut says = Vec::new();
+    if needs > 0 {
+        says.push(("needs you".to_string(), Color::Yellow));
+    }
+    if flagged > 0 {
+        says.push((format!("{flagged} flagged"), Color::LightRed));
+    }
+    if review > 0 {
+        says.push((format!("{review} to review"), Color::Magenta));
+    }
+    if working {
+        says.push(("working".to_string(), Color::Cyan));
+    }
+    if says.is_empty() {
+        says.push(("idle".to_string(), Color::DarkGray));
+    }
+    says
+}
+
+/// The sidebar's entries for `terms`, which come grouped by project ([`group_order`]):
+/// each project's line, then its terminals. A project where nothing runs is one folded
+/// line, unless the terminal shown is in it.
+fn side_rows(terms: &[TerminalInfo], selected: Option<&str>) -> Vec<SideRow> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < terms.len() {
+        let key = project_key(&terms[i]);
+        let end = (i..terms.len())
+            .find(|&j| project_key(&terms[j]) != key)
+            .unwrap_or(terms.len());
+        let group = &terms[i..end];
+        let name = project_name(&group[0]);
+        let shown = group.iter().any(|t| Some(t.id.as_str()) == selected);
+        if !group.iter().any(runs) && !shown {
+            rows.push(SideRow::Folded {
+                name,
+                count: group.len(),
+                first: i,
+            });
+        } else {
+            rows.push(SideRow::Project {
+                name,
+                says: project_says(group),
+            });
+            rows.extend((i..end).map(SideRow::Term));
+        }
+        i = end;
+    }
+    rows
+}
+
+/// A terminal's place in the list: its machine, whether nothing runs in its project,
+/// its project's first terminal, and its own place.
+type Place = (usize, bool, (usize, u64), (usize, u64));
+
+/// A project's first terminal, and whether anything in it runs.
+type GroupStart = ((usize, u64), bool);
+
+/// Where each terminal goes in the list: this machine's first, then each other
+/// machine's; on each, its projects in the order their first terminal came, those
+/// where nothing runs after the rest; in each, by id.
+fn group_order(
+    machines: &[crate::machines::Machine],
+    terms: &[TerminalInfo],
+) -> HashMap<String, Place> {
+    let mut groups: HashMap<(Option<&str>, &str), GroupStart> = HashMap::new();
+    for t in terms {
+        let o = order(machines, &t.id);
+        let g = groups.entry(project_key(t)).or_insert((o, false));
+        g.0 = g.0.min(o);
+        g.1 |= runs(t);
+    }
+    terms
+        .iter()
+        .map(|t| {
+            let (first, running) = groups[&project_key(t)];
+            let o = order(machines, &t.id);
+            (t.id.clone(), (o.0, !running, first, o))
+        })
+        .collect()
+}
+
+/// What the sidebar shows of its entries in `height` rows, from entry `top`. When they
+/// don't all fit, the first row says how many terminals more are above, and the row
+/// after the last entry shown how many are below.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SideWindow {
     top: usize,
-    shown: usize,
-    /// The first terminal's row, from the sidebar's top.
+    /// The entry after the last one shown.
+    end: usize,
+    /// The first entry's row, from the sidebar's top.
     y0: u16,
     above: usize,
     below: usize,
 }
 
-fn side_window(height: u16, n: usize, top: usize) -> SideWindow {
-    if n * SIDE_ROWS as usize <= height as usize {
+impl SideWindow {
+    /// The rows its entries take.
+    fn rows(&self, entries: &[SideRow]) -> u16 {
+        entries[self.top..self.end]
+            .iter()
+            .map(SideRow::height)
+            .sum()
+    }
+}
+
+fn side_window(height: u16, entries: &[SideRow], top: usize) -> SideWindow {
+    let total: u32 = entries.iter().map(|r| u32::from(r.height())).sum();
+    if total <= u32::from(height) {
         return SideWindow {
             top: 0,
-            shown: n,
+            end: entries.len(),
             y0: 0,
             above: 0,
             below: 0,
         };
     }
-    let shown = (height.saturating_sub(2) / SIDE_ROWS).max(1) as usize;
-    let top = top.min(n - shown);
+    let room = height.saturating_sub(2).max(1);
+    // From `last` on, everything fits: further down there is nothing to see.
+    let (mut last, mut used) = (entries.len(), 0);
+    while last > 0 && used + entries[last - 1].height() <= room {
+        last -= 1;
+        used += entries[last].height();
+    }
+    let top = top.min(last);
+    let (mut end, mut used) = (top, 0);
+    while end < entries.len() && used + entries[end].height() <= room {
+        used += entries[end].height();
+        end += 1;
+    }
+    let end = end.max((top + 1).min(entries.len()));
     SideWindow {
         top,
-        shown,
+        end,
         y0: 1,
-        above: top,
-        below: n - top - shown,
+        above: entries[..top].iter().map(SideRow::count).sum(),
+        below: entries[end..].iter().map(SideRow::count).sum(),
     }
 }
 
-/// The sidebar: each terminal on two rows, from `top` on when they don't all fit.
+/// The window that shows entry `at`, scrolled as little as it takes from `win`: down
+/// so it is the last shown, or up so it is the first, with its project's line.
+fn side_follow(height: u16, entries: &[SideRow], win: SideWindow, at: usize) -> usize {
+    if at < win.top {
+        let header = at > 0 && matches!(entries[at - 1], SideRow::Project { .. });
+        return if header { at - 1 } else { at };
+    }
+    if at < win.end {
+        return win.top;
+    }
+    let room = height.saturating_sub(2).max(1);
+    let (mut top, mut used) = (at, entries[at].height());
+    while top > 0 && used + entries[top - 1].height() <= room {
+        top -= 1;
+        used += entries[top].height();
+    }
+    top
+}
+
+/// The sidebar: its projects, each with its terminals on two rows, from entry `top`
+/// on when they don't all fit.
 fn draw_side(
     buf: &mut Buffer,
     area: Rect,
@@ -895,7 +1092,8 @@ fn draw_side(
     spin: usize,
 ) {
     let w = area.width as usize;
-    let win = side_window(area.height, terms.len(), top);
+    let entries = side_rows(terms, selected);
+    let win = side_window(area.height, &entries, top);
     let dim = Style::default().fg(Color::DarkGray);
     if win.above > 0 {
         buf.set_stringn(
@@ -906,111 +1104,69 @@ fn draw_side(
             dim,
         );
     }
-    if win.below > 0 {
-        let y = area.y + win.y0 + win.shown as u16 * SIDE_ROWS;
-        if y < area.y + area.height {
-            buf.set_stringn(
-                area.x + 3,
-                y,
-                format!("↓ {} more", win.below),
-                w.saturating_sub(3),
-                dim,
-            );
-        }
-    }
-    for (i, t) in terms.iter().enumerate().skip(win.top).take(win.shown) {
-        let y = area.y + win.y0 + ((i - win.top) as u16) * SIDE_ROWS;
-        if y + 1 >= area.y + area.height {
+    let bottom = area.y + area.height;
+    let mut y = area.y + win.y0;
+    for entry in &entries[win.top..win.end] {
+        if y + entry.height() > bottom {
             break;
         }
-        let selected = selected == Some(t.id.as_str());
-        let base = if selected {
-            Style::default().bg(Color::Indexed(236))
-        } else {
-            Style::default()
-        };
-        fill(
-            buf,
-            Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: 2,
-            },
-            base,
-        );
-        let (mut icon, color) = label_of(t);
-        if t.summary == "working" {
-            icon = SPINNER[spin % SPINNER.len()];
+        match entry {
+            SideRow::Project { name, says } => {
+                let room = |x: u16| (area.x + area.width).saturating_sub(x) as usize;
+                // What it needs keeps its room: a long name gives way, down to half.
+                let said = says
+                    .iter()
+                    .map(|(t, _)| t.chars().count() + 3)
+                    .sum::<usize>()
+                    - 1;
+                let all = room(area.x + 1);
+                let fits = all.saturating_sub(said).max(all / 2);
+                let shown: String = match name.chars().count() > fits {
+                    true => name
+                        .chars()
+                        .take(fits.saturating_sub(1))
+                        .chain(['…'])
+                        .collect(),
+                    false => name.clone(),
+                };
+                let (mut x, _) = buf.set_stringn(
+                    area.x + 1,
+                    y,
+                    &shown,
+                    all,
+                    Style::default().add_modifier(Modifier::BOLD),
+                );
+                x += 2;
+                for (k, (text, color)) in says.iter().enumerate() {
+                    if k > 0 {
+                        (x, _) = buf.set_stringn(x, y, " · ", room(x), dim);
+                    }
+                    (x, _) = buf.set_stringn(x, y, text, room(x), Style::default().fg(*color));
+                }
+            }
+            SideRow::Folded { name, count, .. } => {
+                buf.set_stringn(
+                    area.x + 1,
+                    y,
+                    format!("{name} · {count} stopped"),
+                    w.saturating_sub(1),
+                    dim,
+                );
+            }
+            SideRow::Term(i) => {
+                draw_side_term(buf, area, y, *i, &terms[*i], selected, spin);
+            }
         }
+        y += entry.height();
+    }
+    if win.below > 0 && y < bottom {
         buf.set_stringn(
-            area.x,
+            area.x + 3,
             y,
-            if selected { "▌" } else { " " },
-            1,
-            base.fg(Color::Cyan),
+            format!("↓ {} more", win.below),
+            w.saturating_sub(3),
+            dim,
         );
-        buf.set_stringn(area.x + 1, y, icon, 1, base.fg(color));
-        let name_style = if selected {
-            base.add_modifier(Modifier::BOLD)
-        } else {
-            base
-        };
-        let idx = if i < 9 {
-            format!("{}", i + 1)
-        } else {
-            String::new()
-        };
-        let mark = if t.attention.is_some() { "!" } else { "" };
-        let right = format!("{mark} {idx}");
-        let badge = if t.turns_unreviewed > 0 {
-            format!("◉{} ", t.turns_unreviewed)
-        } else {
-            String::new()
-        };
-        let right_w = right.chars().count() + badge.chars().count();
-        let name_room = w.saturating_sub(3 + right_w + 1);
-        buf.set_stringn(area.x + 3, y, &t.name, name_room, name_style);
-        let rx = area.x + area.width.saturating_sub(right.len() as u16 + 1);
-        if !badge.is_empty() {
-            let bx = rx.saturating_sub(badge.chars().count() as u16);
-            buf.set_stringn(
-                bx,
-                y,
-                &badge,
-                badge.chars().count(),
-                base.fg(Color::Magenta).add_modifier(Modifier::BOLD),
-            );
-        }
-        let mark_color = match t.attention.as_ref().map(|a| a.reason.as_str()) {
-            Some("blocked") => Color::Yellow,
-            Some("error") | Some("exited") => Color::Red,
-            Some("notice") => Color::LightRed,
-            _ => Color::Green,
-        };
-        buf.set_stringn(
-            rx,
-            y,
-            &right,
-            right.len(),
-            base.fg(mark_color).add_modifier(Modifier::BOLD),
-        );
-        let dim = base.fg(if t.attention.is_some() {
-            color
-        } else {
-            Color::DarkGray
-        });
-        let mut x = area.x + 3;
-        if let Some(m) = far::machine_of(&t.id) {
-            let room = w.saturating_sub(4);
-            (x, _) = buf.set_stringn(x, y + 1, format!("{m} · "), room, base.fg(Color::Blue));
-        }
-        if t.reviewer {
-            let room = (area.x + area.width).saturating_sub(x + 1) as usize;
-            (x, _) = buf.set_stringn(x, y + 1, "reviewer · ", room, base.fg(Color::Cyan));
-        }
-        let room = (area.x + area.width).saturating_sub(x + 1) as usize;
-        buf.set_stringn(x, y + 1, detail(t), room, dim);
     }
     if terms.is_empty() {
         buf.set_stringn(
@@ -1021,6 +1177,108 @@ fn draw_side(
             Style::default().fg(Color::DarkGray),
         );
     }
+}
+
+/// A terminal in the sidebar, at row `y`: its status, name, number and badges, then
+/// what it is doing.
+fn draw_side_term(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    i: usize,
+    t: &TerminalInfo,
+    selected: Option<&str>,
+    spin: usize,
+) {
+    let w = area.width as usize;
+    let selected = selected == Some(t.id.as_str());
+    let base = if selected {
+        Style::default().bg(Color::Indexed(236))
+    } else {
+        Style::default()
+    };
+    fill(
+        buf,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 2,
+        },
+        base,
+    );
+    let (mut icon, color) = label_of(t);
+    if t.summary == "working" {
+        icon = SPINNER[spin % SPINNER.len()];
+    }
+    buf.set_stringn(
+        area.x,
+        y,
+        if selected { "▌" } else { " " },
+        1,
+        base.fg(Color::Cyan),
+    );
+    buf.set_stringn(area.x + 1, y, icon, 1, base.fg(color));
+    let name_style = if selected {
+        base.add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    let idx = if i < 9 {
+        format!("{}", i + 1)
+    } else {
+        String::new()
+    };
+    let mark = if t.attention.is_some() { "!" } else { "" };
+    let right = format!("{mark} {idx}");
+    let badge = if t.turns_unreviewed > 0 {
+        format!("◉{} ", t.turns_unreviewed)
+    } else {
+        String::new()
+    };
+    let right_w = right.chars().count() + badge.chars().count();
+    let name_room = w.saturating_sub(3 + right_w + 1);
+    buf.set_stringn(area.x + 3, y, &t.name, name_room, name_style);
+    let rx = area.x + area.width.saturating_sub(right.len() as u16 + 1);
+    if !badge.is_empty() {
+        let bx = rx.saturating_sub(badge.chars().count() as u16);
+        buf.set_stringn(
+            bx,
+            y,
+            &badge,
+            badge.chars().count(),
+            base.fg(Color::Magenta).add_modifier(Modifier::BOLD),
+        );
+    }
+    let mark_color = match t.attention.as_ref().map(|a| a.reason.as_str()) {
+        Some("blocked") => Color::Yellow,
+        Some("error") | Some("exited") => Color::Red,
+        Some("notice") => Color::LightRed,
+        _ => Color::Green,
+    };
+    buf.set_stringn(
+        rx,
+        y,
+        &right,
+        right.len(),
+        base.fg(mark_color).add_modifier(Modifier::BOLD),
+    );
+    let dim = base.fg(if t.attention.is_some() {
+        color
+    } else {
+        Color::DarkGray
+    });
+    let mut x = area.x + 3;
+    if let Some(m) = far::machine_of(&t.id) {
+        let room = w.saturating_sub(4);
+        (x, _) = buf.set_stringn(x, y + 1, format!("{m} · "), room, base.fg(Color::Blue));
+    }
+    if t.reviewer {
+        let room = (area.x + area.width).saturating_sub(x + 1) as usize;
+        (x, _) = buf.set_stringn(x, y + 1, "reviewer · ", room, base.fg(Color::Cyan));
+    }
+    let room = (area.x + area.width).saturating_sub(x + 1) as usize;
+    buf.set_stringn(x, y + 1, detail(t), room, dim);
 }
 
 /// Scrollback lines drawn as they showed, with where they are in the top right.
@@ -1170,8 +1428,8 @@ impl Ui {
     }
 
     fn sort_terms(&mut self) {
-        let machines = &self.machines;
-        self.terms.sort_by_key(|t| order(machines, &t.id));
+        let place = group_order(&self.machines, &self.terms);
+        self.terms.sort_by_key(|t| place[&t.id]);
     }
 
     /// A call about the terminal its `id` names goes to that terminal's machine; any
@@ -1318,11 +1576,10 @@ impl Ui {
     fn upsert(&mut self, t: TerminalInfo) {
         match self.terms.iter_mut().find(|x| x.id == t.id) {
             Some(slot) => *slot = t,
-            None => {
-                self.terms.push(t);
-                self.sort_terms();
-            }
+            None => self.terms.push(t),
         }
+        // Its project, or whether anything there still runs, may have changed.
+        self.sort_terms();
     }
 
     async fn select(&mut self, id: String) -> Result<()> {
@@ -1825,15 +2082,16 @@ impl Ui {
             return;
         };
         self.side_follows = self.selected.clone();
-        let Some(at) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.terms.iter().position(|t| &t.id == id))
-        else {
+        let entries = side_rows(&self.terms, self.selected.as_deref());
+        let Some(at) = self.selected.as_ref().and_then(|id| {
+            entries
+                .iter()
+                .position(|e| matches!(e, SideRow::Term(i) if &self.terms[*i].id == id))
+        }) else {
             return;
         };
-        let win = side_window(sb.height, self.terms.len(), self.side_top);
-        self.side_top = win.top.clamp((at + 1).saturating_sub(win.shown), at);
+        let win = side_window(sb.height, &entries, self.side_top);
+        self.side_top = side_follow(sb.height, &entries, win, at);
     }
 
     fn reading(&self) -> Option<&Scrollback> {
@@ -2109,26 +2367,41 @@ impl Ui {
         if let Some(sb) = l.sidebar
             && m.within(sb)
         {
-            let win = side_window(sb.height, self.terms.len(), self.side_top);
-            let page = win.shown.saturating_sub(1).max(1);
+            let entries = side_rows(&self.terms, self.selected.as_deref());
+            let win = side_window(sb.height, &entries, self.side_top);
+            let page = (win.end - win.top).saturating_sub(1).max(1);
             let row = m.y - sb.y;
             match m.wheel() {
                 Some(d) => self.side_top = win.top.saturating_add_signed(d),
                 None if !m.left_press() => {}
                 // A click on "↑ n more" or "↓ n more" turns a page.
                 None if row < win.y0 => self.side_top = win.top.saturating_sub(page),
-                None if row >= win.y0 + win.shown as u16 * SIDE_ROWS => {
-                    self.side_top = win.top + page
-                }
+                None if row >= win.y0 + win.rows(&entries) => self.side_top = win.top + page,
                 None => {
-                    let at = win.top + ((row - win.y0) / SIDE_ROWS) as usize;
-                    if let Some(id) = self.terms.get(at).map(|t| t.id.clone()) {
+                    // The entry at that row: a terminal opens; a project's line opens
+                    // its first terminal, and a folded project unfolds with it.
+                    let mut y = win.y0;
+                    let mut at = win.top;
+                    while at + 1 < win.end && row >= y + entries[at].height() {
+                        y += entries[at].height();
+                        at += 1;
+                    }
+                    let pick = match &entries[at] {
+                        SideRow::Term(i) => Some(*i),
+                        SideRow::Folded { first, .. } => Some(*first),
+                        SideRow::Project { .. } => match entries.get(at + 1) {
+                            Some(SideRow::Term(i)) => Some(*i),
+                            _ => None,
+                        },
+                    };
+                    if let Some(id) = pick.and_then(|i| self.terms.get(i)).map(|t| t.id.clone()) {
                         self.select(id).await?;
                     }
                 }
             }
-            // Past the end, the next draw stops at the last terminal.
-            self.side_top = side_window(sb.height, self.terms.len(), self.side_top).top;
+            // Past the end, the next draw stops at the last entry.
+            let entries = side_rows(&self.terms, self.selected.as_deref());
+            self.side_top = side_window(sb.height, &entries, self.side_top).top;
             return Ok(());
         }
         // A border: the column between panes side by side, or the title of the lower of
@@ -4060,30 +4333,48 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_scrolls_when_its_terminals_do_not_fit() {
+    fn the_sidebar_scrolls_when_its_entries_do_not_fit() {
+        // A project's line, then twenty terminals of two rows each.
+        let mut entries = vec![SideRow::Project {
+            name: "app".into(),
+            says: Vec::new(),
+        }];
+        entries.extend((0..20).map(SideRow::Term));
         let all = SideWindow {
             top: 0,
-            shown: 5,
+            end: 5,
             y0: 0,
             above: 0,
             below: 0,
         };
-        assert_eq!(side_window(10, 5, 3), all, "all fit: nothing to scroll");
-        // Twenty in 13 rows: a row for each "more", and five terminals between.
-        let at = |top, above, below| SideWindow {
+        assert_eq!(
+            side_window(10, &entries[..5], 3),
+            all,
+            "all fit: nothing to scroll"
+        );
+        // In 13 rows: a row for each "more", and eleven for the entries between.
+        let at = |top, end, above, below| SideWindow {
             top,
-            shown: 5,
+            end,
             y0: 1,
             above,
             below,
         };
-        assert_eq!(side_window(13, 20, 0), at(0, 0, 15));
-        assert_eq!(side_window(13, 20, 7), at(7, 7, 8));
+        assert_eq!(side_window(13, &entries, 0), at(0, 6, 0, 15));
+        assert_eq!(side_window(13, &entries, 8), at(8, 13, 7, 8));
         assert_eq!(
-            side_window(13, 20, 99),
-            at(15, 15, 0),
+            side_window(13, &entries, 99),
+            at(16, 21, 15, 0),
             "past the end: the last five"
         );
+        // One below the window: down just far enough that it is the last shown.
+        let win = side_window(13, &entries, 0);
+        assert_eq!(side_follow(13, &entries, win, 8), 4);
+        // One above: up to it, with its project's line.
+        let win = side_window(13, &entries, 10);
+        assert_eq!(side_follow(13, &entries, win, 1), 0);
+        // One in the window: nothing moves.
+        assert_eq!(side_follow(13, &entries, win, 12), 10);
     }
 
     #[test]
@@ -4102,7 +4393,7 @@ mod tests {
             height: 13,
         };
         let mut buf = Buffer::empty(area);
-        draw_side(&mut buf, area, &terms, Some("t9"), 7, 0);
+        draw_side(&mut buf, area, &terms, Some("t9"), 8, 0);
         let lines = rows(&buf);
         assert_eq!(lines[0].trim(), "↑ 7 more", "{lines:#?}");
         assert!(
@@ -4115,6 +4406,75 @@ mod tests {
         );
         assert!(lines[9].contains("term12"), "{lines:#?}");
         assert_eq!(lines[11].trim(), "↓ 8 more", "{lines:#?}");
+        // From the top, their project's line comes first.
+        let mut buf = Buffer::empty(area);
+        draw_side(&mut buf, area, &terms, Some("t1"), 0, 0);
+        let lines = rows(&buf);
+        assert_eq!(lines[1].trim(), "other  idle", "{lines:#?}");
+        assert!(lines[2].contains("term1 "), "{lines:#?}");
+    }
+
+    #[test]
+    fn the_sidebar_groups_terminals_by_project_and_folds_what_stopped() {
+        let term = |id: &str, root: &str, life: &str, waiting: u32, flagged: u32, needs: bool| {
+            let attention = needs.then(|| json!({"reason": "blocked", "from": "osc"}));
+            serde_json::from_value::<TerminalInfo>(json!({
+                "id": id, "name": id, "life": life, "summary": "quiet", "activity": "quiet",
+                "argv": ["bash"], "turns_unreviewed": waiting, "turns_flagged": flagged,
+                "attention": attention,
+                "project": {"name": root.rsplit('/').next().unwrap(), "root": root},
+            }))
+            .unwrap()
+        };
+        let mut terms = vec![
+            term("t5", "/code/app", "running", 2, 1, false),
+            term("t1", "/code/old", "stopped", 0, 0, false),
+            term("t2", "/code/old", "exited", 0, 0, false),
+            term("t6", "/code/app", "running", 0, 0, false),
+            term("t3", "/code/api", "running", 0, 0, true),
+        ];
+        let place = group_order(&[], &terms);
+        terms.sort_by_key(|t| place[&t.id]);
+        let ids: Vec<&str> = terms.iter().map(|t| t.id.as_str()).collect();
+        // Projects in the order their first terminal came; where nothing runs, last.
+        assert_eq!(ids, ["t3", "t5", "t6", "t1", "t2"]);
+        let says = |list: &[(&str, Color)]| -> Vec<(String, Color)> {
+            list.iter().map(|(s, c)| (s.to_string(), *c)).collect()
+        };
+        assert_eq!(
+            side_rows(&terms, Some("t5")),
+            vec![
+                SideRow::Project {
+                    name: "api".into(),
+                    says: says(&[("needs you", Color::Yellow)]),
+                },
+                SideRow::Term(0),
+                SideRow::Project {
+                    name: "app".into(),
+                    says: says(&[
+                        ("1 flagged", Color::LightRed),
+                        ("1 to review", Color::Magenta)
+                    ]),
+                },
+                SideRow::Term(1),
+                SideRow::Term(2),
+                SideRow::Folded {
+                    name: "old".into(),
+                    count: 2,
+                    first: 3,
+                },
+            ]
+        );
+        // Showing a terminal of the folded project unfolds it.
+        let rows = side_rows(&terms, Some("t2"));
+        assert_eq!(
+            rows[5],
+            SideRow::Project {
+                name: "old".into(),
+                says: says(&[("idle", Color::DarkGray)]),
+            }
+        );
+        assert_eq!(rows[6..], [SideRow::Term(3), SideRow::Term(4)]);
     }
 
     fn reading(lines: &[&str]) -> Scrollback {

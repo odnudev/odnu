@@ -129,11 +129,19 @@ publishes. What they check:
   column (or the stacked list) with the selection pushed along only when it would go
   off, while keys move the view no further than it takes. The server's unit test
   covers which turn a board is told about.
-- **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows ten and
-  "↓ 4 more"; the wheel scrolls one at a time without changing the terminal shown, a
-  click on "↓ 3 more" turns a page up to the last, a click picks one, and Ctrl-b `p`
-  scrolls back to show the terminal it switches to. Unit tests cover the window and
-  drawing "↑ 7 more" and "↓ 8 more".
+- **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows their
+  project's line, ten terminals and "↓ 4 more"; the wheel scrolls one entry at a time
+  without changing the terminal shown, a click on "↓ 3 more" turns a page up to the
+  last, a click picks one, and Ctrl-b `p` scrolls back to show the terminal it
+  switches to. Unit tests cover the window with projects' lines, following the
+  terminal shown, and drawing "↑ 7 more" and "↓ 8 more".
+- **Projects:** terminals in two repositories each have theirs as their `project`; a
+  shell started elsewhere that changes into a folder of one moves to it; a worktree
+  goes with the repository it came from. The TUI lists each project's line with its
+  terminals, in the order their first terminal came, and folds a project where
+  nothing runs into "old · 1 stopped" after them. Unit tests cover the order, each
+  project's line (needs you, flagged, to review), folding and unfolding the one
+  shown, and finding a folder's repository without git, a worktree's included.
 - **Splits:** in a TUI 100 columns wide, Ctrl-b `%` puts the next terminal beside
   the first, both resized to 34 columns with a border between, and typing reaches
   only the new pane. Ctrl-b `o` goes back, and Ctrl-b `"` splits that pane into 10

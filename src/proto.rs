@@ -374,6 +374,9 @@ pub struct TerminalInfo {
     /// Finished turns that changed files and wait for review.
     #[serde(default)]
     pub turns_unreviewed: u32,
+    /// Of those, the ones a review flagged (look or problem).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns_flagged: u32,
     /// An agent turn is in progress (prompt → done/idle/error).
     #[serde(default)]
     pub turn_open: bool,
@@ -403,6 +406,18 @@ pub struct TerminalInfo {
     /// waits for review, else the latest. None before its first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<TurnBrief>,
+    /// The project it works in, from the folder of what runs in front in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectInfo>,
+}
+
+/// The project a terminal works in: the git repository of the folder its program is
+/// in (a worktree's is the repository it came from), or that folder when it is in none.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProjectInfo {
+    /// Its folder's name; `~` for the home folder.
+    pub name: String,
+    pub root: String,
 }
 
 /// A worktree Odnu made for a terminal, or found from an earlier run: beside its
