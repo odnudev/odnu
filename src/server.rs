@@ -9,8 +9,8 @@ use crate::hold;
 use crate::ledger;
 use crate::paths;
 use crate::proto::{
-    self, Attention, Event, NoteInfo, NoticeInfo, RanInfo, RecordInfo, Request, TermaxaInfo,
-    TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code, now_ms,
+    self, Attention, Event, NoteInfo, NoticeInfo, ProjectInfo, RanInfo, RecordInfo, Request,
+    TermaxaInfo, TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code, now_ms,
 };
 use crate::review::Keep;
 use crate::status::{self, Kind, Record, State, Table};
@@ -751,10 +751,13 @@ struct Term {
     /// changes there is no one else's work. Not saved.
     copied: bool,
     /// Its name was chosen (`--name`, `odnu rename`, Ctrl-b `,`), so it stays.
-    /// Otherwise it follows what runs in front in it ([`rename_automatically`]).
+    /// Otherwise a shell's follows what runs in front in it ([`look_at_what_runs`]).
     named: bool,
     /// What its automatic name was last made from: a change makes a new one.
     auto_base: String,
+    /// The project it works in ([`project_for`]), and the folder that said so.
+    project: Option<ProjectInfo>,
+    project_dir: PathBuf,
 }
 
 impl Term {
@@ -834,6 +837,8 @@ impl Term {
             copied: false,
             named: false,
             auto_base: String::new(),
+            project: None,
+            project_dir: PathBuf::new(),
         }
     }
 
@@ -1056,6 +1061,14 @@ impl Term {
                 .iter()
                 .filter(|t| t.review == Review::Unreviewed)
                 .count() as u32,
+            turns_flagged: self
+                .turns
+                .iter()
+                .filter(|t| {
+                    t.review == Review::Unreviewed
+                        && matches!(verdict_of(t), Some("look" | "problem"))
+                })
+                .count() as u32,
             turn_open: self.open_turn.is_some(),
             notice: self.notice.clone(),
             wrapped: self.wrapped,
@@ -1064,6 +1077,7 @@ impl Term {
             reviewer: self.reviewer,
             worktree: self.worktree.clone(),
             brief: self.brief(),
+            project: self.project.clone(),
         }
     }
 
@@ -1172,8 +1186,8 @@ pub struct Core {
     notifier: Option<crate::notify::Notifier>,
     /// When this machine's terminals get one.
     notify_rules: crate::notify::Rules,
-    /// When the terminals no one named last looked at what runs in them.
-    names_ms: u64,
+    /// When Odnu last looked at what runs in each terminal ([`look_at_what_runs`]).
+    looked_ms: u64,
 }
 
 /// A name for this server process alone, unlike any other's: from the random keys the
@@ -2752,16 +2766,22 @@ fn name_of(argv: &[String]) -> Option<String> {
     (!first.is_empty() && !looks_like_id(&first)).then_some(first)
 }
 
-/// What runs in front in a terminal, named by [`name_of`]: the leader of its foreground
-/// process group, as tmux names its windows. `claude` while Claude Code runs in a
-/// shell, `npm` for a dev server, the shell at its prompt; none when it can't be read.
-fn foreground_name(pty: &OwnedFd) -> Option<String> {
+/// The process in front in a terminal: the leader of its PTY's foreground process
+/// group, as tmux reads it.
+fn front_of(pty: &OwnedFd) -> Option<i32> {
     // SAFETY: tcgetpgrp only reads, from a descriptor the terminal keeps open.
     let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
-    if group <= 0 {
-        return None;
-    }
-    name_of(&crate::agentlog::proc_argv(group as u32)?)
+    (group > 0).then_some(group)
+}
+
+/// A process's name, by [`name_of`] from its command line.
+fn name_at(pid: i32) -> Option<String> {
+    name_of(&crate::agentlog::proc_argv(pid as u32)?)
+}
+
+/// The folder a process works in.
+fn dir_at(pid: i32) -> Option<PathBuf> {
+    crate::agentlog::proc_cwd(pid as u32).map(PathBuf::from)
 }
 
 /// Whether `argv` starts a shell to type into (`bash`, `zsh -l`), not a program or a
@@ -2782,6 +2802,31 @@ fn is_shell(argv: &[String]) -> bool {
     SHELLS.contains(&name.as_str()) && rest.iter().all(|a| a.starts_with('-'))
 }
 
+/// What runs in front in a terminal, named by [`name_of`], as tmux names its windows:
+/// `claude` while Claude Code runs in a shell, `npm` for a dev server, the shell at
+/// its prompt; none when it can't be read.
+fn foreground_name(pty: &OwnedFd) -> Option<String> {
+    name_at(front_of(pty)?)
+}
+
+/// The project the folder `dir` is in: its git repository
+/// ([`worktree::project_root`]), or the folder itself when it is in none. Named after
+/// its folder, `~` for the home folder.
+fn project_for(dir: &Path) -> ProjectInfo {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = worktree::project_root(&dir).unwrap_or(dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let name = match root.file_name() {
+        _ if home.as_deref() == Some(root.as_path()) => "~".to_string(),
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => root.display().to_string(),
+    };
+    ProjectInfo {
+        name,
+        root: root.display().to_string(),
+    }
+}
+
 /// Whether a saved name is one Odnu made from the terminal's program (`bash`,
 /// `bash-3`) rather than one chosen for it: such a terminal follows what runs in it.
 /// For layouts written before names were marked chosen.
@@ -2794,32 +2839,54 @@ fn looks_automatic(name: &str, argv: &[String]) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// How often the terminals no one named look at what runs in them.
-const NAMES_EVERY_MS: u64 = 1_000;
+/// How often Odnu looks at what runs in each terminal.
+const LOOK_EVERY_MS: u64 = 1_000;
 
-/// Each running shell no one named ([`is_shell`]) takes the name of what runs in front
-/// in it ([`foreground_name`]) when that changes: `bash`, then `claude` while Claude
-/// Code runs in it, then `bash` again. Names stay unique; a wrapped terminal, whose
-/// program runs elsewhere, keeps its own.
-fn rename_automatically(core: &mut Core) {
-    let seen: Vec<(u64, String)> = core
+/// What runs in front in each running terminal, when that changes. A shell no one
+/// named ([`is_shell`]) takes its name ([`foreground_name`]): `bash`, then `claude`
+/// while Claude Code runs in it, then `bash` again; names stay unique, and any other
+/// terminal keeps its program's. Each lands in the project of the folder that works
+/// in ([`project_for`]), so a shell opened anywhere goes with the repository its agent
+/// works in.
+fn look_at_what_runs(core: &mut Core) {
+    let seen: Vec<(u64, Option<String>, Option<PathBuf>)> = core
         .terms
         .values()
-        .filter(|t| !t.named && is_shell(&t.spec.argv) && matches!(t.life, Life::Running { .. }))
         .filter_map(|t| {
-            let base = foreground_name(t.pty.as_deref()?)?;
-            (base != t.auto_base).then_some((t.id, base))
+            let pid = match (&t.life, t.pty.as_deref()) {
+                (Life::Running { .. }, Some(pty)) => front_of(pty)?,
+                // A wrapped terminal's program runs in another terminal.
+                (Life::Running { pid }, None) if *pid > 0 => *pid as i32,
+                _ => return None,
+            };
+            let name = (!t.named && t.pty.is_some() && is_shell(&t.spec.argv))
+                .then(|| name_at(pid))
+                .flatten()
+                .filter(|base| *base != t.auto_base);
+            let dir = dir_at(pid).filter(|d| *d != t.project_dir);
+            (name.is_some() || dir.is_some()).then_some((t.id, name, dir))
         })
         .collect();
     let mut renamed = false;
-    for (id, base) in seen {
-        let name = core.unique_name_except(&base, Some(id));
-        let t = core.terms.get_mut(&id).unwrap();
-        t.auto_base = base;
-        if t.name != name {
-            t.name = name;
-            core.emit(id, "updated", vec!["name"]);
-            renamed = true;
+    for (id, name, dir) in seen {
+        if let Some(dir) = dir {
+            let project = project_for(&dir);
+            let t = core.terms.get_mut(&id).unwrap();
+            t.project_dir = dir;
+            if t.project.as_ref() != Some(&project) {
+                t.project = Some(project);
+                core.emit(id, "updated", vec!["project"]);
+            }
+        }
+        if let Some(base) = name {
+            let name = core.unique_name_except(&base, Some(id));
+            let t = core.terms.get_mut(&id).unwrap();
+            t.auto_base = base;
+            if t.name != name {
+                t.name = name;
+                core.emit(id, "updated", vec!["name"]);
+                renamed = true;
+            }
         }
     }
     if renamed {
@@ -3288,6 +3355,7 @@ fn start(
     if !t.named {
         t.auto_base = base_name(None, &t.spec.argv);
     }
+    t.project = Some(project_for(&t.spec.cwd));
     t.worktree = made.as_ref().map(|m| WorktreeInfo {
         path: m.root.display().to_string(),
         branch: m.branch.clone(),
@@ -3466,6 +3534,7 @@ async fn wrap_open(shared: &Shared, conn: &mut Conn, p: Value) -> Reply {
     t.session = Some(session_key(&t, core.started_ms));
     t.wrapped = true;
     t.named = q.name.is_some();
+    t.project = Some(project_for(&t.spec.cwd));
     t.infer_turns = infer_turns;
     t.input = Some(tx);
     t.generation = 1;
@@ -6541,6 +6610,7 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         if !t.named {
             t.auto_base = base_name(None, &p.argv);
         }
+        t.project = Some(project_for(&p.cwd));
         t.worktree = p.worktree.clone();
         t.checkout = p.worktree.as_ref().map(|w| PathBuf::from(&w.path));
         t.session = p.session.clone();
@@ -6618,6 +6688,7 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         if !t.named {
             t.auto_base = base_name(None, &held.spec.argv);
         }
+        t.project = Some(project_for(&held.spec.cwd));
         t.holder = Some(path.clone());
         t.life = Life::Running { pid: held.pid };
         core.next_id = core.next_id.max(id + 1);
@@ -6898,7 +6969,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
         notifier: None,
         notify_rules: crate::notify::Rules::default(),
-        names_ms: 0,
+        looked_ms: 0,
     }));
     {
         let shared = shared.clone();
@@ -6998,10 +7069,10 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             for id in gone {
                 core.hang_up(id);
             }
-            // A terminal no one named is named after what runs in front in it.
-            if now.saturating_sub(core.names_ms) >= NAMES_EVERY_MS {
-                core.names_ms = now;
-                rename_automatically(&mut core);
+            // What runs in each terminal: its name, if no one named it, and its project.
+            if now.saturating_sub(core.looked_ms) >= LOOK_EVERY_MS {
+                core.looked_ms = now;
+                look_at_what_runs(&mut core);
             }
             // A reviewer agent that isn't running holds nothing up.
             if let Some(r) = core.reviewer_id()

@@ -114,6 +114,35 @@ pub fn checkout_of(dir: &Path) -> Option<PathBuf> {
     repo_of(dir).ok().map(|(root, _)| root)
 }
 
+/// The repository `dir` is in, without running git: the folder holding the `.git`
+/// found going up, and for a worktree (a `.git` file whose git folder names a
+/// `commondir`) its repository's, so worktrees go with the repository they came from.
+/// A submodule is its own. Quick enough to ask every second.
+pub fn project_root(dir: &Path) -> Option<PathBuf> {
+    for at in dir.ancestors() {
+        let dot = at.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some(at.to_path_buf());
+        }
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let gitdir = at.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim());
+        let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) else {
+            return Some(at.to_path_buf());
+        };
+        let common = gitdir.join(common.trim());
+        let common = std::fs::canonicalize(&common).unwrap_or(common);
+        // `REPO/.git` names REPO; a bare repository is its own folder.
+        return match common.file_name() {
+            Some(n) if n == ".git" => common.parent().map(Path::to_path_buf),
+            _ => Some(common),
+        };
+    }
+    None
+}
+
 /// The worktree `name` of the repository `cwd` is in: made next to it, on a branch of
 /// its own from the commit checked out there, or found from an earlier run. A folder
 /// of that name that is something else is refused.
@@ -655,6 +684,43 @@ mod tests {
         let tree = run(&["write-tree"]);
         let _ = fs::remove_file(&index);
         tree
+    }
+
+    #[test]
+    fn a_folder_s_project_is_its_repository_and_a_worktree_s_the_one_it_came_from() {
+        let base = std::env::temp_dir().join(format!("odnu-project-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("app");
+        fs::create_dir_all(repo.join("src/deep")).unwrap();
+        sh(&repo, &["git", "init", "-q"]);
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        sh(&repo, &["git", "add", "-A"]);
+        sh(
+            &repo,
+            &[
+                "git",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let repo = fs::canonicalize(&repo).unwrap();
+        assert_eq!(project_root(&repo), Some(repo.clone()));
+        assert_eq!(project_root(&repo.join("src/deep")), Some(repo.clone()));
+        // A worktree Odnu makes beside it, and a folder in it.
+        let helper = ensure(&repo, "helper").unwrap().root;
+        fs::create_dir_all(helper.join("src/deep")).unwrap();
+        assert_eq!(project_root(&helper), Some(repo.clone()));
+        assert_eq!(project_root(&helper.join("src/deep")), Some(repo.clone()));
+        // A folder in no repository has none.
+        let loose = base.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        assert_eq!(project_root(&loose), None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

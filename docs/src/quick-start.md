@@ -28,6 +28,15 @@ In the TUI, press **Ctrl-b** then:
 | `d` | detach (everything keeps running) |
 | `Ctrl-b` | send a literal Ctrl-b |
 
+The sidebar lists terminals by **project**: the git repository each works in (a
+worktree goes with the repository it came from), found from the folder of what runs
+in it, so a shell that changes into a repository moves there. Each project's line
+says what it needs from you, most pressing first: `needs you`, turns a review
+`flagged`, turns `to review`, then `working` or `idle`. A project where nothing runs
+any more folds into one line at the bottom ("old · 2 stopped"); a click on it, or
+showing one of its terminals, opens it. Projects keep the order their first terminal
+came in.
+
 The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
 from output timing. `!` means it needs you: blocked, an unseen error or done, a

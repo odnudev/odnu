@@ -918,7 +918,7 @@ pub(crate) fn proc_argv(pid: u32) -> Option<Vec<String>> {
 }
 
 /// The folder a process works in, when it is one that is there.
-fn proc_cwd(pid: u32) -> Option<String> {
+pub(crate) fn proc_cwd(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()

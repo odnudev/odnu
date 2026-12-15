@@ -924,7 +924,8 @@ fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
             "600",
         ]);
     }
-    // 23 rows of sidebar: ten terminals, and a row for how many more.
+    // 23 rows of sidebar: their project's line, ten terminals, and a row for how many
+    // more.
     let tui = tui_on_inner(&s);
     let screen = || s.ok(&["read", &tui]);
     // The sidebar's rows, as many as the TUI has: blank until it draws.
@@ -944,9 +945,12 @@ fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
     s.eventually("four more below", Duration::from_secs(6), || {
         let text = screen();
         let rows = side(&text);
-        (!(rows[1].contains("sh01") && rows[21] == "↓ 4 more")).then_some(text)
+        let project = rows[1].starts_with("odnu-e2e") && rows[1].ends_with("  idle");
+        (!(project && rows[2].contains("sh01") && rows[22] == "↓ 4 more")).then_some(text)
     });
-    // The wheel turns one terminal at a time, without changing the one shown.
+    // The wheel turns one entry at a time, without changing the terminal shown: the
+    // project's line, then a terminal.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<65;5;10M"]);
     s.ok(&["send", &tui, "--no-enter", "\x1b[<65;5;10M"]);
     s.eventually("one above", Duration::from_secs(5), || {
         let text = screen();
@@ -981,6 +985,99 @@ fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
     });
     s.ok(&["keys", &tui, "ctrl-b"]);
     s.ok(&["send", &tui, "--no-enter", "d"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+#[test]
+fn the_sidebar_groups_terminals_by_the_project_they_work_in() {
+    let s = Server::start("");
+    let (app, api, old) = (s.repo("app"), s.repo("api"), s.repo("old"));
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let at = |name: &str, dir: &Path| {
+        let dir = dir.to_str().unwrap();
+        first_field(&inner(&[
+            "run", "--bg", "--name", name, "--cwd", dir, "--", "sleep", "600",
+        ]))
+    };
+    let web = at("web", &app);
+    let server = at("server", &api);
+    // A shell started elsewhere goes with the repository it works in.
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    let shell = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--",
+        "bash",
+        "--norc",
+        "--noprofile",
+        "-i",
+    ]));
+    inner(&["send", &shell, &format!("cd {}", app.join("src").display())]);
+    let root = std::fs::canonicalize(&app).unwrap().display().to_string();
+    s.eventually("the shell in app", Duration::from_secs(6), || {
+        let p = &get(&shell)["project"];
+        (p["name"] != "app" || p["root"] != root.as_str()).then(|| p.to_string())
+    });
+    assert_eq!(get(&web)["project"]["name"], "app");
+    assert_eq!(get(&server)["project"]["name"], "api");
+    // A worktree goes with the repository it came from.
+    let helper = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "helper",
+        "--cwd",
+        app.to_str().unwrap(),
+        "--worktree",
+        "--",
+        "sleep",
+        "600",
+    ]));
+    assert_eq!(get(&helper)["project"]["root"], root.as_str());
+    // A project where nothing runs folds into one line, after the rest.
+    let done = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "done",
+        "--cwd",
+        old.to_str().unwrap(),
+        "--",
+        "true",
+    ]));
+    s.eventually("done exits", Duration::from_secs(5), || {
+        (get(&done)["life"] != "exited").then(|| get(&done).to_string())
+    });
+    let tui = tui_on_inner(&s);
+    s.eventually("projects in the sidebar", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        let side: Vec<String> = text
+            .lines()
+            .map(|l| {
+                l.split_once('│')
+                    .map_or(l, |(left, _)| left)
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let row = |want: &dyn Fn(&str) -> bool| side.iter().position(|l| want(l));
+        let order = [
+            row(&|l| l.starts_with("app ")),
+            row(&|l| l.contains("web")),
+            row(&|l| l.contains("bash")),
+            row(&|l| l.contains("helper")),
+            row(&|l| l.starts_with("api ")),
+            row(&|l| l.contains("server")),
+            row(&|l| l == "old · 1 stopped"),
+        ];
+        let sorted = order.iter().all(Option::is_some) && order.windows(2).all(|w| w[0] < w[1]);
+        (!sorted || side.iter().any(|l| l.contains("done"))).then_some(text)
+    });
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
@@ -1356,8 +1453,9 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
         let h = header();
         (!h.trim_start().starts_with("plain")).then_some(h)
     });
-    // A click on the second terminal in the sidebar (rows 3-4) picks it.
-    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;3M\x1b[<0;5;3m"]);
+    // A click on the second terminal in the sidebar (rows 4-5, under its project's
+    // line) picks it.
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;4M\x1b[<0;5;4m"]);
     s.eventually("clicky selected", Duration::from_secs(5), || {
         let h = header();
         (!h.trim_start().starts_with("clicky")).then_some(h)
@@ -1466,7 +1564,7 @@ fn a_program_that_asks_for_every_move_gets_every_move() {
     assert!(!snapshot.contains("\x1b[?1003h"), "{snapshot:?}");
     let (on, off) = ("\x1b[?1003h", "\x1b[?1003l\x1b[?1000h\x1b[?1002h");
     let mut seen = Vec::new();
-    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;3M\x1b[<0;5;3m"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;4M\x1b[<0;5;4m"]);
     s.eventually("hovery selected", Duration::from_secs(5), || {
         let h = header();
         (!h.trim_start().starts_with("hovery")).then_some(h)
@@ -1485,7 +1583,7 @@ fn a_program_that_asks_for_every_move_gets_every_move() {
     s.ok(&["send", &tui, "--no-enter", "q"]);
     wait_output(&mut rpc, &mut seen, on, 2);
     // Another terminal, which didn't ask: no moves.
-    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;1M\x1b[<0;5;1m"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;5;2M\x1b[<0;5;2m"]);
     s.eventually("plain again", Duration::from_secs(5), || {
         let h = header();
         (!h.trim_start().starts_with("plain")).then_some(h)
