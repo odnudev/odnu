@@ -194,6 +194,27 @@ impl Server {
         dir
     }
 
+    /// A git worktree of `repo` beside it, on a branch of its own: another folder of
+    /// the same project, as a reviewer's is.
+    fn worktree(&self, repo: &Path, name: &str) -> PathBuf {
+        let dir = repo.with_file_name(format!(
+            "{}-{name}",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        let out = Command::new("git")
+            .args(["worktree", "add", "-q", "-b", name])
+            .arg(&dir)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dir
+    }
+
     fn turns(&self, args: &[&str]) -> Vec<Value> {
         let mut all = vec!["turns", "--json"];
         all.extend_from_slice(args);
@@ -1989,7 +2010,11 @@ fn notes_on_a_turn_say_who_wrote_them_show_with_it_and_outlive_a_restart() {
 
 /// A fake agent in a repository of its own, with one finished turn for `prompt`.
 fn agent_with_a_turn(s: &Server, prompt: &str) -> String {
-    let repo = s.repo(&format!("app{}", rand_suffix()));
+    agent_with_a_turn_in(s, &s.repo(&format!("app{}", rand_suffix())), prompt)
+}
+
+/// The same, in `repo`.
+fn agent_with_a_turn_in(s: &Server, repo: &Path, prompt: &str) -> String {
     let id = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2061,7 +2086,7 @@ fn a_review_command_gives_a_second_opinion_when_asked() {
     let out = bare.cli(&["ask", &other]);
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(
-            "no reviewer: mark an agent with `odnu reviewer ID`, or set `command` under [review]"
+            "no reviewer for its project: start one there with `odnu reviewer --start` or mark an agent with `odnu reviewer ID`, or set `command` under [review]"
         ),
         "{}",
         String::from_utf8_lossy(&out.stderr)
@@ -2165,7 +2190,12 @@ fn reviewer_agent_with(
         (t["summary"] != "idle").then(|| t.to_string())
     });
     let out = s.ok(&["reviewer", &id]);
-    assert_eq!(out, format!("reviewer: {name} {id}\nwaiting: nothing\n"));
+    let me = format!("reviewer: {name} {id}");
+    assert!(
+        out.lines()
+            .any(|l| l == me || l.starts_with(&format!("{me} ("))),
+        "{out}"
+    );
     id
 }
 
@@ -2195,8 +2225,13 @@ fn notes_of(s: &Server, id: &str) -> Vec<Vec<(String, String, String)>> {
 #[test]
 fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
     let s = Server::start("");
-    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "2")]);
     let repo = s.repo("app");
+    let rev = reviewer_agent(
+        &s,
+        "rev",
+        &s.worktree(&repo, "rev"),
+        &[("FAKE_AGENT_STEP", "2")],
+    );
     let alpha = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2338,9 +2373,14 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
 #[test]
 fn what_waits_for_the_reviewer_agent_outlives_a_server_and_a_crash() {
     let s = Server::start("");
-    // A slow reviewer: it reads each task for 8 s, so a turn waits behind the one it has.
-    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
     let repo = s.repo("app");
+    // A slow reviewer: it reads each task for 8 s, so a turn waits behind the one it has.
+    let rev = reviewer_agent(
+        &s,
+        "rev",
+        &s.worktree(&repo, "rev"),
+        &[("FAKE_AGENT_STEP", "8")],
+    );
     let alpha = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2486,13 +2526,14 @@ fn an_undo_leaves_alone_a_turn_whose_files_it_put_back() {
 #[test]
 fn a_later_turn_sends_a_flagged_one_back_for_a_second_look() {
     let s = Server::start("");
+    let repo = s.repo("app");
     let rev = reviewer_agent(
         &s,
         "rev",
-        &s.repo("rev-home"),
+        &s.worktree(&repo, "rev"),
         &[("FAKE_REVIEWER_VERDICT", "look")],
     );
-    let worker = agent_with_a_turn(&s, "one");
+    let worker = agent_with_a_turn_in(&s, &repo, "one");
     s.eventually("the ⚑ on turn 1", Duration::from_secs(10), || {
         let notes = notes_of(&s, &worker);
         notes[0].is_empty().then(|| format!("{notes:?}"))
@@ -2529,8 +2570,13 @@ fn a_reviewer_that_isnt_running_holds_nothing_up() {
     // Odnu keeps what no review is coming for, as it does unless told otherwise.
     let s = Server::start("[review]\nkeep = \"auto\"\n");
     // A slow reviewer: it reads each task for 8 s, so a turn waits behind the one it has.
-    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
     let repo = s.repo("app");
+    let rev = reviewer_agent(
+        &s,
+        "rev",
+        &s.worktree(&repo, "rev"),
+        &[("FAKE_AGENT_STEP", "8")],
+    );
     let alpha = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2629,8 +2675,13 @@ fn a_reviewer_gone_when_the_server_starts_holds_nothing_up() {
     // As after the machine restarted: the reviewer's program is gone when the next server
     // starts, and what waited for it goes on.
     let s = Server::start("[review]\nkeep = \"auto\"\n");
-    let rev = reviewer_agent(&s, "rev", &s.repo("rev-home"), &[("FAKE_AGENT_STEP", "8")]);
     let repo = s.repo("app");
+    let rev = reviewer_agent(
+        &s,
+        "rev",
+        &s.worktree(&repo, "rev"),
+        &[("FAKE_AGENT_STEP", "8")],
+    );
     let alpha = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -2689,13 +2740,14 @@ fn a_reviewer_gone_when_the_server_starts_holds_nothing_up() {
 #[test]
 fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
     let s = Server::start("");
+    let repo = s.repo("app");
     let quiet = reviewer_agent(
         &s,
         "quiet",
-        &s.repo("quiet-home"),
+        &s.worktree(&repo, "quiet"),
         &[("FAKE_REVIEWER_MODE", "silent")],
     );
-    let alpha = agent_with_a_turn(&s, "one");
+    let alpha = agent_with_a_turn_in(&s, &repo, "one");
     s.eventually("an unanswered review", Duration::from_secs(10), || {
         let notes = notes_of(&s, &alpha);
         (notes[0].is_empty()).then(|| format!("{notes:?}"))
@@ -2709,11 +2761,12 @@ fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
         )]
     );
     assert_eq!(s.turns(&[&alpha])[0]["reviewing"], Value::Null);
-    // Another reviewer, one that writes a file: its turn is flagged.
+    // Another reviewer for the same project, one that writes a file: the mark moves
+    // to it, and its turn is flagged.
     let busy = reviewer_agent(
         &s,
         "busy",
-        &s.repo("busy-home"),
+        &s.worktree(&repo, "busy"),
         &[("FAKE_REVIEWER_MODE", "edit")],
     );
     assert_eq!(s.get(&quiet)["reviewer"], Value::Null);
@@ -2743,6 +2796,118 @@ fn a_reviewer_that_says_nothing_or_changes_files_is_marked() {
     s.ok(&["rm", &busy, "--force"]);
     assert_eq!(s.ok(&["reviewer"]), "no reviewer\n");
     assert_eq!(s.turns(&[&alpha])[0]["reviewing"], Value::Null);
+}
+
+#[test]
+fn each_project_has_its_own_reviewer() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let (app, api) = (s.repo("app"), s.repo("api"));
+    let rev_app = reviewer_agent(&s, "rev-app", &s.worktree(&app, "rev"), &[]);
+    let rev_api = reviewer_agent(&s, "rev-api", &s.worktree(&api, "rev"), &[]);
+    // Each takes its project's turns, and only those.
+    let alpha = agent_with_a_turn_in(&s, &app, "one");
+    let beta = agent_with_a_turn_in(&s, &api, "two");
+    s.eventually("both reviewed", Duration::from_secs(15), || {
+        let (a, b) = (notes_of(&s, &alpha), notes_of(&s, &beta));
+        (a[0].is_empty() || b[0].is_empty()).then(|| format!("{a:?} {b:?}"))
+    });
+    assert_eq!(notes_of(&s, &alpha)[0][0].0, format!("rev-app {rev_app}"));
+    assert_eq!(notes_of(&s, &beta)[0][0].0, format!("rev-api {rev_api}"));
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!(
+            "reviewer: rev-app {rev_app} (app)\nwaiting: nothing\nreviewer: rev-api {rev_api} (api)\nwaiting: nothing\n"
+        )
+    );
+    // A project with none: its turns are kept with no review.
+    let gamma = agent_with_a_turn_in(&s, &s.repo("web"), "three");
+    s.eventually("kept", Duration::from_secs(5), || {
+        let t = s.turns(&[&gamma]);
+        (t[0]["review"] != "kept").then(|| format!("{t:?}"))
+    });
+    assert!(notes_of(&s, &gamma)[0].is_empty());
+    // Another marked in app takes app's place; api's stays.
+    let second = reviewer_agent(&s, "second", &s.worktree(&app, "second"), &[]);
+    assert_eq!(s.get(&rev_app)["reviewer"], Value::Null);
+    assert_eq!(s.get(&rev_api)["reviewer"], true);
+    assert_eq!(s.get(&second)["reviewer"], true);
+    // One let go; the other stays.
+    s.ok(&["reviewer", &rev_api, "--off"]);
+    assert_eq!(
+        s.ok(&["reviewer"]),
+        format!("reviewer: second {second}\nwaiting: nothing\n")
+    );
+    // Asked about a turn in a project with no reviewer, it says how to get one.
+    let out = s.cli(&["ask", &beta, "1"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no reviewer for its project"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn reviewer_start_starts_one_for_the_project_here_in_a_worktree() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let repo = s.repo("app");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let start = |dir: &Path| {
+        s.cmd()
+            .current_dir(dir)
+            .env("ODNU_BIN", BIN)
+            .args(["reviewer", "--start", "--", "sh", FAKE_REVIEWER_AGENT])
+            .output()
+            .unwrap()
+    };
+    // From a folder in the project, with a program of its own instead of Claude Code.
+    let out = start(&repo.join("src"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("reviewer {id} reviews app now.")),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t = s.get(&id);
+    assert_eq!(t["name"], "reviewer");
+    assert_eq!(t["reviewer"], true);
+    assert_eq!(t["project"]["name"], "app");
+    assert!(
+        t["worktree"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("app.worktrees/reviewer")),
+        "{t}"
+    );
+    // Again: there is one already.
+    let out = start(&repo);
+    assert_eq!(first_field(&String::from_utf8_lossy(&out.stdout)), id);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reviews app already"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // It takes the project's turns.
+    s.eventually("ready", Duration::from_secs(5), || {
+        (s.get(&id)["summary"] != "idle").then(|| s.get(&id).to_string())
+    });
+    let alpha = agent_with_a_turn_in(&s, &repo, "one");
+    s.eventually("reviewed", Duration::from_secs(15), || {
+        let notes = notes_of(&s, &alpha);
+        (notes[0].is_empty()).then(|| format!("{notes:?}"))
+    });
+    assert_eq!(notes_of(&s, &alpha)[0][0].0, format!("reviewer {id}"));
+    // Outside every repository there is nothing to start.
+    let out = start(&s.dir);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is in no git repository"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

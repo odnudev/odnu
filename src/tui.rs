@@ -3413,22 +3413,22 @@ impl Ui {
         );
         let kept = r.items.iter().filter(|t| t.review == "kept").count();
         let n = r.items.len() - kept;
-        // Who reviews them, when an agent was marked as the reviewer, and whether it
-        // can: one that isn't running takes nothing.
-        let by = self
+        // Who reviews them, when agents were marked as reviewers (one per project), and
+        // whether they can: one that isn't running takes nothing.
+        let marked: Vec<String> = self
             .terms
             .iter()
-            .find(|t| t.reviewer)
+            .filter(|t| t.reviewer)
             .map(|t| {
-                let off = !matches!(t.life.as_str(), "running" | "restarting" | "waiting");
-                format!(
-                    " · reviewer {} {}{}",
-                    t.name,
-                    t.id,
-                    if off { " isn't running" } else { "" }
-                )
+                let off = if runs(t) { "" } else { " isn't running" };
+                format!("{} {}{off}", t.name, t.id)
             })
-            .unwrap_or_default();
+            .collect();
+        let by = match marked.len() {
+            0 => String::new(),
+            1 => format!(" · reviewer {}", marked[0]),
+            _ => format!(" · reviewers {}", marked.join(", ")),
+        };
         let waiting = match n {
             0 => "nothing waiting".to_string(),
             1 => "1 turn waiting".to_string(),

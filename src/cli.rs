@@ -1046,54 +1046,83 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Reviewer { id, off } => {
+        Cmd::Reviewer {
+            id,
+            off,
+            start,
+            argv,
+        } => {
             let client = open().await?;
+            if start {
+                return start_reviewer(&client, local, argv).await;
+            }
             let r = client
                 .call("turns.reviewer", json!({"id": id, "off": off}))
                 .await?;
-            let Some(rid) = r["reviewer"]["id"].as_str() else {
+            // A server from before reviewers were per project says it of its one.
+            let list = match r["reviewers"].as_array() {
+                Some(list) => list.clone(),
+                None => r["reviewer"]
+                    .as_object()
+                    .map(|one| {
+                        let mut one = Value::Object(one.clone());
+                        one["task"] = r["task"].clone();
+                        one["waiting"] = r["waiting"].clone();
+                        vec![one]
+                    })
+                    .unwrap_or_default(),
+            };
+            if list.is_empty() {
                 outln!("no reviewer");
                 return Ok(0);
-            };
-            outln!(
-                "reviewer: {} {rid}",
-                r["reviewer"]["name"].as_str().unwrap_or("")
-            );
-            if r["reviewer"]["running"] == false {
-                outln!(
-                    "not running: turns go on without review; Ctrl-b r or `odnu restart {rid}` starts it again"
-                );
             }
-            if let Some(task) = r["task"].as_object() {
-                let turns: Vec<String> = task["turns"]
+            for rv in &list {
+                let rid = rv["id"].as_str().unwrap_or("");
+                // With more than one, each says its project.
+                let project = match rv["project"]["name"].as_str() {
+                    Some(p) if list.len() > 1 => format!(" ({p})"),
+                    _ => String::new(),
+                };
+                outln!(
+                    "reviewer: {} {rid}{project}",
+                    rv["name"].as_str().unwrap_or("")
+                );
+                if rv["running"] == false {
+                    outln!(
+                        "not running: turns go on without review; Ctrl-b r or `odnu restart {rid}` starts it again"
+                    );
+                }
+                if let Some(task) = rv["task"].as_object() {
+                    let turns: Vec<String> = task["turns"]
+                        .as_array()
+                        .map(|a| a.iter().map(|n| n.to_string()).collect())
+                        .unwrap_or_default();
+                    outln!(
+                        "reviewing: {} turn{} {}",
+                        task["terminal"].as_str().unwrap_or(""),
+                        if turns.len() == 1 { "" } else { "s" },
+                        turns.join(", ")
+                    );
+                }
+                let waiting: Vec<String> = rv["waiting"]
                     .as_array()
-                    .map(|a| a.iter().map(|n| n.to_string()).collect())
+                    .map(|a| {
+                        a.iter()
+                            .map(|w| {
+                                format!(
+                                    "{} turn {}",
+                                    w["terminal"].as_str().unwrap_or(""),
+                                    w["turn"]
+                                )
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
-                outln!(
-                    "reviewing: {} turn{} {}",
-                    task["terminal"].as_str().unwrap_or(""),
-                    if turns.len() == 1 { "" } else { "s" },
-                    turns.join(", ")
-                );
-            }
-            let waiting: Vec<String> = r["waiting"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|w| {
-                            format!(
-                                "{} turn {}",
-                                w["terminal"].as_str().unwrap_or(""),
-                                w["turn"]
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if waiting.is_empty() {
-                outln!("waiting: nothing");
-            } else {
-                outln!("waiting: {}", waiting.join(", "));
+                if waiting.is_empty() {
+                    outln!("waiting: nothing");
+                } else {
+                    outln!("waiting: {}", waiting.join(", "));
+                }
             }
             Ok(0)
         }
@@ -1670,6 +1699,155 @@ async fn review(
     Ok(0)
 }
 
+/// What a reviewer started by `odnu reviewer --start` may run in its copy of the
+/// project at `root`, besides reading: the project's own checks, found from the files
+/// that say how it is built, and what installs what they need in a fresh worktree.
+/// Each is a Claude Code permission pattern for the shell.
+fn reviewer_checks(root: &std::path::Path) -> Vec<String> {
+    let has = |f: &str| root.join(f).is_file();
+    let mut checks: Vec<String> = Vec::new();
+    if has("package.json") {
+        let scripts: Vec<String> = std::fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| {
+                v["scripts"]
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+            })
+            .unwrap_or_default();
+        let (tool, install) = if has("pnpm-lock.yaml") {
+            ("pnpm", "pnpm install --frozen-lockfile")
+        } else if has("yarn.lock") {
+            ("yarn", "yarn install --frozen-lockfile")
+        } else if has("bun.lock") || has("bun.lockb") {
+            ("bun", "bun install --frozen-lockfile")
+        } else if has("package-lock.json") {
+            ("npm", "npm ci")
+        } else {
+            ("npm", "npm install")
+        };
+        checks.push(install.into());
+        for script in ["test", "lint", "typecheck", "check"] {
+            if scripts.iter().any(|k| k == script) {
+                checks.push(match (tool, script) {
+                    ("npm", "test") => "npm test".into(),
+                    ("npm" | "bun", _) => format!("{tool} run {script}"),
+                    _ => format!("{tool} {script}"),
+                });
+            }
+        }
+    }
+    if has("Cargo.toml") {
+        checks.extend(["cargo test", "cargo test *", "cargo clippy *"].map(String::from));
+    }
+    if has("go.mod") {
+        checks.extend(["go test ./...", "go vet ./..."].map(String::from));
+    }
+    if has("pyproject.toml") || has("pytest.ini") || has("setup.py") {
+        checks.extend(["pytest", "pytest *"].map(String::from));
+    }
+    let make_test = std::fs::read_to_string(root.join("Makefile"))
+        .is_ok_and(|t| t.lines().any(|l| l.starts_with("test:")));
+    if make_test {
+        checks.push("make test".into());
+    }
+    checks
+}
+
+/// Claude Code as a reviewer: no project settings or MCP servers of the folder it
+/// reads, nothing written, asking nothing, and only `odnu show`, `odnu note` and the
+/// project's `checks` run.
+fn reviewer_argv(checks: &[String]) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "claude",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--permission-mode",
+        "dontAsk",
+        "--disallowedTools",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "--allowedTools",
+        "Bash(odnu show *)",
+        "Bash(odnu note *)",
+    ]
+    .map(String::from)
+    .into();
+    argv.extend(checks.iter().map(|c| format!("Bash({c})")));
+    argv
+}
+
+/// `odnu reviewer --start`: a reviewer for the project this folder is in, in a
+/// worktree of its own, marked as that project's. Claude Code by default (see
+/// [`reviewer_argv`]), else the program given.
+async fn start_reviewer(client: &Client, local: bool, argv: Vec<String>) -> Result<i32> {
+    if !local {
+        bail!("--start starts a reviewer for a folder on this machine: run it there");
+    }
+    let here = std::env::current_dir()?;
+    let root = crate::worktree::project_root(&here).ok_or_else(|| {
+        anyhow!(
+            "{} is in no git repository: a reviewer works in a worktree of the project's",
+            here.display()
+        )
+    })?;
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let r = client.call("turns.reviewer", json!({})).await?;
+    let mine = r["reviewers"].as_array().and_then(|list| {
+        list.iter()
+            .find(|rv| rv["project"]["root"].as_str() == Some(&root.display().to_string()))
+    });
+    if let Some(rv) = mine {
+        outln!(
+            "{}\t{}",
+            rv["id"].as_str().unwrap_or(""),
+            rv["name"].as_str().unwrap_or("")
+        );
+        eprintln!(
+            "{} {} reviews {} already",
+            rv["name"].as_str().unwrap_or(""),
+            rv["id"].as_str().unwrap_or(""),
+            rv["project"]["name"].as_str().unwrap_or("")
+        );
+        return Ok(0);
+    }
+    let claude = argv.is_empty();
+    let checks = reviewer_checks(&root);
+    let argv = if claude { reviewer_argv(&checks) } else { argv };
+    let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((120, 40));
+    let params = json!({
+        "argv": argv, "cwd": root.display().to_string(),
+        "env": std::env::vars().collect::<BTreeMap<_, _>>(),
+        "name": "reviewer", "parent": parent(), "rows": rows, "cols": cols,
+        "worktree": "",
+    });
+    let reply = client.call("terminal.run", params).await?;
+    let t = info(reply.clone())?;
+    for line in started_where(&t, &reply) {
+        eprintln!("{line}");
+    }
+    client.call("turns.reviewer", json!({"id": t.id})).await?;
+    outln!("{}\t{}", t.id, t.name);
+    let project = t
+        .project
+        .as_ref()
+        .map_or("this project", |p| p.name.as_str());
+    eprintln!("{} {} reviews {project} now.", t.name, t.id);
+    if claude {
+        if !checks.is_empty() {
+            eprintln!("Besides reading, it may run: {}.", checks.join(", "));
+        }
+        eprintln!(
+            "Claude Code asks a question or two the first time: answer them in its terminal ({}), then it takes turns.",
+            t.id
+        );
+    }
+    Ok(0)
+}
+
 /// What `odnu run` says about where it started the program: in a worktree of its own,
 /// or in a checkout where other agents work too.
 pub(crate) fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
@@ -1921,4 +2099,61 @@ fn report_wait(v: Value, as_json: bool) -> Result<i32> {
         outln!("{reason}");
     }
     Ok(if reason == "timeout" { 124 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reviewer_argv, reviewer_checks};
+    use std::fs;
+
+    #[test]
+    fn a_reviewer_may_run_the_checks_its_project_has() {
+        let dir = std::env::temp_dir().join(format!("odnu-checks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(reviewer_checks(&dir).is_empty());
+        // The scripts it has, after what installs what they need.
+        fs::write(
+            dir.join("package.json"),
+            r#"{"scripts": {"test": "vitest run", "lint": "eslint .", "dev": "next dev"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reviewer_checks(&dir),
+            ["npm install", "npm test", "npm run lint"]
+        );
+        fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(
+            reviewer_checks(&dir),
+            ["npm ci", "npm test", "npm run lint"]
+        );
+        fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(
+            reviewer_checks(&dir),
+            ["pnpm install --frozen-lockfile", "pnpm test", "pnpm lint"]
+        );
+        for f in ["pnpm-lock.yaml", "package-lock.json", "package.json"] {
+            fs::remove_file(dir.join(f)).unwrap();
+        }
+        fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(dir.join("Makefile"), "build:\n\ttrue\ntest:\n\ttrue\n").unwrap();
+        assert_eq!(
+            reviewer_checks(&dir),
+            ["cargo test", "cargo test *", "cargo clippy *", "make test"]
+        );
+        // Claude Code, reading, writing nothing, asking nothing, and running those.
+        let argv = reviewer_argv(&["npm test".into()]);
+        assert_eq!(argv[0], "claude");
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"])
+        );
+        assert!(
+            argv.windows(4)
+                .any(|w| w == ["--disallowedTools", "Edit", "Write", "NotebookEdit"])
+        );
+        assert!(argv.contains(&"Bash(odnu note *)".to_string()));
+        assert_eq!(argv.last().unwrap(), "Bash(npm test)");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

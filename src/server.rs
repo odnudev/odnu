@@ -846,6 +846,11 @@ impl Term {
         format!("t{}", self.id)
     }
 
+    /// The root of the project it works in.
+    fn project_root(&self) -> Option<PathBuf> {
+        self.project.as_ref().map(|p| PathBuf::from(&p.root))
+    }
+
     /// What a holder hands to the next server about this terminal: enough to take it
     /// over if nothing else remembers it.
     fn meta(&self) -> Value {
@@ -1171,8 +1176,8 @@ pub struct Core {
     reviews: std::sync::mpsc::Sender<(u64, u32, bool)>,
     /// Turns waiting for the reviewer agent, in order; asked ones go first.
     review_queue: VecDeque<(u64, u32)>,
-    /// What the reviewer agent was given and hasn't answered yet.
-    review_task: Option<ReviewTask>,
+    /// What each reviewer agent was given and hasn't answered yet, by reviewer.
+    review_tasks: BTreeMap<u64, ReviewTask>,
     /// Turns waiting for a second look: the agent's later turn that may answer the
     /// reviewer's ⚑ or ✗ on them.
     review_again: HashMap<(u64, u32), u32>,
@@ -1221,7 +1226,10 @@ struct ReviewTask {
 #[serde(default)]
 struct SavedReviews {
     queue: Vec<(u64, u32)>,
+    /// The one task of a layout from before reviewers were per project: read, not written.
+    #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<SavedTask>,
+    tasks: Vec<SavedTask>,
     again: Vec<(u64, u32, u32)>,
 }
 
@@ -1276,15 +1284,27 @@ fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Core> {
 }
 
 impl Core {
-    /// The reviewer agent's terminal, if one is marked.
-    fn reviewer_id(&self) -> Option<u64> {
-        self.terms.values().find(|t| t.reviewer).map(|t| t.id)
+    /// The reviewer agents, each for the project it works in.
+    fn reviewers(&self) -> Vec<u64> {
+        self.terms
+            .values()
+            .filter(|t| t.reviewer)
+            .map(|t| t.id)
+            .collect()
     }
 
-    /// The reviewer agent's terminal, if one is marked and a review can come from it
-    /// ([`reviews_from`]). One that isn't running stays marked and takes nothing.
-    fn reviewer_on(&self) -> Option<u64> {
-        self.reviewer_id()
+    /// The reviewer agent marked for the project whose root is `root`.
+    fn reviewer_for(&self, root: &Path) -> Option<u64> {
+        self.terms
+            .values()
+            .find(|t| t.reviewer && t.project_root().as_deref() == Some(root))
+            .map(|t| t.id)
+    }
+
+    /// The same, if a review can come from it ([`reviews_from`]). One that isn't
+    /// running stays marked and takes nothing.
+    fn reviewer_on_for(&self, root: &Path) -> Option<u64> {
+        self.reviewer_for(root)
             .filter(|r| reviews_from(&self.terms[r].life))
     }
 
@@ -1298,12 +1318,17 @@ impl Core {
         again.sort_unstable();
         SavedReviews {
             queue: self.review_queue.iter().copied().collect(),
-            task: self.review_task.as_ref().map(|k| SavedTask {
-                reviewer: k.reviewer,
-                term: k.term,
-                turns: k.turns.clone(),
-                sent_ms: k.sent_ms,
-            }),
+            task: None,
+            tasks: self
+                .review_tasks
+                .values()
+                .map(|k| SavedTask {
+                    reviewer: k.reviewer,
+                    term: k.term,
+                    turns: k.turns.clone(),
+                    sent_ms: k.sent_ms,
+                })
+                .collect(),
             again,
         }
     }
@@ -2513,9 +2538,12 @@ async fn dispatch(
         }),
         "turns.ask" => params::<TurnsParams>(p).and_then(|q| {
             let mut core = lock(shared);
-            let marked = core.reviewer_id();
-            // A reviewer that isn't running can't answer: the command does, if set.
-            let reviewer = core.reviewer_on();
+            let (term, n) = find_turn(&core, &q)?;
+            // Its project's reviewer agent answers; one that isn't running can't, and the
+            // command does, if set.
+            let project = turn_project(&core, term, n);
+            let marked = project.as_deref().and_then(|p| core.reviewer_for(p));
+            let reviewer = project.as_deref().and_then(|p| core.reviewer_on_for(p));
             let by = match reviewer {
                 Some(r) => format!("{} {}", core.terms[&r].name, core.terms[&r].label()),
                 None => core.config.review.by(),
@@ -2533,15 +2561,14 @@ async fn dispatch(
                                 t.label()
                             )
                         }
-                        None => "no reviewer: mark an agent with `odnu reviewer ID`, or set `command` under [review] in the config, then `odnu server stop`".into(),
+                        None => "no reviewer for its project: start one there with `odnu reviewer --start` or mark an agent with `odnu reviewer ID`, or set `command` under [review] in the config, then `odnu server stop`".into(),
                     },
                 ));
             }
-            let (term, n) = find_turn(&core, &q)?;
             let t = &core.terms[&term];
             let label = t.label();
             let tr = &t.turns[n as usize - 1];
-            if marked == Some(term) {
+            if t.reviewer {
                 return Err((code::PARAMS, format!("{label} is the reviewer: its own turns aren't reviewed")));
             }
             if tr.ended_ms.is_none() {
@@ -2567,28 +2594,32 @@ async fn dispatch(
         }),
         "turns.reviewer" => params::<ReviewerParams>(p).and_then(|q| {
             let mut core = lock(shared);
-            let wanted = match (q.id.as_deref().filter(|s| !s.is_empty()), q.off) {
-                (Some(_), true) => return Err((code::PARAMS, "give an id or off, not both".into())),
+            match (q.id.as_deref().filter(|s| !s.is_empty()), q.off) {
+                (Some(k), true) => {
+                    let id = core.find(k).ok_or_else(|| not_found(k))?;
+                    unmark_reviewer(&mut core, id);
+                }
                 (Some(k), false) => {
                     let id = core.find(k).ok_or_else(|| not_found(k))?;
                     let t = &core.terms[&id];
-                    if t.restored || !t.ledger_on {
+                    if t.restored || !t.ledger_on || t.project.is_none() {
                         let why = if t.restored {
                             "holds an earlier run's turns and runs nothing"
-                        } else {
+                        } else if !t.ledger_on {
                             "runs without the turn ledger, which tells when it is done"
+                        } else {
+                            "works in no project Odnu knows yet"
                         };
-                        return Err((code::PARAMS, format!("{} {why}: it can't be the reviewer", t.label())));
+                        return Err((code::PARAMS, format!("{} {why}: it can't be a reviewer", t.label())));
                     }
-                    Some(Some(id))
+                    mark_reviewer(&mut core, id);
                 }
-                (None, true) => Some(None),
-                (None, false) => None,
-            };
-            if let Some(new) = wanted
-                && new != core.reviewer_id()
-            {
-                set_reviewer(&mut core, new);
+                (None, true) => {
+                    for r in core.reviewers() {
+                        unmark_reviewer(&mut core, r);
+                    }
+                }
+                (None, false) => {}
             }
             Ok(reviewer_info(&core))
         }),
@@ -2912,9 +2943,7 @@ async fn rm(shared: &Shared, p: Value) -> Reply {
             }
             kill_term(&mut core, id);
         }
-        if core.terms[&id].reviewer {
-            set_reviewer(&mut core, None);
-        }
+        unmark_reviewer(&mut core, id);
         core.emit(id, "removed", vec![]);
         let t = core.terms.remove(&id).unwrap();
         core.save_layout();
@@ -4877,12 +4906,17 @@ fn ledger_worker(
                     ),
                     _ => Vec::new(),
                 };
+                // The project the turn is in: its reviewer agent, if it has one, takes it.
+                let project = repo
+                    .as_ref()
+                    .map(|r| worktree::project_root(&r.root).unwrap_or_else(|| r.root.clone()));
                 let mut core = lock(&shared);
-                let marked = core.reviewer_id();
+                let marked = project.as_deref().and_then(|p| core.reviewer_for(p));
+                let is_reviewer = core.terms.get(&term).is_some_and(|t| t.reviewer);
                 // A reviewer agent takes every review, and the command waits: one whose
                 // program runs. One that doesn't would hold the turn for a review that
                 // can't come, so the turn goes on without one, and says why.
-                let reviewer = core.reviewer_on();
+                let reviewer = project.as_deref().and_then(|p| core.reviewer_on_for(p));
                 let gone = marked
                     .filter(|r| reviewer.is_none() && *r != term)
                     .map(|r| format!("{} {}", core.terms[&r].name, core.terms[&r].label()));
@@ -4970,7 +5004,7 @@ fn ledger_worker(
                 // The reviewer's own turn: it should have changed nothing, unless in its
                 // own copy, which Odnu refreshes for each task: what its checks write
                 // there is no one else's work, so there is nothing to keep or undo.
-                let own_changes = marked == Some(term) && tr.review == Review::Unreviewed;
+                let own_changes = is_reviewer && tr.review == Review::Unreviewed;
                 let in_copy = own_changes
                     && t.copied
                     && t.worktree
@@ -5006,7 +5040,7 @@ fn ledger_worker(
                         format!("No review: {who} isn't running."),
                     );
                 }
-                if marked == Some(term) {
+                if is_reviewer {
                     if in_copy {
                         odnu_note(
                             &core,
@@ -5141,8 +5175,8 @@ fn ledger_worker(
             } => {
                 let result = {
                     let mut core = lock(&shared);
-                    // The reviewer agent's answer takes the turn off its hands.
-                    if from.is_some() && from == core.reviewer_id() {
+                    // A reviewer agent's answer takes the turn off its hands.
+                    if from.is_some_and(|f| core.terms.get(&f).is_some_and(|t| t.reviewer)) {
                         unqueue_review(&mut core, term, turn);
                     }
                     match core.terms.get_mut(&term) {
@@ -5388,81 +5422,127 @@ fn unqueue_review(core: &mut Core, term: u64, turn: u32) -> bool {
     let before = core.review_queue.len();
     core.review_queue.retain(|x| *x != (term, turn));
     let mut found = core.review_queue.len() != before;
-    let mut emptied = false;
-    if let Some(task) = core.review_task.as_mut().filter(|k| k.term == term)
-        && let Some(i) = task.turns.iter().position(|n| *n == turn)
-    {
-        task.turns.remove(i);
-        emptied = task.turns.is_empty();
-        found = true;
+    for task in core.review_tasks.values_mut().filter(|k| k.term == term) {
+        if let Some(i) = task.turns.iter().position(|n| *n == turn) {
+            task.turns.remove(i);
+            found = true;
+        }
     }
-    if emptied {
-        core.review_task = None;
-    }
+    core.review_tasks.retain(|_, k| !k.turns.is_empty());
     if found {
         not_reviewing(core, term, turn);
     }
     found
 }
 
-/// Mark `new` as the reviewer agent, or none. What the last one had in hand goes back
-/// to the front of the queue; with none, nothing waits any more.
-fn set_reviewer(core: &mut Core, new: Option<u64>) {
-    let changed: Vec<u64> = core
-        .terms
-        .values_mut()
-        .filter(|t| t.reviewer != (Some(t.id) == new))
-        .map(|t| {
-            t.reviewer = !t.reviewer;
-            t.id
-        })
+/// The project a turn is in: the repository of the checkout it was recorded in (a
+/// worktree's is the repository it came from), else its terminal's.
+fn turn_project(core: &Core, term: u64, n: u32) -> Option<PathBuf> {
+    let t = core.terms.get(&term)?;
+    let tr = t.turns.get((n as usize).checked_sub(1)?)?;
+    match &tr.repo {
+        Some(repo) => Some(worktree::project_root(repo).unwrap_or_else(|| repo.clone())),
+        None => t.project_root(),
+    }
+}
+
+/// Mark `id` as the reviewer agent of the project it works in. One marked for that
+/// project before lets go: what it had in hand goes back to the front of the queue, for
+/// this one. Its own turns aren't reviewed.
+fn mark_reviewer(core: &mut Core, id: u64) {
+    let root = core.terms[&id].project_root();
+    let before: Vec<u64> = core
+        .reviewers()
+        .into_iter()
+        .filter(|r| *r != id && core.terms[r].project_root() == root)
         .collect();
-    if let Some(task) = core.review_task.take() {
-        for n in task.turns.iter().rev() {
-            core.review_queue.push_front((task.term, *n));
+    for r in before {
+        core.terms.get_mut(&r).unwrap().reviewer = false;
+        if let Some(task) = core.review_tasks.remove(&r) {
+            for n in task.turns.iter().rev() {
+                core.review_queue.push_front((task.term, *n));
+            }
         }
+        core.emit(r, "updated", vec!["reviewer"]);
     }
-    let dropped: Vec<(u64, u32)> = match new {
-        // Its own turns aren't reviewed.
-        Some(r) => core
-            .review_queue
-            .iter()
-            .filter(|x| x.0 == r)
-            .copied()
-            .collect(),
-        None => core.review_queue.iter().copied().collect(),
-    };
-    for (term, turn) in dropped {
-        unqueue_review(core, term, turn);
-    }
-    if new.is_none() {
-        core.review_again.clear();
-        // No review is coming now: what waited only for one is kept, as far as it can be.
-        for root in waiting_roots(core) {
-            settle(core, &root, false);
-        }
-    }
-    for id in changed {
+    if !core.terms[&id].reviewer {
+        core.terms.get_mut(&id).unwrap().reviewer = true;
         core.emit(id, "updated", vec!["reviewer"]);
+    }
+    let own: Vec<(u64, u32)> = core
+        .review_queue
+        .iter()
+        .filter(|x| x.0 == id)
+        .copied()
+        .collect();
+    for (term, turn) in own {
+        unqueue_review(core, term, turn);
     }
     core.save_layout();
 }
 
-/// The reviewer agent and its work: `turns.reviewer`'s answer.
-fn reviewer_info(core: &Core) -> Value {
-    let reviewer = core.reviewer_id().map(|r| {
-        let t = &core.terms[&r];
-        json!({"id": t.label(), "name": t.name, "running": reviews_from(&t.life)})
-    });
-    let task = core.review_task.as_ref().map(
-        |k| json!({"terminal": format!("t{}", k.term), "turns": k.turns, "sent_ms": k.sent_ms}),
+/// Let `id` be a reviewer agent no more. No review is coming in its project now: what
+/// waited for one there is taken off its hands, and kept as far as it can be.
+fn unmark_reviewer(core: &mut Core, id: u64) {
+    let Some(t) = core.terms.get_mut(&id).filter(|t| t.reviewer) else {
+        return;
+    };
+    t.reviewer = false;
+    let root = t.project_root();
+    core.emit(id, "updated", vec!["reviewer"]);
+    let mut waited: Vec<(u64, u32)> = core
+        .review_tasks
+        .get(&id)
+        .map(|k| k.turns.iter().map(|n| (k.term, *n)).collect())
+        .unwrap_or_default();
+    waited.extend(
+        core.review_queue
+            .iter()
+            .copied()
+            .filter(|(term, n)| turn_project(core, *term, *n) == root),
     );
-    let waiting: Vec<Value> = core
-        .review_queue
-        .iter()
-        .map(|(term, turn)| json!({"terminal": format!("t{term}"), "turn": turn}))
+    for (term, n) in waited {
+        unqueue_review(core, term, n);
+    }
+    core.review_tasks.remove(&id);
+    for root in waiting_roots(core) {
+        settle(core, &root, false);
+    }
+    core.save_layout();
+}
+
+/// The reviewer agents and their work, each for its project: `turns.reviewer`'s
+/// answer. `reviewer`, `task` and `waiting` say it of the first, as they did when there
+/// was one.
+fn reviewer_info(core: &Core) -> Value {
+    let reviewers: Vec<Value> = core
+        .reviewers()
+        .into_iter()
+        .map(|r| {
+            let t = &core.terms[&r];
+            let root = t.project_root();
+            let task = core.review_tasks.get(&r).map(|k| {
+                json!({"terminal": format!("t{}", k.term), "turns": k.turns, "sent_ms": k.sent_ms})
+            });
+            let waiting: Vec<Value> = core
+                .review_queue
+                .iter()
+                .filter(|(term, n)| turn_project(core, *term, *n) == root)
+                .map(|(term, turn)| json!({"terminal": format!("t{term}"), "turn": turn}))
+                .collect();
+            json!({
+                "id": t.label(), "name": t.name, "running": reviews_from(&t.life),
+                "project": t.project, "task": task, "waiting": waiting,
+            })
+        })
         .collect();
-    json!({"reviewer": reviewer, "task": task, "waiting": waiting})
+    let first = reviewers.first();
+    json!({
+        "reviewers": reviewers,
+        "reviewer": first.map(|r| json!({"id": r["id"], "name": r["name"], "running": r["running"]})),
+        "task": first.map(|r| r["task"].clone()),
+        "waiting": first.map_or(json!([]), |r| r["waiting"].clone()),
+    })
 }
 
 /// A note from Odnu itself, through the ledger thread like any other, so it is saved
@@ -5583,43 +5663,55 @@ fn review_task_text(
     )
 }
 
-/// The reviewer agent `r` isn't running ([`reviews_from`]): what waited for it, the
-/// task in its hands and the queue, is taken off its hands, each turn with a note saying
-/// why, and kept as far as it can be, as no review is coming. It stays marked: Ctrl-b r
-/// starts it again, and the turns after that go to it.
-fn reviewer_gone(core: &mut Core, r: u64) {
-    let mut waited: Vec<(u64, u32)> = core
-        .review_task
-        .as_ref()
-        .map(|k| k.turns.iter().map(|n| (k.term, *n)).collect())
-        .unwrap_or_default();
-    waited.extend(core.review_queue.iter().copied());
-    if waited.is_empty() {
-        return;
+/// What can't be reviewed any more is taken off the reviewers' hands, each turn with
+/// a note saying why, and kept as far as it can be: the task of a reviewer agent that
+/// isn't running ([`reviews_from`]), and what waits in the queue for a project whose
+/// reviewer isn't running, or that has none any more. A reviewer that isn't running
+/// stays marked: Ctrl-b r starts it again, and the turns after that go to it.
+fn release_unreviewable(core: &mut Core) {
+    let off = |core: &Core, r: u64| !reviews_from(&core.terms[&r].life);
+    let mut waited: Vec<(u64, u32, String)> = Vec::new();
+    for (r, k) in &core.review_tasks {
+        if core.terms.get(r).is_none_or(|_| off(core, *r)) {
+            let why = gone_why(core, Some(*r));
+            waited.extend(k.turns.iter().map(|n| (k.term, *n, why.clone())));
+        }
     }
-    let who = {
-        let t = &core.terms[&r];
-        format!("{} {}", t.name, t.label())
-    };
-    for (term, n) in waited {
+    for &(term, n) in &core.review_queue {
+        let root = turn_project(core, term, n);
+        let r = root.as_deref().and_then(|p| core.reviewer_for(p));
+        if r.is_none_or(|r| off(core, r)) {
+            waited.push((term, n, gone_why(core, r)));
+        }
+    }
+    for (term, n, why) in waited {
         // The note settles the turn, now that it no longer waits.
         if unqueue_review(core, term, n) {
-            odnu_note(
-                core,
-                term,
-                n,
-                None,
-                format!("No review: {who} isn't running."),
-            );
+            odnu_note(core, term, n, None, why);
         }
     }
 }
 
-/// The ticker's part in the reviewer agent's work: a task it never started on is
-/// given up, and once it is free the next one goes to it.
-fn next_review_task(core: &mut Core, now: u64) -> Option<ReviewSend> {
-    let r = core.reviewer_id()?;
-    if let Some(task) = &core.review_task {
+/// Why a turn gets no review: its project's reviewer `r` isn't running, or it has none.
+fn gone_why(core: &Core, r: Option<u64>) -> String {
+    match r.and_then(|r| core.terms.get(&r)) {
+        Some(t) => format!("No review: {} {} isn't running.", t.name, t.label()),
+        None => "No review: its project has no reviewer any more.".into(),
+    }
+}
+
+/// The ticker's part in the reviewer agents' work: for each, a task it never started
+/// on is given up, and once it is free the next one of its project goes to it.
+fn next_review_tasks(core: &mut Core, now: u64) -> Vec<ReviewSend> {
+    core.reviewers()
+        .into_iter()
+        .filter_map(|r| next_review_task(core, r, now))
+        .collect()
+}
+
+/// The same for the reviewer agent `r`.
+fn next_review_task(core: &mut Core, r: u64, now: u64) -> Option<ReviewSend> {
+    if let Some(task) = core.review_tasks.get(&r) {
         let t = &core.terms[&r];
         let started =
             t.open_turn.is_some() || t.turns.last().is_some_and(|x| x.started_ms >= task.sent_ms);
@@ -5628,7 +5720,7 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<ReviewSend> {
             && reviewer_free(t, now)
         {
             let who = format!("{} {}", t.name, t.label());
-            let task = core.review_task.take().expect("checked above");
+            let task = core.review_tasks.remove(&r).expect("checked above");
             for n in task.turns {
                 not_reviewing(core, task.term, n);
                 odnu_note(
@@ -5657,15 +5749,27 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<ReviewSend> {
             .and_then(|t| t.turns.get((n as usize).checked_sub(1)?))
             .is_some()
     };
-    while let Some((term, n)) = core.review_queue.pop_front() {
-        if !there(core, term, n) {
-            continue;
-        }
-        // The same agent's turns waiting behind it go along.
+    let gone: Vec<(u64, u32)> = core
+        .review_queue
+        .iter()
+        .copied()
+        .filter(|(term, n)| !there(core, *term, *n))
+        .collect();
+    core.review_queue.retain(|x| !gone.contains(x));
+    // The first in line in its project: its project's turns only.
+    let root = core.terms[&r].project_root();
+    let mine = |core: &Core, term: u64, n: u32| term != r && turn_project(core, term, n) == root;
+    if let Some(at) = core
+        .review_queue
+        .iter()
+        .position(|(term, n)| mine(core, *term, *n))
+    {
+        let (term, n) = core.review_queue.remove(at).expect("found above");
+        // The same agent's turns of this project waiting behind it go along.
         let mut turns = vec![n];
         let mut rest = VecDeque::new();
         for (t2, n2) in std::mem::take(&mut core.review_queue) {
-            if t2 == term && turns.len() < REVIEW_TASK_TURNS && there(core, t2, n2) {
+            if t2 == term && turns.len() < REVIEW_TASK_TURNS && mine(core, t2, n2) {
                 turns.push(n2);
             } else {
                 rest.push_back((t2, n2));
@@ -5701,12 +5805,15 @@ fn next_review_task(core: &mut Core, now: u64) -> Option<ReviewSend> {
             again,
             copy,
         };
-        core.review_task = Some(ReviewTask {
-            reviewer: r,
-            term,
-            turns,
-            sent_ms: now,
-        });
+        core.review_tasks.insert(
+            r,
+            ReviewTask {
+                reviewer: r,
+                term,
+                turns,
+                sent_ms: now,
+            },
+        );
         return Some(send);
     }
     None
@@ -5792,11 +5899,7 @@ async fn send_review_task(shared: &Shared, task: ReviewSend) {
                         t.copied = true;
                     }
                     // Its minute to take the task up starts now.
-                    if let Some(rt) = core
-                        .review_task
-                        .as_mut()
-                        .filter(|rt| rt.reviewer == task.reviewer)
-                    {
+                    if let Some(rt) = core.review_tasks.get_mut(&task.reviewer) {
                         rt.sent_ms = now_ms();
                     }
                     Copy::Fresh(into.display().to_string(), n)
@@ -5827,8 +5930,9 @@ async fn send_review_task(shared: &Shared, task: ReviewSend) {
 /// Whether a turn that just finished gets a review without anyone asking: an agent
 /// marked as the reviewer can take it (its program runs), or the review command
 /// reviews every turn.
-fn review_coming(core: &Core) -> bool {
-    core.reviewer_on().is_some()
+fn review_coming(core: &Core, root: &Path) -> bool {
+    let project = worktree::project_root(root).unwrap_or_else(|| root.to_path_buf());
+    core.reviewer_on_for(&project).is_some()
         || core.config.review.every_turn && !core.config.review.command.is_empty()
 }
 
@@ -5891,7 +5995,7 @@ fn settle(core: &mut Core, root: &Path, by_you: bool) -> Settled {
     if !by_you && core.config.review.keep != Keep::Auto {
         return out;
     }
-    let coming = review_coming(core);
+    let coming = review_coming(core, root);
     for (term, n) in timeline(core, root) {
         let Some(t) = core.terms.get_mut(&term) else {
             continue;
@@ -6146,10 +6250,14 @@ fn stale_notes(shared: &Shared, repo: &ledger::Repo, stale: Stale) {
 /// The reviewer agent's turn that started at `started_ms` ended: what it was given and
 /// didn't answer is marked so.
 fn end_review_task(core: &mut Core, reviewer: u64, started_ms: u64) {
-    let Some(task) = core
-        .review_task
-        .take_if(|k| k.reviewer == reviewer && started_ms >= k.sent_ms)
-    else {
+    if !core
+        .review_tasks
+        .get(&reviewer)
+        .is_some_and(|k| started_ms >= k.sent_ms)
+    {
+        return;
+    }
+    let Some(task) = core.review_tasks.remove(&reviewer) else {
         return;
     };
     let who = core
@@ -6783,11 +6891,11 @@ fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>, reviews: Sa
 /// still stands comes back: not a turn that is gone or was undone, and nothing at all
 /// with no reviewer marked.
 fn take_up_reviews(core: &mut Core, saved: SavedReviews) {
-    let Some(r) = core.reviewer_id() else {
+    if core.reviewers().is_empty() {
         return;
-    };
+    }
     let stands = |core: &Core, term: u64, n: u32| {
-        term != r
+        !core.terms.get(&term).is_some_and(|t| t.reviewer)
             && core
                 .terms
                 .get(&term)
@@ -6795,7 +6903,7 @@ fn take_up_reviews(core: &mut Core, saved: SavedReviews) {
                 .is_some_and(|tr| tr.ended_ms.is_some() && tr.review != Review::Undone)
     };
     let mut back: Vec<(u64, u32)> = Vec::new();
-    if let Some(task) = saved.task {
+    for task in saved.task.into_iter().chain(saved.tasks) {
         let turns: Vec<u32> = task
             .turns
             .iter()
@@ -6803,15 +6911,19 @@ fn take_up_reviews(core: &mut Core, saved: SavedReviews) {
             .filter(|n| stands(core, task.term, *n))
             .collect();
         back.extend(turns.iter().map(|n| (task.term, *n)));
-        if task.reviewer == r && !turns.is_empty() {
-            core.review_task = Some(ReviewTask {
-                reviewer: r,
-                term: task.term,
-                turns,
-                sent_ms: task.sent_ms,
-            });
+        let still = core.terms.get(&task.reviewer).is_some_and(|t| t.reviewer);
+        if still && !turns.is_empty() && !core.review_tasks.contains_key(&task.reviewer) {
+            core.review_tasks.insert(
+                task.reviewer,
+                ReviewTask {
+                    reviewer: task.reviewer,
+                    term: task.term,
+                    turns,
+                    sent_ms: task.sent_ms,
+                },
+            );
         } else {
-            // Given to another reviewer: first in line for this one.
+            // Given to a reviewer that isn't one now: first in line for its project's.
             core.review_queue
                 .extend(turns.iter().map(|n| (task.term, *n)));
         }
@@ -6963,7 +7075,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         jobs,
         reviews,
         review_queue: VecDeque::new(),
-        review_task: None,
+        review_tasks: BTreeMap::new(),
         review_again: HashMap::new(),
         reviews_saved: SavedReviews::default(),
         termaxa_watch: termaxa::load_answer(&paths::state_dir()),
@@ -7075,13 +7187,9 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
                 look_at_what_runs(&mut core);
             }
             // A reviewer agent that isn't running holds nothing up.
-            if let Some(r) = core.reviewer_id()
-                && core.reviewer_on().is_none()
-            {
-                reviewer_gone(&mut core, r);
-            }
-            // The reviewer agent's next task, typed in once it is free.
-            if let Some(task) = next_review_task(&mut core, now) {
+            release_unreviewable(&mut core);
+            // Each reviewer agent's next task, typed in once it is free.
+            for task in next_review_tasks(&mut core, now) {
                 let shared = ticker.clone();
                 tokio::spawn(async move { send_review_task(&shared, task).await });
             }

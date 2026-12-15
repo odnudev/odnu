@@ -258,7 +258,7 @@ typed and what it prints instead, and are marked `inferred`:
 | `turns.rewind` | `id`, `turn`, `force?`, `dry?` | with `dry`: `turns[]` (TurnInfo), what it would undo, newest first. Else `applied, undone[]` (TurnInfo), `backup` (the files before the rewind), `stopped`: null, or the answer `turns.review` gave for the turn it couldn't undo, or `error, turn` (feature `turns.keep`) |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
 | `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started, by the reviewer agent if one is marked, else the review command (feature `turns.ask`) |
-| `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer) or `off?` (none); with neither, nothing changes | `reviewer` (`id, name`, or null), `task` (`terminal, turns[], sent_ms`: what it was given and hasn't answered, or null), `waiting[]` (`terminal, turn`, in order) (feature `turns.reviewer`) |
+| `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer of the project it works in) and `off?` (that one, or with no `id` every one, is no reviewer any more); with neither, nothing changes | `reviewers[]` (`id, name, running, project, task, waiting[]` each: `task` is `terminal, turns[], sent_ms`, what it was given and hasn't answered, or null; `waiting[]` its project's turns in the queue, `terminal, turn`, in order), and as before there were several, `reviewer` (`id, name, running` of the first, or null), `task` and `waiting[]` (its) (feature `turns.reviewer`) |
 
 - **undo** restores the turn's files to how they were before it, and **redo**
   re-applies them. Both refuse, with `applied: false` and the list of `conflicts`,
@@ -309,9 +309,12 @@ typed and what it prints instead, and are marked `inferred`:
   before its review starts is passed over. [A second opinion](https://odnu.dev/docs/second-opinion.html)
   describes what the command reads and how it answers.
 - **The reviewer agent** (`turns.reviewer`) is one terminal's agent that reviews the
-  others' turns. While one is marked, `turns.ask` queues the turn for it, ahead of
-  the rest, and the review command's `every_turn` waits. Every other terminal's turn
-  that ends `unreviewed` is queued. When the reviewer is free (running, no turn
+  others' turns in the project it works in (its `project`): each project has one at
+  most, and marking another there moves the mark. A turn's project is the one of the
+  checkout it was recorded in. While a project's reviewer runs, `turns.ask` queues a
+  turn of the project for it, ahead of the rest, and the review command's
+  `every_turn` waits there. Every other terminal's turn in the project that ends
+  `unreviewed` is queued; a turn in a project with none gets no review. When the reviewer is free (running, no turn
   open, its root record `idle`, `done` or `error`, or quiet when its turns are
   inferred, and nothing typed into it for 2 s), the server types in the next task as
   `terminal.send` does, text then Enter: one line naming the turn, `odnu show ID
@@ -322,8 +325,11 @@ typed and what it prints instead, and are marked `inferred`:
   by `odnu` saying there was no review. Its own turns are never queued, and one that
   changes files gets a note by `odnu` with the verdict `look`. An undone turn leaves
   the queue. While a turn is queued or in the task, it has `reviewing: true`.
-  Refused as the reviewer: a terminal restored from the ledger, or one without the
-  ledger. The mark is kept with the terminal across a server restart, and so are the
+  Refused as a reviewer: a terminal restored from the ledger, one without the
+  ledger, or one in no project yet. When a reviewer's program isn't running (it
+  ended, or was gone when the server started), its task and its project's queue are
+  let go, each turn with a note by `odnu` saying so, and the turns after go on as if
+  it had none, until it runs again. The mark is kept with the terminal across a server restart, and so are the
   task (with its `sent_ms`), the queue and the turns waiting for a second look: the
   server writes them down with its terminals as they change, so the next server, even
   after a crash, takes them up, leaving out a turn that is gone or undone. Removing

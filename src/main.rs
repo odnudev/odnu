@@ -333,14 +333,23 @@ pub enum Cmd {
     /// Show a turn as a review reads it: what the agent was asked, what it ran, how it
     /// ended, and its diff (default: the latest finished turn).
     Show { id: String, turn: Option<u32> },
-    /// Mark the agent in a terminal as the reviewer: every other agent's turn that
-    /// changes files goes to it as a task, and it answers with notes. Without an id,
-    /// show the reviewer and its queue.
+    /// Mark the agent in a terminal as the reviewer of the project it works in: each
+    /// other agent's turn there that changes files goes to it as a task, and it
+    /// answers with notes. Each project has its own. Without an id, show the reviewers
+    /// and what waits for each.
     Reviewer {
         id: Option<String>,
-        /// No reviewer any more.
-        #[arg(long, conflicts_with = "id")]
+        /// That terminal is a reviewer no more; without an id, none is.
+        #[arg(long)]
         off: bool,
+        /// Start a reviewer for the project this folder is in, in a worktree of its
+        /// own, and mark it: Claude Code, made to read and to run the project's own
+        /// checks only. A program after `--` runs instead.
+        #[arg(long, conflicts_with_all = ["id", "off"])]
+        start: bool,
+        /// With --start, the program to run, after `--`.
+        #[arg(last = true, requires = "start")]
+        argv: Vec<String>,
     },
     /// Show the notes on a turn (default: the latest finished turn).
     Notes {
