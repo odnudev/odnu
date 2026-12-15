@@ -9,6 +9,10 @@ program that ends or finishes within 3 seconds of you typing into it, the window
 `odnu wrap` ran in being closed, or the reviewer agent finishing a review (its answers
 come as notes). On Linux it takes a display: a server started over SSH sends none.
 
+Its title says which terminal needs you, where and for what: "claude in syncircles
+needs your permission", with the project the sidebar puts the terminal under, and the
+machine when it isn't this one. Its text is what the program said.
+
 ```toml
 # ~/.config/odnu/config.toml
 [notify]
@@ -40,7 +44,7 @@ macOS shows them as Script Editor's, and Windows as Windows PowerShell's: if non
 appear, check that their notifications are allowed.
 
 The terminals of the [other machines](other-machines.md) in the config are notified here
-too ("claude on box has a question"): the server follows each one while it runs,
+too ("claude in app on box has a question"): the server follows each one while it runs,
 reaching it as the TUI does and trying again when it goes away, and `odnu server status`
 says how each is (`"notify_machines": {"box": "up"}`). What needs you there when it
 answers, it doesn't tell you of again. A machine whose own server notifies too, on a

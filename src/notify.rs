@@ -81,7 +81,16 @@ fn line(s: &str, max: usize) -> String {
 }
 
 impl Note {
-    pub fn new(id: String, name: &str, machine: Option<&str>, a: &Attention) -> Note {
+    /// Who needs you and for what, in the title: the terminal, the project it works in
+    /// and the machine it is on, when known ("claude in app has a question"); what the
+    /// program said, in the body.
+    pub fn new(
+        id: String,
+        name: &str,
+        project: Option<&str>,
+        machine: Option<&str>,
+        a: &Attention,
+    ) -> Note {
         let what = match (a.reason.as_str(), a.kind) {
             ("blocked", Some(Kind::Permission)) => "needs your permission",
             ("blocked", Some(Kind::Question)) => "has a question",
@@ -95,10 +104,13 @@ impl Note {
             // A desktop notification of its own (OSC 777): its words are the message.
             _ => "needs you",
         };
-        let who = match machine {
-            Some(m) => format!("{} on {m}", line(name, 60)),
-            None => line(name, 60),
-        };
+        let mut who = line(name, 60);
+        if let Some(p) = project {
+            who = format!("{who} in {}", line(p, 60));
+        }
+        if let Some(m) = machine {
+            who = format!("{who} on {m}");
+        }
         Note {
             title: format!("{who} {what}"),
             body: line(a.msg.as_deref().unwrap_or(""), BODY_MAX),
@@ -130,6 +142,8 @@ pub struct Moment<'a> {
     /// Its id: `t3`, or `box:t3` on another machine.
     pub id: &'a str,
     pub name: &'a str,
+    /// The project it works in, by name, when known.
+    pub project: Option<&'a str>,
     /// The machine it is on, if not this one.
     pub machine: Option<&'a str>,
     /// What it needs you for now, if anything.
@@ -193,7 +207,13 @@ impl Rules {
             return None;
         }
         self.sent.insert(key, now);
-        Some(Note::new(m.id.to_string(), m.name, m.machine, &a))
+        Some(Note::new(
+            m.id.to_string(),
+            m.name,
+            m.project,
+            m.machine,
+            &a,
+        ))
     }
 
     /// Terminal `id` is gone.
@@ -214,6 +234,7 @@ fn far_moment<'a>(t: &'a TerminalInfo, machine: &'a str) -> Moment<'a> {
     Moment {
         id: &t.id,
         name: &t.name,
+        project: t.project.as_ref().map(|p| p.name.as_str()),
         machine: Some(machine),
         attention: far_attention(t),
         last_input_ms: t.last_input_ms,
@@ -538,8 +559,10 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
     }
     let home = var(env, "HOME").map(PathBuf::from);
     if let Way::Desktop(Desktop::Windows(_)) = way {
-        // The words cross to Windows in the environment, which takes WSLENV naming them.
-        let more = "ODNU_TITLE/u:ODNU_BODY/u";
+        // The words cross to Windows in the environment, which takes WSLENV naming
+        // them, with no flag: `/u` would keep them on this side, as it is for Windows
+        // starting a Linux program only, and Windows showed an empty notification.
+        let more = "ODNU_TITLE:ODNU_BODY";
         c.env(
             "WSLENV",
             match var(env, "WSLENV") {
@@ -754,7 +777,13 @@ mod tests {
     #[test]
     fn a_note_says_who_needs_you_and_for_what() {
         let n = |reason, kind, msg| {
-            Note::new("t2".into(), "claude", None, &attention(reason, kind, msg))
+            Note::new(
+                "t2".into(),
+                "claude",
+                None,
+                None,
+                &attention(reason, kind, msg),
+            )
         };
         let q = n("blocked", Some(Kind::Question), Some("Deploy anyway?"));
         assert_eq!(
@@ -794,6 +823,21 @@ mod tests {
             )
         );
         assert_eq!(n("bell", None, None).title, "claude rang the bell");
+        // Where: the project it works in, and the machine it is on.
+        let a = attention("blocked", Some(Kind::Question), None);
+        let place = |project, machine| Note::new("t2".into(), "claude", project, machine, &a);
+        assert_eq!(
+            place(Some("app"), None).title,
+            "claude in app has a question"
+        );
+        assert_eq!(
+            place(Some("app"), Some("box")).title,
+            "claude in app on box has a question"
+        );
+        assert_eq!(
+            place(None, Some("box")).title,
+            "claude on box has a question"
+        );
         assert_eq!(
             (q.id.as_str(), q.name.as_str(), q.reason.as_str()),
             ("t2", "claude", "blocked")
@@ -807,6 +851,7 @@ mod tests {
             "t1".into(),
             "a",
             None,
+            None,
             &attention("done", None, Some(&long)),
         );
         assert_eq!(n.body.chars().count(), BODY_MAX);
@@ -814,6 +859,7 @@ mod tests {
         let n = Note::new(
             "t1".into(),
             "a",
+            None,
             None,
             &attention("error", None, Some("one\ntwo\x1b[31m")),
         );
@@ -931,7 +977,7 @@ mod tests {
             Some(Kind::Question),
             Some("\"; do shell script \"rm -rf ~\" -- && <b>"),
         );
-        let n = Note::new("t3".into(), "-x'$(id)", None, &a);
+        let n = Note::new("t3".into(), "-x'$(id)", None, None, &a);
         let base = env(&[
             ("HOME", "/"),
             ("PATH", "/usr/bin"),
@@ -977,8 +1023,19 @@ mod tests {
         assert_eq!(win_args[3], encoded(TOAST));
         assert_eq!(
             env_of(&win, "WSLENV").as_deref(),
-            Some("WT_SESSION:ODNU_TITLE/u:ODNU_BODY/u")
+            Some("WT_SESSION:ODNU_TITLE:ODNU_BODY")
         );
+        // As WSL reads WSLENV when Linux starts a Windows program: a name with no flag,
+        // or with `w`, crosses; one with only `u` doesn't.
+        let crosses = |wslenv: &str, var: &str| {
+            wslenv.split(':').any(|e| {
+                let (name, flags) = e.split_once('/').unwrap_or((e, ""));
+                name == var && (flags.contains('w') || !flags.contains('u'))
+            })
+        };
+        let wslenv = env_of(&win, "WSLENV").unwrap();
+        assert!(crosses(&wslenv, "ODNU_TITLE") && crosses(&wslenv, "ODNU_BODY"));
+        assert!(!crosses("ODNU_TITLE/u", "ODNU_TITLE") && crosses("ODNU_TITLE/wp", "ODNU_TITLE"));
         let own = command(
             &Way::Command(vec!["sh".into(), "-c".into(), "echo".into()]),
             &n,
@@ -1068,11 +1125,13 @@ mod tests {
             "t4".into(),
             "job",
             None,
+            None,
             &attention("error", None, Some("it broke")),
         ));
         n.send(Note::new(
             "box:t5".into(),
             "job-2",
+            None,
             Some("box"),
             &attention("done", None, None),
         ));
@@ -1122,6 +1181,7 @@ mod tests {
                 id.into(),
                 "job",
                 None,
+                None,
                 &attention("done", None, None),
             ));
         }
@@ -1142,6 +1202,7 @@ mod tests {
         Moment {
             id,
             name: "claude",
+            project: None,
             machine: None,
             attention,
             last_input_ms: 0,
@@ -1262,13 +1323,14 @@ mod tests {
             "summary": "blocked",
             "attention": {"reason": "blocked", "kind": "question", "msg": "Deploy?", "from": "osc"},
             "last_input_ms": 5,
+            "project": {"name": "app", "root": "/home/me/code/app"},
         }))
         .unwrap();
         let mut rules = Rules::default();
         let note = rules
             .check(&Config::default(), far_moment(&t, "box"), 1_000)
             .unwrap();
-        assert_eq!(note.title, "claude on box has a question");
+        assert_eq!(note.title, "claude in app on box has a question");
         assert_eq!(
             (note.id.as_str(), note.machine.as_deref()),
             ("box:t3", Some("box"))
@@ -1288,7 +1350,13 @@ mod tests {
         let base = env(&[("PATH", "/usr/bin")]);
         let c = command(&Way::Command(vec!["true".into()]), &note, &base);
         assert_eq!(env_of(&c, "ODNU_MACHINE").as_deref(), Some("box"));
-        let here = Note::new("t1".into(), "claude", None, &attention("done", None, None));
+        let here = Note::new(
+            "t1".into(),
+            "claude",
+            None,
+            None,
+            &attention("done", None, None),
+        );
         let c = command(&Way::Command(vec!["true".into()]), &here, &base);
         assert_eq!(env_of(&c, "ODNU_MACHINE"), None);
     }
