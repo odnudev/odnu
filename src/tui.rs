@@ -3600,6 +3600,13 @@ impl Ui {
     }
 
     fn draw(&self, f: &mut Frame) {
+        // Laid out for the size the TUI last took (see `fit`). A terminal that changed
+        // since gets nothing this time and is drawn again at once, at its new size:
+        // drawing past its edge is a panic in ratatui. Under 3 rows there is no room.
+        let area = f.area();
+        if area.height < 3 || (area.width, area.height) != (self.width, self.height) {
+            return;
+        }
         let l = self.layout();
         if self.review.is_some() {
             let area = f.area();
@@ -3665,6 +3672,21 @@ impl Ui {
         }
         if let Some(pos) = cursor {
             f.set_cursor_position(pos);
+        }
+    }
+
+    /// Takes the terminal's size as it is now, should a resize have gone unheard: one
+    /// that came before the TUI listened for them, as when it starts in a pane that is
+    /// laid out again meanwhile, or one whose signal waits behind other events.
+    async fn fit(&mut self) {
+        let Ok((w, h)) = crossterm::terminal::size() else {
+            return;
+        };
+        if (w, h) != (self.width, self.height) {
+            self.width = w;
+            self.height = h;
+            self.side_follows = None;
+            self.resize_view().await;
         }
     }
 
@@ -4050,10 +4072,15 @@ async fn event_loop(
     let mut dirty = true;
     loop {
         if dirty {
+            ui.fit().await;
             ui.follow_selection();
             ui.save_layout();
             ui.sync_moves();
-            terminal.draw(|f| ui.draw(f))?;
+            let area = terminal.draw(|f| ui.draw(f))?.area;
+            // Resized between `fit` and the draw: drawn empty, so again at once.
+            if (area.width, area.height) != (ui.width, ui.height) {
+                continue;
+            }
             dirty = false;
         }
         tokio::select! {
@@ -4101,11 +4128,7 @@ async fn event_loop(
                 dirty = true;
             }
             _ = winch.recv() => {
-                let (w, h) = crossterm::terminal::size().unwrap_or((ui.width, ui.height));
-                ui.width = w;
-                ui.height = h;
-                ui.side_follows = None;
-                ui.resize_view().await;
+                ui.fit().await;
                 terminal.autoresize()?;
                 dirty = true;
             }
