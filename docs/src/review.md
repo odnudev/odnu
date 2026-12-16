@@ -5,7 +5,9 @@ A **turn** runs from the moment an agent reports `working` until it settles on
 when the agent clears its status once the prompt is answered (Claude Code does)
 and carries on without a fresh `working`. Odnu
 snapshots the repository when the turn starts and when it ends, so the turn
-becomes exactly what that agent changed in that turn, shell edits included:
+becomes exactly what that agent changed in that turn, shell edits included. It is
+the repository the agent works in, even when it runs in a shell opened somewhere
+else and started there after a `cd`:
 
 ```console
 $ odnu turns

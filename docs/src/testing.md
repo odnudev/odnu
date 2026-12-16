@@ -13,7 +13,9 @@ publishes. What they check:
   of the turn, a permission prompt raises attention, and answering it finishes the turn.
   An answered prompt keeps one turn even when the agent clears its status first, and a
   turn held that way closes if the agent then goes silent. A turn the agent starts
-  without a prompt is recorded and labelled as such.
+  without a prompt is recorded and labelled as such. An agent started in a shell
+  after a `cd`, the shell opened outside any repository, has its turns taken where
+  it works, with its files.
 - **Inferred activity:** for silent programs, status only ever comes from output
   timing, and it never creates status records.
 - **Inferred turns:** a stand-in agent that reports nothing

@@ -418,7 +418,7 @@ fn start_turn(
     let _ = jobs.send(Job::Open {
         term: id,
         turn: n,
-        cwd: t.spec.cwd.clone(),
+        cwd: t.work_dir(),
         pid: t.pid(),
     });
 }
@@ -529,6 +529,8 @@ fn close_turn(
         return false;
     };
     let msg = t.status.root().and_then(|e| e.record.msg.clone());
+    // Where the turn's start was taken, so both ends are in the same repository.
+    let cwd = t.turns[i].repo.clone().unwrap_or_else(|| t.work_dir());
     let turn = &mut t.turns[i];
     turn.ended_ms = Some(now);
     turn.end_state = Some(end);
@@ -539,7 +541,7 @@ fn close_turn(
     let _ = jobs.send(Job::Close {
         term: id,
         turn: n,
-        cwd: t.spec.cwd.clone(),
+        cwd,
         pid: t.pid(),
     });
     true
@@ -849,6 +851,25 @@ impl Term {
     /// The root of the project it works in.
     fn project_root(&self) -> Option<PathBuf> {
         self.project.as_ref().map(|p| PathBuf::from(&p.root))
+    }
+
+    /// The process in front in it: the leader of its PTY's foreground process group,
+    /// or a wrapped terminal's program, which runs in another terminal.
+    fn front(&self) -> Option<i32> {
+        match (&self.life, self.pty.as_deref()) {
+            (Life::Running { .. }, Some(pty)) => front_of(pty),
+            (Life::Running { pid }, None) if *pid > 0 => Some(*pid as i32),
+            _ => None,
+        }
+    }
+
+    /// The folder its turns are taken in: the one the program in front works in, as its
+    /// project follows (an agent started in a shell after a `cd`, say), or else the one
+    /// it started in.
+    fn work_dir(&self) -> PathBuf {
+        self.front()
+            .and_then(dir_at)
+            .unwrap_or_else(|| self.spec.cwd.clone())
     }
 
     /// What a holder hands to the next server about this terminal: enough to take it
@@ -2887,12 +2908,7 @@ fn look_at_what_runs(core: &mut Core) {
         .terms
         .values()
         .filter_map(|t| {
-            let pid = match (&t.life, t.pty.as_deref()) {
-                (Life::Running { .. }, Some(pty)) => front_of(pty)?,
-                // A wrapped terminal's program runs in another terminal.
-                (Life::Running { pid }, None) if *pid > 0 => *pid as i32,
-                _ => return None,
-            };
+            let pid = t.front()?;
             let name = (!t.named && t.pty.is_some() && is_shell(&t.spec.argv))
                 .then(|| name_at(pid))
                 .flatten()
