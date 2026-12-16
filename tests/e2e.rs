@@ -3259,6 +3259,51 @@ sleep 60"#;
     assert!(t["ended_ms"].as_u64().unwrap() - t["started_ms"].as_u64().unwrap() >= 5000);
 }
 
+/// An agent started in a shell after a `cd` has its turns taken where it works, as its
+/// project is: the shell started outside any repository. They were taken where the
+/// shell started, "not in a git repository", so none went to the reviewer (Dec 17,
+/// 2026).
+#[test]
+fn an_agent_started_in_a_shell_has_its_turns_where_it_works() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let agent = s.dir.join("agent.sh");
+    std::fs::write(
+        &agent,
+        r#"printf '\033]7501;state=idle\033\\'
+read -r task
+printf '\033]7501;state=working\033\\working on %s\n' "$task"
+sleep 1
+echo fixed > fix.txt
+printf '\033]7501;state=done\033\\done\n'
+sleep 60
+"#,
+    )
+    .unwrap();
+    let id = first_field(&s.ok(&["run", "--bg", "--", "bash", "--norc", "--noprofile"]));
+    std::thread::sleep(Duration::from_millis(300));
+    s.ok(&[
+        "send",
+        &id,
+        &format!("cd {} && sh {}", repo.display(), agent.display()),
+    ]);
+    s.eventually(
+        "the agent, in the repository",
+        Duration::from_secs(10),
+        || {
+            let t = s.get(&id);
+            (t["project"]["name"] != "app").then(|| t.to_string())
+        },
+    );
+    s.ok(&["send", &id, "fix it"]);
+    let t = s.settled_turn(&id, 1);
+    assert_eq!(
+        paths(&t),
+        vec![("fix.txt".to_string(), "A".to_string())],
+        "{t}"
+    );
+}
+
 #[test]
 fn a_turn_the_agent_starts_on_its_own_is_recorded_and_labelled() {
     // Claude Code starts a turn by itself when a background task it launched ends.
