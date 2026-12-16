@@ -834,6 +834,43 @@ fn right_of_sidebar(screen: &str) -> Vec<String> {
         .collect()
 }
 
+/// A TUI whose terminal shrank before it listened for resizes draws at the size the
+/// terminal is, not the size it was. Drawing at the old size wrote below the bottom of
+/// the screen, which ratatui answers with a panic: found on Dec 17, 2026, in a TUI
+/// started in a pane that was laid out again as it started. Here the shrink comes
+/// while the TUI waits for a machine that never answers, before its first draw.
+#[test]
+fn the_tui_draws_at_the_size_its_terminal_is_now() {
+    let s = Server::start("[[machine]]\nname = \"slow\"\nvia = \"sleep 30\"\n");
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "quiet",
+        "--",
+        "sleep",
+        "600",
+    ]);
+    let tui = tui_on_inner(&s);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut rpc = Rpc::connect(&s);
+    rpc.call(
+        "terminal.resize",
+        json!({"id": tui, "rows": 14, "cols": 66}),
+    );
+    s.eventually("the TUI, 14 rows high", Duration::from_secs(10), || {
+        let text = s.ok(&["read", &tui]);
+        let rows = right_of_sidebar(&text).len();
+        (!text.contains("quiet") || rows != 13).then(|| format!("{rows} rows: {text}"))
+    });
+    let text = s.ok(&["read", &tui]);
+    assert_eq!(s.get(&tui)["life"], "running", "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn the_tui_reads_back_what_scrolled_off_the_screen() {
     let s = Server::start("");

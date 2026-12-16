@@ -111,7 +111,9 @@ publishes. What they check:
 - **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
   get JSON-RPC errors.
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
-  Ctrl-b c, and exits cleanly on Ctrl-b d.
+  Ctrl-b c, and exits cleanly on Ctrl-b d. A TUI whose terminal shrinks from 24x100
+  to 14x66 before it listens for resizes (while it waits for a machine that never
+  answers) draws at 14 rows: it takes its terminal's size before each draw.
 - **Names:** two shells no one named are `bash` and `bash-2`; one running `sleep` is
   `sleep` until Ctrl-c, then `bash-2` again, while a script started on its own keeps
   its name though `sh` runs it. A name given with `odnu rename` stays while `sleep`
