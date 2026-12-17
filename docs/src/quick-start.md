@@ -124,5 +124,10 @@ waits for it.
 scrolls them; a click in the sidebar picks a terminal. In the review queue a click
 picks a turn and the wheel scrolls its diff. A
 program that asks for the mouse gets its clicks, drags and wheel at its own cells, and
-every move if it asks for that; Shift and the wheel still scroll back. To select text,
-drag with Shift held, or turn the mouse off with Ctrl-b `m` and drag as usual.
+every move if it asks for that; Shift and the wheel still scroll back. When it copies
+what you dragged over, as Claude Code does (with OSC 52), the copy goes on to the
+terminal Odnu runs in, and from there to your clipboard if that terminal takes such
+copies (Windows Terminal does). That holds for a copy made within 5 seconds of a key
+or click you sent the program; one it makes on its own is left out, and the footer
+says so. To select text yourself, drag with Shift held, or turn the mouse off with
+Ctrl-b `m` and drag as usual.

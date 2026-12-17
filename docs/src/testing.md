@@ -177,6 +177,12 @@ publishes. What they check:
   (also of a split inside a split), finding and dragging a border or a lower pane's
   title, and saving and loading panes, including a layout saved before borders moved
   and one that makes no sense.
+- **A program's copies:** a program that copies "nope" (OSC 52) on its own, with no
+  key from the TUI, has it left out, and the footer says so. After a line typed to it,
+  its copy of "hello" reaches the TUI's terminal whole, and the footer says 5
+  characters were copied. A unit test covers a copy split across two reads, a read of
+  the clipboard (never passed on), one cut short past 64 KiB, and a snapshot, which
+  copies nothing.
 - **Scrollback and the mouse:** after 300 lines, Ctrl-b `[` and `g` show line 1;
   `/line 42` finds it below and shows it in the middle, `?line 7` finds the nearest of
   eleven above, and `N` the next one down, the footer counting each. `q` goes back,
