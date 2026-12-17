@@ -11,7 +11,7 @@ In the TUI, press **Ctrl-b** then:
 | `c` | new shell |
 | `n` / `p`, `1`–`9` | next / previous, pick |
 | `a` | jump to the next terminal that needs you |
-| `b` | the board: every terminal by what it needs (below) |
+| `b` | the board: every terminal by project and what it needs (below) |
 | `%` / `"` | split the pane left and right / top and bottom (below) |
 | `o`, arrows | the next pane, the pane on that side |
 | Alt or Ctrl with an arrow | move the pane's border 5 cells or 1 that way |
@@ -62,17 +62,22 @@ an empty one gives back the automatic name. Commands take a name or an id (`t6`)
 ids never change.
 
 **The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
-in four columns by what it needs from you: **Needs you** (a question, an error, a
-failed exit, a refusal from Termaxa), **Working**, **To review** (a finished turn
-with files to keep or undo, or one you haven't looked at) and **Idle**. Each card
-says it in a few words: the question it asks, the prompt it is working on, how many
-files wait for review and the prompt that changed them, with how long it has been
-like that.
+project by project, in four columns by what it needs from you: **Needs you** (a
+question, an error, a failed exit, a refusal from Termaxa), **Working**, **To
+review** (a finished turn with files to keep or undo, or one you haven't looked at)
+and **Idle**. Each project is a band of its own under the line the sidebar gives it
+("api  needs you · 1 to review"), in the sidebar's order, and the columns' headings
+at the top count the whole board. Each card says it in a few words: the question it
+asks, the prompt it is working on, how many files wait for review and the prompt
+that changed them, with how long it has been like that.
 Cards move between columns as their terminals change. The arrows or `h` `j` `k` `l`
-move, Enter (or a click) opens the terminal, `v` opens its turn in the review queue,
-`r` starts a stopped terminal again, `M` merges its worktree, and `q` goes back. The wheel scrolls the column
-under it, taking the selection along only if it would go off the board. A window
-narrower than about 90 columns shows the groups one under another.
+move: across stays in the project, and up or down goes on into the project above or
+below, to its column nearest. Enter (or a click) opens the terminal, `v` opens its
+turn in the review queue, `r` starts a stopped terminal again, `M` merges its
+worktree, and `q` goes back. The wheel scrolls the board, taking the selection along
+only if it would go off it, and the title says how many cards are above and below. A
+window narrower than about 90 columns, such as a phone's, shows each project's
+groups one under another.
 
 **Splits.** As in tmux: Ctrl-b `%` splits the pane left and right, Ctrl-b `"` top
 and bottom, as deep as there is room. The new half shows the next terminal not

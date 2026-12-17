@@ -126,17 +126,23 @@ publishes. What they check:
   automatic again. Unit tests cover the name a program gives (past `node`, a login
   shell's `-`, npm's rewritten title), which terminals are shells to type into (not a
   script or `sh -c`), and which saved names were made by Odnu.
-- **The board:** `odnu board` shows an agent asking a question under Needs you
-  with its question, one with a finished turn under To review with "2 files" and its
-  prompt, and a shell under Idle. Enter opens the selected terminal, Ctrl-b `b`
-  brings the board back, `l` moves across, `v` opens that turn in the review queue,
-  and a click opens a card's terminal. Unit tests cover where each kind of terminal
-  goes (a refusal, an inferred turn, a busy shell), what each card says, wrapping,
-  moving across and along (also when stacked), the selection staying with its
-  terminal as it changes column, drawing both layouts, and the wheel scrolling a
-  column (or the stacked list) with the selection pushed along only when it would go
-  off, while keys move the view no further than it takes. The server's unit test
-  covers which turn a board is told about.
+- **The board:** `odnu board` shows the test's folder as a project, under its line
+  ("needs you"), with an agent asking a question under Needs you with its question
+  and a shell under Idle, and below it app ("needs you · 1 to review") with an agent
+  whose finished turn is under To review with "2 files" and its prompt. Enter opens
+  the selected terminal, Ctrl-b `b` brings the board back, `j` goes down from the
+  asker into app, to the finished turn, `v` opens that turn in the review queue, and
+  a click opens a card's terminal. Unit tests cover where each kind of terminal goes
+  (a refusal, an inferred turn, a busy shell), what each card says, wrapping, moving
+  across and along (also when stacked), the selection staying with its terminal as
+  it changes column, drawing both layouts with the project's line, "↑ 4 more" when
+  the board is too short, and the wheel scrolling the board with the selection pushed
+  along only when it would go off, while keys move the view no further than it takes
+  (moving up, to the project's line when the card fits under it). Two projects each
+  get their band and line, in the order their first terminal came; down a column
+  goes on into the next project, to the group nearest, and back up; across stays in
+  the project; stacked, down and across go on through both projects in reading
+  order. The server's unit test covers which turn a board is told about.
 - **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows their
   project's line, ten terminals and "↓ 4 more"; the wheel scrolls one entry at a time
   without changing the terminal shown, a click on "↓ 3 more" turns a page up to the

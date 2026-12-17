@@ -1,9 +1,10 @@
-//! The board (Ctrl-b b, or `odnu board`): every terminal, grouped by what it needs
-//! from you, each in a few plain words: what it asks, the prompt it works on, what
-//! waits for review. Columns when the window is wide enough, else the groups one under
-//! another.
+//! The board (Ctrl-b b, or `odnu board`): every terminal, project by project, grouped
+//! by what it needs from you, each in a few plain words: what it asks, the prompt it
+//! works on, what waits for review. Each project is a band of its own under the line
+//! the sidebar gives it. In a wide enough window the groups are columns, their headings
+//! at the top; else each project's groups come one under another.
 
-use super::{SPINNER, fill, label_of};
+use super::{SPINNER, draw_project_line, fill, label_of, project_key, project_name, project_says};
 use crate::proto::{TerminalInfo, TurnBrief};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -83,16 +84,88 @@ pub(super) fn group(t: &TerminalInfo) -> Group {
     Group::Idle
 }
 
-/// Each group's terminals, in the board's order: the ones that need you most first,
-/// then by id.
-pub(super) fn columns(terms: &[TerminalInfo]) -> [Vec<&TerminalInfo>; 4] {
-    let mut cols: [Vec<&TerminalInfo>; 4] = Default::default();
+/// One project's terminals on the board: its line, as the sidebar says it, and its
+/// terminals in the four groups.
+pub(super) struct Lane<'a> {
+    name: String,
+    says: Vec<(String, Color)>,
+    cols: [Vec<&'a TerminalInfo>; 4],
+}
+
+/// The board's projects in the sidebar's order, which is the order the terminals come
+/// in, each with its terminals in their groups.
+pub(super) fn lanes(terms: &[TerminalInfo]) -> Vec<Lane<'_>> {
+    type Key<'k> = (Option<&'k str>, &'k str);
+    let mut found: Vec<(Key, Vec<&TerminalInfo>)> = Vec::new();
     for t in terms.iter().filter(|t| !t.restored) {
+        let key = project_key(t);
+        match found.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, members)) => members.push(t),
+            None => found.push((key, vec![t])),
+        }
+    }
+    found
+        .into_iter()
+        .map(|(_, members)| Lane {
+            name: project_name(members[0]),
+            says: project_says(members.iter().copied()),
+            cols: sorted(&members),
+        })
+        .collect()
+}
+
+/// Terminals in their groups, in the board's order: the ones that need you most first,
+/// then by id.
+fn sorted<'a>(terms: &[&'a TerminalInfo]) -> [Vec<&'a TerminalInfo>; 4] {
+    let mut cols: [Vec<&TerminalInfo>; 4] = Default::default();
+    for &t in terms {
         let g = GROUPS.iter().position(|g| *g == group(t)).unwrap_or(3);
         cols[g].push(t);
     }
     cols[0].sort_by_key(|t| std::cmp::Reverse(need(t)));
     cols
+}
+
+/// A card's place: its project's band, its group, and its place in the group.
+type At = (usize, usize, usize);
+
+fn card<'a>(lanes: &[Lane<'a>], (l, c, i): At) -> &'a TerminalInfo {
+    lanes[l].cols[c][i]
+}
+
+/// The card that needs you most: in the first group with cards in any project, the one
+/// that needs you most (the earlier project's, between equals).
+fn first_card(lanes: &[Lane]) -> Option<At> {
+    (0..4).find_map(|c| {
+        let mut best: Option<At> = None;
+        for (l, lane) in lanes.iter().enumerate() {
+            if let Some(t) = lane.cols[c].first()
+                && best.is_none_or(|b| need(t) > need(card(lanes, b)))
+            {
+                best = Some((l, c, 0));
+            }
+        }
+        best
+    })
+}
+
+/// Every card's place, down the board as it reads stacked.
+fn reading_order(lanes: &[Lane]) -> Vec<At> {
+    let mut order = Vec::new();
+    for (l, lane) in lanes.iter().enumerate() {
+        for (c, col) in lane.cols.iter().enumerate() {
+            order.extend((0..col.len()).map(|i| (l, c, i)));
+        }
+    }
+    order
+}
+
+/// The group of `lane` with cards that is nearest group `c`, the left one between two.
+fn nearest(lane: &Lane, c: usize) -> usize {
+    (0..4)
+        .filter(|&n| !lane.cols[n].is_empty())
+        .min_by_key(|&n| (n.abs_diff(c), n))
+        .unwrap_or(c)
 }
 
 fn prompt(b: &TurnBrief) -> String {
@@ -252,226 +325,307 @@ pub(super) fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
     lines.into_iter().map(|l| l.into_iter().collect()).collect()
 }
 
-/// Where a card is drawn.
-struct Slot {
-    rect: Rect,
-    col: usize,
-    idx: usize,
+/// A line of the board below its title, and in columns below the groups' headings too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    /// A project's line.
+    Project(usize),
+    /// Stacked: a group's heading in a project.
+    Group(usize, usize),
+    /// Stacked: a card, on one line.
+    Card(At),
+    /// In columns: a project's cards at one place down, one in each group that has one.
+    Row(usize, usize),
 }
 
-/// What the board shows in an area: where each card goes, and how.
+impl Line {
+    /// The rows it takes, and the fewest it can be shown in: a row of cards can do
+    /// without the gap under it.
+    fn rows(self) -> (u16, u16) {
+        match self {
+            Line::Row(..) => (CARD_H, CARD_H - 1),
+            _ => (1, 1),
+        }
+    }
+
+    /// Its project's band.
+    fn lane(self) -> usize {
+        match self {
+            Line::Project(l) | Line::Group(l, _) | Line::Card((l, _, _)) | Line::Row(l, _) => l,
+        }
+    }
+}
+
+/// The board's lines, project by project: its line, then (stacked) each group with
+/// cards, its heading and a line per card, or (in columns) a row per place down.
+fn lines(lanes: &[Lane], stacked: bool) -> Vec<Line> {
+    let mut out = Vec::new();
+    for (l, lane) in lanes.iter().enumerate() {
+        out.push(Line::Project(l));
+        if stacked {
+            for (c, col) in lane.cols.iter().enumerate() {
+                if !col.is_empty() {
+                    out.push(Line::Group(l, c));
+                    out.extend((0..col.len()).map(|i| Line::Card((l, c, i))));
+                }
+            }
+        } else {
+            let deepest = lane.cols.iter().map(Vec::len).max().unwrap_or(0);
+            out.extend((0..deepest).map(|k| Line::Row(l, k)));
+        }
+    }
+    out
+}
+
+/// The line a card is on.
+fn line_of(at: At, stacked: bool) -> Line {
+    match stacked {
+        true => Line::Card(at),
+        false => Line::Row(at.0, at.2),
+    }
+}
+
+/// How many cards a line holds.
+fn cards_on(lanes: &[Lane], line: Line) -> usize {
+    match line {
+        Line::Card(_) => 1,
+        Line::Row(l, k) => lanes[l].cols.iter().filter(|col| col.len() > k).count(),
+        _ => 0,
+    }
+}
+
+/// How many of the lines from `top` on fit in `room` rows.
+fn fitting(lines: &[Line], top: usize, room: u16) -> usize {
+    let mut used = 0u16;
+    let mut n = 0;
+    for line in lines.iter().skip(top) {
+        let (full, least) = line.rows();
+        if used.saturating_add(least) > room {
+            break;
+        }
+        used = used.saturating_add(full);
+        n += 1;
+    }
+    n
+}
+
+/// The furthest down the first line shown need go: there the board's end shows.
+fn last_top(lines: &[Line], room: u16) -> usize {
+    (0..lines.len())
+        .find(|&t| t + fitting(lines, t, room) >= lines.len())
+        .unwrap_or(0)
+}
+
+/// `top` moved as little as it takes to show line `at`; moving up, to its project's
+/// line instead when `at` shows under it.
+fn reveal(lines: &[Line], top: usize, at: usize, room: u16) -> usize {
+    let mut top = top.min(last_top(lines, room));
+    if at < top {
+        let start = lines
+            .iter()
+            .position(|l| *l == Line::Project(lines[at].lane()))
+            .unwrap_or(at);
+        top = match at < start + fitting(lines, start, room) {
+            true => start,
+            false => at,
+        };
+    }
+    while top < at && at >= top + fitting(lines, top, room) {
+        top += 1;
+    }
+    top
+}
+
+/// What the board shows in an area: its lines from `top`, each at its row, and how
+/// many cards are above and below them.
 struct Plan {
     stacked: bool,
-    slots: Vec<Slot>,
-    /// Stacked: the first line shown. Columns: the first card shown in each.
     top: usize,
-    first: [usize; 4],
+    placed: Vec<(Line, u16)>,
+    above: usize,
+    below: usize,
 }
 
 pub(super) struct Board {
     /// The terminal the selection is on: it follows the terminal from group to group.
     pub selected: Option<String>,
-    /// Stacked: the first line shown. Columns: the first card shown in each. The wheel
-    /// moves them; the selection moves them only as far as it takes to show it.
+    /// The first of the board's lines shown. The wheel moves it; the selection moves it
+    /// only as far as it takes to show it.
     top: usize,
-    first: [usize; 4],
 }
 
 impl Board {
     /// A board with `want` selected if it is on it, else the card that needs you most.
     pub fn new(want: Option<&str>, terms: &[TerminalInfo]) -> Board {
-        let cols = columns(terms);
-        let on_board = |id: &str| cols.iter().flatten().any(|t| t.id == id);
+        let lanes = lanes(terms);
+        let on_board = |id: &str| {
+            reading_order(&lanes)
+                .iter()
+                .any(|&a| card(&lanes, a).id == id)
+        };
         let selected = want
             .filter(|id| on_board(id))
             .map(String::from)
-            .or_else(|| cols.iter().flatten().next().map(|t| t.id.clone()));
-        Board {
-            selected,
-            top: 0,
-            first: [0; 4],
-        }
+            .or_else(|| first_card(&lanes).map(|a| card(&lanes, a).id.clone()));
+        Board { selected, top: 0 }
     }
 
-    /// The selection's column and place in it; the first card if it went away.
-    fn at(&self, cols: &[Vec<&TerminalInfo>; 4]) -> Option<(usize, usize)> {
+    /// The selection's place; the card that needs you most if it went away.
+    fn at(&self, lanes: &[Lane]) -> Option<At> {
         let id = self.selected.as_deref();
-        cols.iter()
-            .enumerate()
-            .find_map(|(c, col)| {
-                col.iter()
-                    .position(|t| Some(t.id.as_str()) == id)
-                    .map(|i| (c, i))
-            })
-            .or_else(|| cols.iter().position(|c| !c.is_empty()).map(|c| (c, 0)))
+        reading_order(lanes)
+            .into_iter()
+            .find(|&a| Some(card(lanes, a).id.as_str()) == id)
+            .or_else(|| first_card(lanes))
     }
 
-    /// The terminal selected now: the one chosen, or the first card if it went away.
+    /// The terminal selected now: the one chosen, or the card that needs you most if
+    /// it went away.
     pub fn current(&self, terms: &[TerminalInfo]) -> Option<String> {
-        let cols = columns(terms);
-        self.at(&cols).map(|(c, i)| cols[c][i].id.clone())
+        let lanes = lanes(terms);
+        self.at(&lanes).map(|a| card(&lanes, a).id.clone())
     }
 
-    /// Move the selection `dx` groups across (to the next group with cards, at the
-    /// same height) and `dy` cards along; stacked, along goes on into the next group.
+    /// Move the selection `dx` groups across and `dy` cards along. In columns, across
+    /// stays in the project (its next group with cards, at the same height, or its
+    /// last card), and along goes on into the project above or below, to its group
+    /// nearest this one. Stacked, along is the next card down the board, and across
+    /// the first card of the next group.
     pub fn step(&mut self, terms: &[TerminalInfo], area: Rect, dx: isize, dy: isize) {
-        let cols = columns(terms);
-        let Some((mut c, mut i)) = self.at(&cols) else {
+        let lanes = lanes(terms);
+        let Some(mut at) = self.at(&lanes) else {
             self.selected = None;
             return;
         };
-        let stacked = stacked(area);
-        if dx != 0 {
-            let mut n = c as isize + dx.signum();
-            while (0..4).contains(&n) {
-                if !cols[n as usize].is_empty() {
-                    c = n as usize;
-                    i = if stacked { 0 } else { i.min(cols[c].len() - 1) };
-                    break;
+        if stacked(area) {
+            let order = reading_order(&lanes);
+            let mut pos = order.iter().position(|a| *a == at).unwrap_or(0);
+            if dx != 0 {
+                let starts: Vec<usize> = (0..order.len()).filter(|&k| order[k].2 == 0).collect();
+                let g = starts.iter().rposition(|&k| k <= pos).unwrap_or(0) as isize;
+                pos = starts[(g + dx.signum()).clamp(0, starts.len() as isize - 1) as usize];
+            }
+            pos = (pos as isize + dy).clamp(0, order.len() as isize - 1) as usize;
+            at = order[pos];
+        } else {
+            let (mut l, mut c, mut i) = at;
+            if dx != 0 {
+                let mut n = c as isize + dx.signum();
+                while (0..4).contains(&n) {
+                    let col = &lanes[l].cols[n as usize];
+                    if !col.is_empty() {
+                        c = n as usize;
+                        i = i.min(col.len() - 1);
+                        break;
+                    }
+                    n += dx.signum();
                 }
-                n += dx.signum();
             }
-        }
-        if dy != 0 {
-            if stacked {
-                let flat: Vec<(usize, usize)> = (0..4)
-                    .flat_map(|c| (0..cols[c].len()).map(move |i| (c, i)))
-                    .collect();
-                let pos = flat.iter().position(|p| *p == (c, i)).unwrap_or(0) as isize;
-                (c, i) = flat[(pos + dy).clamp(0, flat.len() as isize - 1) as usize];
-            } else {
-                i = (i as isize + dy).clamp(0, cols[c].len() as isize - 1) as usize;
+            for _ in 0..dy.unsigned_abs() {
+                let len = lanes[l].cols[c].len();
+                if dy > 0 && i + 1 < len {
+                    i += 1;
+                } else if dy > 0 && l + 1 < lanes.len() {
+                    l += 1;
+                    c = nearest(&lanes[l], c);
+                    i = 0;
+                } else if dy < 0 && i > 0 {
+                    i -= 1;
+                } else if dy < 0 && l > 0 {
+                    l -= 1;
+                    c = nearest(&lanes[l], c);
+                    i = lanes[l].cols[c].len() - 1;
+                }
             }
+            at = (l, c, i);
         }
-        self.selected = Some(cols[c][i].id.clone());
-        self.keep(area, &cols);
+        self.selected = Some(card(&lanes, at).id.clone());
+        self.keep(area, &lanes);
     }
 
     /// Keep the view as it shows now, the selection in it.
-    fn keep(&mut self, area: Rect, cols: &[Vec<&TerminalInfo>; 4]) {
-        let plan = self.plan(area, cols);
-        self.top = plan.top;
-        self.first = plan.first;
+    fn keep(&mut self, area: Rect, lanes: &[Lane]) {
+        self.top = self.plan(area, lanes).top;
     }
 
-    /// The wheel: move the list (stacked) or the column at `x` by `dy`, the selection
-    /// along with it only if it would go off the board.
-    pub fn wheel(&mut self, terms: &[TerminalInfo], area: Rect, x: u16, dy: isize) {
-        let cols = columns(terms);
-        self.keep(area, &cols);
-        let sel = self.at(&cols);
-        if stacked(area) {
-            let lines = stacked_lines(&cols);
-            let room = area.height.saturating_sub(1).max(1) as usize;
-            let max = lines.len().saturating_sub(room);
-            self.top = (self.top as isize + dy).clamp(0, max as isize) as usize;
-            let shown = self.top..(self.top + room).min(lines.len());
-            let at = sel.and_then(|s| lines.iter().position(|l| *l == Some(s)));
-            if let Some(at) = at
-                && !shown.contains(&at)
-            {
-                let mut cards = lines[shown].iter().flatten();
-                let card = if at < self.top {
-                    cards.next()
-                } else {
-                    cards.last()
-                };
-                if let Some(&(c, i)) = card {
-                    self.selected = Some(cols[c][i].id.clone());
-                }
-            }
-            return;
-        }
-        let c = (x.saturating_sub(area.x) / (col_width(area) + 1)) as usize;
-        let Some(col) = cols.get(c).filter(|col| !col.is_empty()) else {
+    /// The wheel: move the board's lines by `dy`, and the selection along with them
+    /// only if it would go out of sight, to the first or last card still shown.
+    pub fn wheel(&mut self, terms: &[TerminalInfo], area: Rect, dy: isize) {
+        let lanes = lanes(terms);
+        self.keep(area, &lanes);
+        let stacked = stacked(area);
+        let lines = lines(&lanes, stacked);
+        let room = body(area).height;
+        let last = last_top(&lines, room);
+        self.top = (self.top as isize + dy).clamp(0, last as isize) as usize;
+        let shown = self.top..self.top + fitting(&lines, self.top, room);
+        let Some(at) = self.at(&lanes) else {
             return;
         };
-        let fit = fit(area);
-        let max = col.len().saturating_sub(fit);
-        self.first[c] = (self.first[c] as isize + dy).clamp(0, max as isize) as usize;
-        if let Some((sc, si)) = sel
-            && sc == c
+        let Some(pos) = lines.iter().position(|l| *l == line_of(at, stacked)) else {
+            return;
+        };
+        if shown.contains(&pos) {
+            return;
+        }
+        // The cards shown; in a row of cards, the one in the selection's group or the
+        // group nearest it.
+        let cards: Vec<At> = lines[shown.clone()]
+            .iter()
+            .filter_map(|line| match *line {
+                Line::Card(a) => Some(a),
+                Line::Row(l, k) => (0..4)
+                    .filter(|&c| lanes[l].cols[c].len() > k)
+                    .min_by_key(|&c| (c.abs_diff(at.1), c))
+                    .map(|c| (l, c, k)),
+                _ => None,
+            })
+            .collect();
+        let to = match pos < shown.start {
+            true => cards.first(),
+            false => cards.last(),
+        };
+        if let Some(&a) = to {
+            self.selected = Some(card(&lanes, a).id.clone());
+        }
+    }
+
+    fn plan(&self, area: Rect, lanes: &[Lane]) -> Plan {
+        let stacked = stacked(area);
+        let lines = lines(lanes, stacked);
+        let body = body(area);
+        let mut top = self.top.min(last_top(&lines, body.height));
+        if let Some(at) = self.at(lanes)
+            && let Some(pos) = lines.iter().position(|l| *l == line_of(at, stacked))
+            && body.height > 0
         {
-            let si = si.clamp(self.first[c], self.first[c] + fit - 1);
-            self.selected = Some(col[si.min(col.len() - 1)].id.clone());
+            top = reveal(&lines, top, pos, body.height);
         }
-    }
-
-    fn plan(&self, area: Rect, cols: &[Vec<&TerminalInfo>; 4]) -> Plan {
-        let sel = self.at(cols);
-        let mut plan = Plan {
-            stacked: stacked(area),
-            slots: Vec::new(),
-            top: 0,
-            first: [0; 4],
-        };
-        if plan.stacked {
-            let lines = stacked_lines(cols);
-            let room = area.height.saturating_sub(1) as usize;
-            let at = sel.and_then(|s| lines.iter().position(|l| *l == Some(s)));
-            plan.top = self.top.min(lines.len().saturating_sub(room));
-            if let Some(at) = at
-                && room > 0
-            {
-                plan.top = plan.top.clamp((at + 1).saturating_sub(room), at);
-            }
-            for (n, line) in lines.iter().enumerate().skip(plan.top).take(room) {
-                if let Some((col, idx)) = *line {
-                    plan.slots.push(Slot {
-                        rect: Rect {
-                            x: area.x,
-                            y: area.y + 1 + (n - plan.top) as u16,
-                            width: area.width,
-                            height: 1,
-                        },
-                        col,
-                        idx,
-                    });
-                }
-            }
-            return plan;
+        let n = fitting(&lines, top, body.height);
+        let mut placed = Vec::new();
+        let mut y = body.y;
+        for line in &lines[top..top + n] {
+            placed.push((*line, y));
+            y += line.rows().0;
         }
-        let col_w = col_width(area);
-        let fit = fit(area);
-        for (c, col) in cols.iter().enumerate() {
-            let mut first = self.first[c].min(col.len().saturating_sub(fit));
-            if let Some((sc, si)) = sel
-                && sc == c
-            {
-                first = first.clamp((si + 1).saturating_sub(fit), si);
-            }
-            plan.first[c] = first;
-            for (k, idx) in (first..col.len()).take(fit).enumerate() {
-                let y = area.y + 3 + k as u16 * CARD_H;
-                if y + 3 > area.y + area.height {
-                    break;
-                }
-                plan.slots.push(Slot {
-                    rect: Rect {
-                        x: area.x + c as u16 * (col_w + 1),
-                        y,
-                        width: col_w,
-                        height: 3,
-                    },
-                    col: c,
-                    idx,
-                });
-            }
+        let count = |ls: &[Line]| ls.iter().map(|l| cards_on(lanes, *l)).sum();
+        Plan {
+            stacked,
+            top,
+            placed,
+            above: count(&lines[..top]),
+            below: count(&lines[top + n..]),
         }
-        plan
     }
 
     /// The terminal whose card is at (x, y), if any.
     pub fn hit(&self, area: Rect, terms: &[TerminalInfo], x: u16, y: u16) -> Option<String> {
-        let cols = columns(terms);
-        self.plan(area, &cols)
-            .slots
-            .iter()
-            .find(|s| {
-                let r = s.rect;
-                x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
-            })
-            .map(|s| cols[s.col][s.idx].id.clone())
+        let lanes = lanes(terms);
+        let plan = self.plan(area, &lanes);
+        slots(&plan, area, &lanes)
+            .into_iter()
+            .find(|(_, r)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+            .map(|(a, _)| card(&lanes, a).id.clone())
     }
 
     pub fn draw(
@@ -483,21 +637,21 @@ impl Board {
         spin: usize,
     ) {
         fill(buf, area, Style::default());
-        let cols = columns(terms);
-        let total: usize = cols.iter().map(Vec::len).sum();
+        let lanes = lanes(terms);
+        let total: usize = lanes.iter().flat_map(|l| &l.cols).map(Vec::len).sum();
+        let needs: usize = lanes.iter().map(|l| l.cols[0].len()).sum();
         let dim = Style::default().fg(Color::DarkGray);
         let mut title = format!(
             " Board · {total} terminal{}",
             if total == 1 { "" } else { "s" }
         );
-        if !cols[0].is_empty() {
+        if needs > 0 {
             title.push_str(&format!(
-                " · {} need{} you",
-                cols[0].len(),
-                if cols[0].len() == 1 { "s" } else { "" }
+                " · {needs} need{} you",
+                if needs == 1 { "s" } else { "" }
             ));
         }
-        buf.set_stringn(
+        let (end, _) = buf.set_stringn(
             area.x,
             area.y,
             &title,
@@ -514,105 +668,121 @@ impl Board {
             );
             return;
         }
-        let selected = self.at(&cols);
-        let plan = self.plan(area, &cols);
-        if plan.stacked {
-            let mut n = 0;
-            for (c, col) in cols.iter().enumerate().filter(|(_, col)| !col.is_empty()) {
-                if n >= plan.top && n < plan.top + area.height.saturating_sub(1) as usize {
-                    let g = GROUPS[c];
-                    let y = area.y + 1 + (n - plan.top) as u16;
-                    buf.set_stringn(
-                        area.x + 1,
+        let selected = self.at(&lanes);
+        let plan = self.plan(area, &lanes);
+        // How many cards are out of sight, at the title's right.
+        let more = match (plan.above, plan.below) {
+            (0, 0) => String::new(),
+            (a, 0) => format!("↑ {a} more"),
+            (0, b) => format!("↓ {b} more"),
+            (a, b) => format!("↑ {a} · ↓ {b} more"),
+        };
+        let more_w = more.chars().count() as u16;
+        if more_w > 0 && end + 2 + more_w < area.x + area.width {
+            let x = area.x + area.width - more_w - 1;
+            buf.set_stringn(x, area.y, &more, more_w as usize, dim);
+        }
+        if !plan.stacked {
+            // The groups' headings, with how many each has on the whole board.
+            let col_w = col_width(area);
+            for (c, g) in GROUPS.iter().enumerate() {
+                let x = area.x + c as u16 * (col_w + 1);
+                let count: usize = lanes.iter().map(|l| l.cols[c].len()).sum();
+                buf.set_stringn(
+                    x + 1,
+                    area.y + 1,
+                    format!("{} {count}", g.title()),
+                    col_w.saturating_sub(1) as usize,
+                    Style::default().fg(g.color()).add_modifier(Modifier::BOLD),
+                );
+                buf.set_stringn(
+                    x,
+                    area.y + 2,
+                    "─".repeat(col_w as usize),
+                    col_w as usize,
+                    dim,
+                );
+            }
+        }
+        for &(line, y) in &plan.placed {
+            match line {
+                Line::Project(l) => {
+                    let r = Rect {
+                        x: area.x + 1,
                         y,
-                        format!("{} {}", g.title(), col.len()),
-                        area.width.saturating_sub(1) as usize,
+                        width: area.width.saturating_sub(1),
+                        height: 1,
+                    };
+                    draw_project_line(buf, r, &lanes[l].name, &lanes[l].says);
+                }
+                Line::Group(l, c) => {
+                    let g = GROUPS[c];
+                    buf.set_stringn(
+                        area.x + 2,
+                        y,
+                        format!("{} {}", g.title(), lanes[l].cols[c].len()),
+                        area.width.saturating_sub(2) as usize,
                         Style::default().fg(g.color()).add_modifier(Modifier::BOLD),
                     );
                 }
-                n += 1 + col.len();
+                Line::Card(_) | Line::Row(..) => {}
             }
-            for s in &plan.slots {
-                let t = cols[s.col][s.idx];
-                draw_line(
-                    buf,
-                    s.rect,
-                    t,
-                    GROUPS[s.col],
-                    selected == Some((s.col, s.idx)),
-                    now_ms,
-                    spin,
-                );
-            }
-            return;
         }
-        let col_w = col_width(area);
-        for (c, col) in cols.iter().enumerate() {
-            let g = GROUPS[c];
-            let x = area.x + c as u16 * (col_w + 1);
-            let mut head = format!("{} {}", g.title(), col.len());
-            if plan.first[c] > 0 {
-                head.push_str(&format!(" ↑{}", plan.first[c]));
+        for (a, r) in slots(&plan, area, &lanes) {
+            let t = card(&lanes, a);
+            let (g, on) = (GROUPS[a.1], selected == Some(a));
+            match plan.stacked {
+                true => draw_line(buf, r, t, g, on, now_ms, spin),
+                false => draw_card(buf, r, t, g, on, now_ms, spin),
             }
-            buf.set_stringn(
-                x + 1,
-                area.y + 1,
-                &head,
-                col_w.saturating_sub(1) as usize,
-                Style::default().fg(g.color()).add_modifier(Modifier::BOLD),
-            );
-            buf.set_stringn(
-                x,
-                area.y + 2,
-                "─".repeat(col_w as usize),
-                col_w as usize,
-                dim,
-            );
-            let shown = plan.slots.iter().filter(|s| s.col == c).count();
-            let below = col.len().saturating_sub(plan.first[c] + shown);
-            if below > 0 && shown > 0 {
-                let y = area.y + 3 + shown as u16 * CARD_H - 1;
-                if y < area.y + area.height {
-                    buf.set_stringn(
-                        x + 3,
-                        y,
-                        format!("↓ {below} more"),
-                        col_w.saturating_sub(3) as usize,
-                        dim,
-                    );
+        }
+    }
+}
+
+/// Each card shown, and where: a line of the board when stacked, else three rows of
+/// its group's column.
+fn slots(plan: &Plan, area: Rect, lanes: &[Lane]) -> Vec<(At, Rect)> {
+    let col_w = col_width(area);
+    let mut out = Vec::new();
+    for &(line, y) in &plan.placed {
+        match line {
+            Line::Card(a) => out.push((
+                a,
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                },
+            )),
+            Line::Row(l, k) => {
+                for (c, col) in lanes[l].cols.iter().enumerate() {
+                    if col.len() > k {
+                        let r = Rect {
+                            x: area.x + c as u16 * (col_w + 1),
+                            y,
+                            width: col_w,
+                            height: 3,
+                        };
+                        out.push(((l, c, k), r));
+                    }
                 }
             }
-        }
-        for s in &plan.slots {
-            let t = cols[s.col][s.idx];
-            draw_card(
-                buf,
-                s.rect,
-                t,
-                GROUPS[s.col],
-                selected == Some((s.col, s.idx)),
-                now_ms,
-                spin,
-            );
+            Line::Project(_) | Line::Group(..) => {}
         }
     }
+    out
 }
 
-/// Stacked, the board's lines below its title: a heading per group with cards, then a
-/// line per card.
-fn stacked_lines(cols: &[Vec<&TerminalInfo>; 4]) -> Vec<Option<(usize, usize)>> {
-    let mut lines = Vec::new();
-    for (c, col) in cols.iter().enumerate().filter(|(_, col)| !col.is_empty()) {
-        lines.push(None);
-        lines.extend((0..col.len()).map(|i| Some((c, i))));
+/// Where the board's lines go: below its title, and in columns below the groups'
+/// headings too.
+fn body(area: Rect) -> Rect {
+    let head = if stacked(area) { 1 } else { 3 };
+    Rect {
+        y: area.y + head,
+        height: area.height.saturating_sub(head),
+        ..area
     }
-    lines
-}
-
-/// In columns, how many cards a column shows.
-fn fit(area: Rect) -> usize {
-    let room = area.height.saturating_sub(3);
-    ((room + 1) / CARD_H).max(1) as usize
 }
 
 fn stacked(area: Rect) -> bool {
@@ -779,7 +949,7 @@ fn title_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Group, age, col_width, columns, group, words, wrap};
+    use super::{Board, Group, age, group, lanes, words, wrap};
     use crate::proto::TerminalInfo;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -887,8 +1057,8 @@ mod tests {
         );
         assert_eq!(group(&gemini), Group::Working);
         // The ones that need you most come first: a question before a failed exit.
-        let cols = columns(&terms);
-        let ids: Vec<&str> = cols[0].iter().map(|t| t.id.as_str()).collect();
+        let lanes = lanes(&terms);
+        let ids: Vec<&str> = lanes[0].cols[0].iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["t2", "t5"]);
     }
 
@@ -1027,8 +1197,9 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_a_column_and_moves_the_selection_only_to_keep_it_shown() {
-        // Ten idle shells: one column with more cards than fit, three here.
+    fn the_wheel_scrolls_the_board_and_moves_the_selection_only_to_keep_it_shown() {
+        // Ten idle shells: one project, its cards one under another in one column, with
+        // room for its line and two rows of cards, or three rows of cards.
         let terms: Vec<TerminalInfo> = (1..=10)
             .map(|i| term(&format!("t{i}"), &format!("sh{i}"), json!({})))
             .collect();
@@ -1038,44 +1209,43 @@ mod tests {
             width: 120,
             height: 14,
         };
-        let idle = 3 * (col_width(area) + 1) + 2;
-        let first = |b: &Board| b.plan(area, &columns(&terms)).first[3];
+        let top = |b: &Board| b.plan(area, &lanes(&terms)).top;
         let mut b = Board::new(Some("t1"), &terms);
-        b.wheel(&terms, area, idle, 1);
+        assert_eq!(top(&b), 0);
+        b.wheel(&terms, area, 1);
         assert_eq!(
-            (first(&b), b.selected.as_deref()),
-            (1, Some("t2")),
-            "pushed along"
-        );
-        b.wheel(&terms, area, idle, 2);
-        assert_eq!((first(&b), b.selected.as_deref()), (3, Some("t4")));
-        b.wheel(&terms, area, idle, 1);
-        assert_eq!((first(&b), b.selected.as_deref()), (4, Some("t5")));
-        b.wheel(&terms, area, idle, -2);
-        assert_eq!(
-            (first(&b), b.selected.as_deref()),
-            (2, Some("t5")),
+            (top(&b), b.selected.as_deref()),
+            (1, Some("t1")),
             "still shown, so it stays"
         );
-        b.wheel(&terms, area, idle, 99);
+        b.wheel(&terms, area, 1);
         assert_eq!(
-            (first(&b), b.selected.as_deref()),
-            (7, Some("t8")),
+            (top(&b), b.selected.as_deref()),
+            (2, Some("t2")),
+            "pushed along"
+        );
+        b.wheel(&terms, area, 99);
+        assert_eq!(
+            (top(&b), b.selected.as_deref()),
+            (8, Some("t8")),
             "the end holds"
         );
-        // The wheel over another column leaves this one be.
-        b.wheel(&terms, area, 2, -5);
-        assert_eq!((first(&b), b.selected.as_deref()), (7, Some("t8")));
         // Keys move the view only as far as it takes to show the selection.
         b.step(&terms, area, 0, -1);
-        assert_eq!((first(&b), b.selected.as_deref()), (6, Some("t7")));
+        assert_eq!((top(&b), b.selected.as_deref()), (7, Some("t7")));
         b.step(&terms, area, 0, 1);
         assert_eq!(
-            (first(&b), b.selected.as_deref()),
-            (6, Some("t8")),
+            (top(&b), b.selected.as_deref()),
+            (7, Some("t8")),
             "no jump back"
         );
-        // Stacked, the wheel moves the whole list: a heading and ten lines, five shown.
+        // Up to a card that fits under its project's line, that line comes into sight.
+        let mut b = Board::new(Some("t3"), &terms);
+        b.wheel(&terms, area, 2);
+        b.step(&terms, area, 0, -1);
+        assert_eq!((top(&b), b.selected.as_deref()), (0, Some("t2")));
+        // Stacked, the wheel moves the lines: the project's, a heading and ten cards,
+        // five shown.
         let narrow = Rect {
             x: 0,
             y: 0,
@@ -1083,11 +1253,11 @@ mod tests {
             height: 6,
         };
         let mut b = Board::new(Some("t1"), &terms);
-        b.wheel(&terms, narrow, 0, 3);
-        assert_eq!(b.plan(narrow, &columns(&terms)).top, 3);
+        b.wheel(&terms, narrow, 3);
+        assert_eq!(b.plan(narrow, &lanes(&terms)).top, 3);
         assert_eq!(
             b.selected.as_deref(),
-            Some("t3"),
+            Some("t2"),
             "the first card still shown"
         );
     }
@@ -1127,34 +1297,44 @@ mod tests {
         ] {
             assert_eq!(&lines[1][x..x + heading.len()], heading, "{lines:#?}");
         }
-        // Each card: its title, and its words on the lines under it.
-        assert!(
-            lines[3].contains("api t2") && lines[3].contains("30s"),
-            "{}",
-            lines[3]
-        );
-        assert!(
-            lines[4].contains("Allow deleting") && lines[5].contains("build/?"),
-            "{lines:#?}"
-        );
-        assert!(lines[3].contains("▌") && lines[3].contains("web t1") && lines[3].contains("2m"));
-        assert!(
-            lines[3].contains("docs t3") && lines[3].contains("◉2 3m"),
-            "{}",
-            lines[3]
-        );
-        assert!(
-            lines[4].contains("3 files · add a") && lines[5].contains("README"),
+        // The project's line, as the sidebar has it, then its cards: their titles, and
+        // their words on the lines under them.
+        assert_eq!(
+            lines[3], " other  needs you · 2 to review · working",
             "{lines:#?}"
         );
         assert!(
-            lines[7].contains("build t5") && lines[8].contains("exited 2"),
+            lines[4].contains("api t2") && lines[4].contains("30s"),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            lines[5].contains("Allow deleting") && lines[6].contains("build/?"),
+            "{lines:#?}"
+        );
+        assert!(lines[4].contains("▌") && lines[4].contains("web t1") && lines[4].contains("2m"));
+        assert!(
+            lines[4].contains("docs t3") && lines[4].contains("◉2 3m"),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            lines[5].contains("3 files · add a") && lines[6].contains("README"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[8].contains("build t5") && lines[9].contains("exited 2"),
             "{lines:#?}"
         );
         // A click on a card is that terminal; between cards, nothing.
-        assert_eq!(b.hit(wide, &terms, 30, 4).as_deref(), Some("t1"));
-        assert_eq!(b.hit(wide, &terms, 5, 7).as_deref(), Some("t5"));
+        assert_eq!(b.hit(wide, &terms, 30, 5).as_deref(), Some("t1"));
+        assert_eq!(b.hit(wide, &terms, 5, 8).as_deref(), Some("t5"));
         assert_eq!(b.hit(wide, &terms, 30, 9), None);
+        assert_eq!(
+            b.hit(wide, &terms, 30, 3),
+            None,
+            "a project's line is no card"
+        );
 
         let narrow = Rect {
             x: 0,
@@ -1165,20 +1345,21 @@ mod tests {
         let mut buf = Buffer::empty(narrow);
         b.draw(&mut buf, narrow, &terms, NOW, 0);
         let lines = text(&buf);
-        assert_eq!(lines[1].trim(), "NEEDS YOU 2");
+        assert!(lines[1].starts_with(" other  needs you"), "{lines:#?}");
+        assert_eq!(lines[2].trim(), "NEEDS YOU 2");
         assert!(
-            lines[2].contains("api t2")
-                && lines[2].contains("Allow deleting build/?")
-                && lines[2].ends_with("30s"),
+            lines[3].contains("api t2")
+                && lines[3].contains("Allow deleting build/?")
+                && lines[3].ends_with("30s"),
             "{lines:#?}"
         );
-        assert_eq!(lines[4].trim(), "WORKING 1");
+        assert_eq!(lines[5].trim(), "WORKING 1");
         assert!(
-            lines[5].starts_with("▌") && lines[5].contains("fix the login bug"),
+            lines[6].starts_with("▌") && lines[6].contains("fix the login bug"),
             "{lines:#?}"
         );
-        assert_eq!(b.hit(narrow, &terms, 10, 5).as_deref(), Some("t1"));
-        assert_eq!(b.hit(narrow, &terms, 10, 4), None, "a heading is no card");
+        assert_eq!(b.hit(narrow, &terms, 10, 6).as_deref(), Some("t1"));
+        assert_eq!(b.hit(narrow, &terms, 10, 5), None, "a heading is no card");
         // Too short for every card: the selected one stays in sight.
         let short = Rect {
             x: 0,
@@ -1189,10 +1370,134 @@ mod tests {
         let b = Board::new(Some("t6"), &terms);
         let mut buf = Buffer::empty(short);
         b.draw(&mut buf, short, &terms, NOW, 0);
+        let lines = text(&buf);
+        assert!(lines.iter().any(|l| l.contains("notes t6")), "{lines:#?}");
+        assert!(lines[0].ends_with("↑ 4 more"), "{lines:#?}");
+    }
+
+    /// Two projects: web with an agent at work and a shell, and api with an agent that
+    /// asks and one with a turn to review.
+    fn two_projects() -> Vec<TerminalInfo> {
+        let web = json!({"name": "web", "root": "/src/web"});
+        let api = json!({"name": "api", "root": "/src/api"});
+        vec![
+            agent(
+                "t1",
+                "cc",
+                "working",
+                json!({"project": web, "turn_open": true,
+                "brief": {"turn": 1, "state": "open", "started_ms": NOW - 60_000, "input": "fix the header"}}),
+            ),
+            term("t2", "dev", json!({"project": web, "argv": ["npm"]})),
+            agent(
+                "t3",
+                "ask",
+                "blocked",
+                json!({"project": api,
+                "attention": {"reason": "blocked", "kind": "permission", "msg": "Allow rm?", "from": "osc"}}),
+            ),
+            agent(
+                "t4",
+                "docs",
+                "idle",
+                json!({"project": api, "turns_unreviewed": 1,
+                "brief": {"turn": 2, "state": "finished", "started_ms": 1, "ended_ms": 2,
+                          "input": "add a README", "files": 1, "review": "unreviewed"}}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_project_has_a_band_of_its_own_with_its_line_from_the_sidebar() {
+        let terms = two_projects();
+        let lanes = lanes(&terms);
+        let ids = |c: usize| -> Vec<Vec<&str>> {
+            lanes
+                .iter()
+                .map(|l| l.cols[c].iter().map(|t| t.id.as_str()).collect())
+                .collect()
+        };
+        assert_eq!(
+            lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["web", "api"],
+            "in the order their first terminal came"
+        );
+        assert_eq!(ids(1), [vec!["t1"], vec![]]);
+        assert_eq!(ids(0), [Vec::<&str>::new(), vec!["t3"]]);
+        assert_eq!(ids(3), [vec!["t2"], vec![]]);
+        let says =
+            |l: usize| -> Vec<&str> { lanes[l].says.iter().map(|(s, _)| s.as_str()).collect() };
+        assert_eq!(says(0), ["working"]);
+        assert_eq!(says(1), ["needs you", "1 to review"]);
+        // Wide: the groups' headings count the whole board; each project's line comes
+        // above its cards.
+        let wide = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 20,
+        };
+        let b = Board::new(None, &terms);
+        assert_eq!(b.selected.as_deref(), Some("t3"), "the card that needs you");
+        let mut buf = Buffer::empty(wide);
+        b.draw(&mut buf, wide, &terms, NOW, 0);
+        let lines = text(&buf);
+        assert_eq!(&lines[1][1..12], "NEEDS YOU 1", "{lines:#?}");
+        assert_eq!(lines[3], " web  working", "{lines:#?}");
         assert!(
-            text(&buf).iter().any(|l| l.contains("notes t6")),
-            "{:#?}",
-            text(&buf)
+            lines[4].contains("cc t1") && lines[4].contains("dev t2"),
+            "{lines:#?}"
+        );
+        assert_eq!(lines[8], " api  needs you · 1 to review", "{lines:#?}");
+        assert!(
+            lines[9].contains("▌") && lines[9].contains("ask t3") && lines[9].contains("docs t4"),
+            "{lines:#?}"
+        );
+        assert_eq!(b.hit(wide, &terms, 55, 10).as_deref(), Some("t4"));
+        // Along a column goes on into the next project, to its group nearest.
+        let mut b = Board::new(Some("t1"), &terms);
+        b.step(&terms, wide, 0, 1);
+        assert_eq!(b.selected.as_deref(), Some("t3"));
+        b.step(&terms, wide, 1, 0);
+        assert_eq!(b.selected.as_deref(), Some("t4"), "across stays in api");
+        b.step(&terms, wide, 1, 0);
+        assert_eq!(b.selected.as_deref(), Some("t4"), "api has no idle card");
+        b.step(&terms, wide, 0, -1);
+        assert_eq!(b.selected.as_deref(), Some("t1"), "back up to web, nearest");
+        b.step(&terms, wide, 0, -1);
+        assert_eq!(b.selected.as_deref(), Some("t1"), "nothing above web");
+        // Stacked: each project's line, then its groups, the cards in reading order.
+        let narrow = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 20,
+        };
+        let mut buf = Buffer::empty(narrow);
+        b.draw(&mut buf, narrow, &terms, NOW, 0);
+        let lines = text(&buf);
+        let heads: Vec<&str> = lines[1..10].iter().map(|l| l.trim()).collect();
+        assert_eq!(heads[0], "web  working");
+        assert_eq!(heads[1], "WORKING 1");
+        assert_eq!(heads[3], "IDLE 1");
+        assert_eq!(heads[5], "api  needs you · 1 to review");
+        assert_eq!(heads[6], "NEEDS YOU 1");
+        assert_eq!(heads[8], "TO REVIEW 1");
+        let mut b = Board::new(Some("t2"), &terms);
+        b.step(&terms, narrow, 0, 1);
+        assert_eq!(b.selected.as_deref(), Some("t3"), "down into api");
+        b.step(&terms, narrow, 1, 0);
+        assert_eq!(
+            b.selected.as_deref(),
+            Some("t4"),
+            "the next group's first card"
+        );
+        b.step(&terms, narrow, -1, 0);
+        b.step(&terms, narrow, -1, 0);
+        assert_eq!(
+            b.selected.as_deref(),
+            Some("t2"),
+            "back to web's idle group"
         );
     }
 }

@@ -1262,8 +1262,9 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
         let t = get(&asker);
         (t["summary"] != "blocked").then(|| t.to_string())
     });
-    // `odnu board` opens the TUI on the board: each terminal under what it needs,
-    // in plain words.
+    // `odnu board` opens the TUI on the board: each project under its line, its
+    // terminals under what they need, in plain words. The asker and the shell work in
+    // this test's folder, the doer in app.
     let tui = first_field(&s.ok(&[
         "run",
         "--bg",
@@ -1289,15 +1290,24 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
                     && l.get(61..72) == Some("TO REVIEW 1")
                     && l.get(91..97) == Some("IDLE 1")
             })
-            && lines.get(3).is_some_and(|l| {
-                l.contains("asker t1")
-                    && l.contains("doer t2")
-                    && l.contains("◉1")
-                    && l.contains("shell t3")
-            })
-            && lines.get(4).is_some_and(|l| {
-                l.contains("Allow deleting build/?") && l.contains("2 files · write the docs")
-            })
+            && lines
+                .get(3)
+                .is_some_and(|l| l.starts_with(&format!(" {}  needs you", s.project())))
+            && lines
+                .get(4)
+                .is_some_and(|l| l.contains("asker t1") && l.contains("shell t3"))
+            && lines
+                .get(5)
+                .is_some_and(|l| l.contains("Allow deleting build/?"))
+            && lines
+                .get(8)
+                .is_some_and(|l| l.starts_with(" app  needs you · 1 to review"))
+            && lines
+                .get(9)
+                .is_some_and(|l| l.contains("doer t2") && l.contains("◉1"))
+            && lines
+                .get(10)
+                .is_some_and(|l| l.contains("2 files · write the docs"))
             && footer(&text).starts_with("board · ");
         (!ok).then_some(text)
     });
@@ -1316,20 +1326,20 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
             && footer(&text).starts_with("^b c new");
         (!ok).then_some(text)
     });
-    // Ctrl-b b brings the board back; across to the turn waiting for review, and v
-    // opens it in the review queue.
+    // Ctrl-b b brings the board back; down from the asker goes on into app, to its turn
+    // waiting for review, and v opens it in the review queue.
     s.ok(&["keys", &tui, "ctrl-b"]);
     s.ok(&["send", &tui, "--no-enter", "b"]);
     s.eventually("the board again", Duration::from_secs(5), || {
         let text = screen();
         (!text.starts_with(" Board ·")).then_some(text)
     });
-    s.ok(&["send", &tui, "--no-enter", "l"]);
+    s.ok(&["send", &tui, "--no-enter", "j"]);
     s.eventually("the doer selected", Duration::from_secs(5), || {
         let text = screen();
         let ok = text
             .lines()
-            .nth(3)
+            .nth(9)
             .is_some_and(|l| l.chars().nth(60) == Some('▌'));
         (!ok).then_some(text)
     });
@@ -1347,7 +1357,7 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
         let text = screen();
         (!text.starts_with(" Board ·")).then_some(text)
     });
-    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;95;4M\x1b[<0;95;4m"]);
+    s.ok(&["send", &tui, "--no-enter", "\x1b[<0;95;5M\x1b[<0;95;5m"]);
     s.eventually("the shell's terminal", Duration::from_secs(5), || {
         let text = screen();
         let pane = right_of_sidebar(&text);

@@ -922,15 +922,15 @@ fn project_name(t: &TerminalInfo) -> String {
 
 /// What a project needs from you, most pressing first: a terminal that needs you,
 /// turns a review flagged, turns to review; then whether its agents are working.
-fn project_says(group: &[TerminalInfo]) -> Vec<(String, Color)> {
-    let needs = group.iter().filter(|t| t.attention.is_some()).count();
-    let flagged: u32 = group.iter().map(|t| t.turns_flagged).sum();
+fn project_says<'a>(group: impl Iterator<Item = &'a TerminalInfo> + Clone) -> Vec<(String, Color)> {
+    let needs = group.clone().filter(|t| t.attention.is_some()).count();
+    let flagged: u32 = group.clone().map(|t| t.turns_flagged).sum();
     let review = group
-        .iter()
+        .clone()
         .map(|t| t.turns_unreviewed)
         .sum::<u32>()
         .saturating_sub(flagged);
-    let working = group.iter().any(|t| t.summary == "working");
+    let working = group.clone().any(|t| t.summary == "working");
     let mut says = Vec::new();
     if needs > 0 {
         says.push(("needs you".to_string(), Color::Yellow));
@@ -973,7 +973,7 @@ fn side_rows(terms: &[TerminalInfo], selected: Option<&str>) -> Vec<SideRow> {
         } else {
             rows.push(SideRow::Project {
                 name,
-                says: project_says(group),
+                says: project_says(group.iter()),
             });
             rows.extend((i..end).map(SideRow::Term));
         }
@@ -1121,37 +1121,13 @@ fn draw_side(
         }
         match entry {
             SideRow::Project { name, says } => {
-                let room = |x: u16| (area.x + area.width).saturating_sub(x) as usize;
-                // What it needs keeps its room: a long name gives way, down to half.
-                let said = says
-                    .iter()
-                    .map(|(t, _)| t.chars().count() + 3)
-                    .sum::<usize>()
-                    - 1;
-                let all = room(area.x + 1);
-                let fits = all.saturating_sub(said).max(all / 2);
-                let shown: String = match name.chars().count() > fits {
-                    true => name
-                        .chars()
-                        .take(fits.saturating_sub(1))
-                        .chain(['…'])
-                        .collect(),
-                    false => name.clone(),
-                };
-                let (mut x, _) = buf.set_stringn(
-                    area.x + 1,
+                let line = Rect {
+                    x: area.x + 1,
                     y,
-                    &shown,
-                    all,
-                    Style::default().add_modifier(Modifier::BOLD),
-                );
-                x += 2;
-                for (k, (text, color)) in says.iter().enumerate() {
-                    if k > 0 {
-                        (x, _) = buf.set_stringn(x, y, " · ", room(x), dim);
-                    }
-                    (x, _) = buf.set_stringn(x, y, text, room(x), Style::default().fg(*color));
-                }
+                    width: area.width.saturating_sub(1),
+                    height: 1,
+                };
+                draw_project_line(buf, line, name, says);
             }
             SideRow::Folded { name, count, .. } => {
                 buf.set_stringn(
@@ -1185,6 +1161,42 @@ fn draw_side(
             w - 1,
             Style::default().fg(Color::DarkGray),
         );
+    }
+}
+
+/// A project's line, in the sidebar and on the board: its name, then what it needs
+/// from you. What it needs keeps its room: a long name gives way, down to half.
+fn draw_project_line(buf: &mut Buffer, r: Rect, name: &str, says: &[(String, Color)]) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let room = |x: u16| (r.x + r.width).saturating_sub(x) as usize;
+    let said = says
+        .iter()
+        .map(|(t, _)| t.chars().count() + 3)
+        .sum::<usize>()
+        .saturating_sub(1);
+    let all = room(r.x);
+    let fits = all.saturating_sub(said).max(all / 2);
+    let shown: String = match name.chars().count() > fits {
+        true => name
+            .chars()
+            .take(fits.saturating_sub(1))
+            .chain(['…'])
+            .collect(),
+        false => name.to_string(),
+    };
+    let (mut x, _) = buf.set_stringn(
+        r.x,
+        r.y,
+        &shown,
+        all,
+        Style::default().add_modifier(Modifier::BOLD),
+    );
+    x += 2;
+    for (k, (text, color)) in says.iter().enumerate() {
+        if k > 0 {
+            (x, _) = buf.set_stringn(x, r.y, " · ", room(x), dim);
+        }
+        (x, _) = buf.set_stringn(x, r.y, text, room(x), Style::default().fg(*color));
     }
 }
 
@@ -2941,7 +2953,7 @@ impl Ui {
         let area = self.board_area();
         if let Some(d) = m.wheel() {
             if let Some(b) = self.board.as_mut() {
-                b.wheel(&self.terms, area, m.x, d);
+                b.wheel(&self.terms, area, d);
             }
             return Ok(());
         }

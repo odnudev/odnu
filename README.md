@@ -122,7 +122,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository or found again, merged back as one commit, removed once merged |
 | `src/termaxa.rs` | Termaxa, offered: its version and plugin, the hooks file, the stored answer, the question |
 | `src/cli.rs`, `src/tui.rs` | The two clients |
-| `src/tui/board.rs` | The board: terminals grouped by what they need, in plain words |
+| `src/tui/board.rs` | The board: terminals by project and by what they need, in plain words |
 | `src/far.rs` | The other machines, followed by the TUI, `odnu events --all` and notifications: a connection to each, their ids named `NAME:ID` |
 | `src/tui/panes.rs` | Splits: how the panes divide the screen |
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
