@@ -115,7 +115,8 @@ publishes. What they check:
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
   Ctrl-b c, and exits cleanly on Ctrl-b d. A TUI whose terminal shrinks from 24x100
   to 14x66 before it listens for resizes (while it waits for a machine that never
-  answers) draws at 14 rows: it takes its terminal's size before each draw.
+  answers) draws its footer on the 14th row: it takes its terminal's size before each
+  draw.
 - **Names:** two shells no one named are `bash` and `bash-2`; one running `sleep` is
   `sleep` until Ctrl-c, then `bash-2` again, while a script started on its own keeps
   its name though `sh` runs it. A name given with `odnu rename` stays while `sleep`
@@ -141,7 +142,11 @@ publishes. What they check:
   without changing the terminal shown, a click on "↓ 3 more" turns a page up to the
   last, a click picks one, and Ctrl-b `p` scrolls back to show the terminal it
   switches to. Unit tests cover the window with projects' lines, following the
-  terminal shown, and drawing "↑ 7 more" and "↓ 8 more".
+  terminal shown, and drawing "↑ 7 more" and "↓ 8 more". A TUI 66 columns wide, as a
+  phone held upright, starts without the sidebar and gives the pane all 66; Ctrl-b `s`
+  shows it, leaving the pane 35; at 100 columns the pane has 69 beside it, Ctrl-b `s`
+  hides it, and at 120 it stays hidden with the pane 120 wide. A unit test covers when
+  it shows by itself (from 100 columns) and when Ctrl-b `s`'s choice holds.
 - **Projects:** terminals in two repositories each have theirs as their `project`; a
   shell started elsewhere that changes into a folder of one moves to it; a worktree
   goes with the repository it came from. The TUI lists each project's line with its

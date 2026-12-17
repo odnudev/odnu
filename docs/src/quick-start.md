@@ -23,7 +23,7 @@ In the TUI, press **Ctrl-b** then:
 | `r` | restart |
 | `,` | rename it (below) |
 | `M` | merge its worktree into your branch, as `odnu merge` does ([worktrees](worktrees.md)) |
-| `s` | toggle the sidebar |
+| `s` | show or hide the sidebar (below) |
 | `m` | mouse on or off |
 | `d` | detach (everything keeps running) |
 | `Ctrl-b` | send a literal Ctrl-b |
@@ -36,6 +36,11 @@ says what it needs from you, most pressing first: `needs you`, turns a review
 any more folds into one line at the bottom ("old · 2 stopped"); a click on it, or
 showing one of its terminals, opens it. Projects keep the order their first terminal
 came in.
+
+The sidebar shows by itself in a window 100 columns wide or more, where the panes
+beside it keep 69. A narrower one, such as a phone's, starts without it and gives the
+panes the whole width; Ctrl-b `s` shows it there (from 60 columns) and hides it in a
+wide one, and that holds as the window changes size.
 
 The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
