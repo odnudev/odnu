@@ -2,8 +2,8 @@
 //! terminal with its reported status (or inferred activity, marked as such) and
 //! what needs you; the selected terminal is drawn from its own screen model.
 //! Keys: Ctrl-b then c new · n/p next/prev · 1-9 pick · a attention · x kill ·
-//! r restart · M merge its worktree · s sidebar · v review · [ scrollback · m mouse ·
-//! d detach · Ctrl-b sends Ctrl-b.
+//! r restart · M merge its worktree · s sidebar · v review · [ scrollback ·
+//! y copy view · m mouse · d detach · Ctrl-b sends Ctrl-b.
 //!
 //! Scrollback (Ctrl-b [ or Ctrl-b PgUp, or the wheel) reads a copy of the selected
 //! terminal's history, taken when you start, drawn as it showed: j/k line, PgUp/PgDn
@@ -14,7 +14,9 @@
 //! click in the sidebar picks a terminal, and a program that asked for the mouse gets
 //! its clicks, drags and wheel, and every move if it asked for that (Shift and the
 //! wheel still scroll back). Shift-drag selects text; Ctrl-b m turns the mouse off, so
-//! a plain drag does.
+//! a plain drag does. Either takes whole rows, the sidebar's too: the copy view
+//! (Ctrl-b y) shows the selected terminal's text alone in the window, with scrollback's
+//! keys, and hands the mouse back meanwhile, so a drag selects only that text.
 //!
 //! Review mode (Ctrl-b v, or `odnu review`) lists every finished agent turn
 //! that changed files, across all terminals, with its diff: y keeps it, u undoes
@@ -86,7 +88,7 @@ const MOVES_ON: &[u8] = b"\x1b[?1003h";
 const MOVES_OFF: &[u8] = b"\x1b[?1003l\x1b[?1000h\x1b[?1002h";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · v review · x kill · r restart · , rename · M merge · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · y copy view · v review · x kill · r restart · , rename · M merge · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · M merge · c new · q back";
 const SCROLL_KEYS: &str =
@@ -138,6 +140,8 @@ struct Scrollback {
     found: Option<Found>,
     /// The lines as plain text, made at the first search.
     plain: Option<Vec<Plain>>,
+    /// The copy view (Ctrl-b y): the lines alone in the whole window, to select.
+    whole: bool,
 }
 
 impl Scrollback {
@@ -151,6 +155,7 @@ impl Scrollback {
             typing: None,
             found: None,
             plain: None,
+            whole: false,
         }
     }
 
@@ -412,6 +417,9 @@ struct Ui {
     renaming: Option<(String, Vec<u8>)>,
     /// The mouse is ours (on by default); Ctrl-b m hands it back to the terminal.
     mouse: bool,
+    /// What the TUI's terminal was last asked for: the mouse as Ctrl-b m left it, but
+    /// handed back while the copy view shows.
+    mouse_sent: bool,
     /// The terminal the TUI runs in reports every move (`MOVES_ON`), for the program in
     /// focus.
     moves: bool,
@@ -1302,8 +1310,9 @@ fn draw_side_term(
     buf.set_stringn(x, y + 1, detail(t), room, dim);
 }
 
-/// Scrollback lines drawn as they showed, with where they are in the top right.
-fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
+/// Scrollback lines drawn as they showed, with where they are in the top right if
+/// `marker` (the copy view says it in the footer, out of the text to select).
+fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback, marker: bool) {
     let rows = area.height.max(1) as usize;
     let top = s.top.min(s.max_top(rows));
     let mut parser = vt100::Parser::new(nz(rows as u64), nz(u64::from(s.cols)), 0);
@@ -1330,6 +1339,9 @@ fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
                 }
             }
         }
+    }
+    if !marker {
+        return;
     }
     let last = (top + rows).min(s.lines.len());
     let marker = format!(" lines {}–{last} of {} ", top + 1, s.lines.len());
@@ -2046,6 +2058,12 @@ impl Ui {
                     Ok(false) => Ok(()),
                     Err(e) => Err(e),
                 },
+                b"y" => match self.open_copy_view().await {
+                    // Whatever followed in this read belongs to its keys.
+                    Ok(true) => return Ok(Step::Rest(i)),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                },
                 b"m" => {
                     self.toggle_mouse();
                     Ok(())
@@ -2132,6 +2150,26 @@ impl Ui {
         (self.view()?.id == s.id).then_some(s)
     }
 
+    /// The copy view shows.
+    fn copying(&self) -> bool {
+        self.reading().is_some_and(|s| s.whole)
+    }
+
+    /// Where scrollback is drawn: the focused pane, or the whole window above the
+    /// footer in the copy view.
+    fn reading_area(&self) -> Rect {
+        let footer = self.layout().footer;
+        match self.copying() {
+            true => Rect {
+                x: 0,
+                y: 0,
+                width: footer.width,
+                height: footer.y,
+            },
+            false => self.body(),
+        }
+    }
+
     /// Starts reading the selected terminal's scrollback, from a copy taken now, at the
     /// bottom. `say` why not when there is nothing to read (Ctrl-b [ asked; the wheel
     /// says only when the program draws a full screen of its own).
@@ -2165,10 +2203,40 @@ impl Ui {
         Ok(true)
     }
 
+    /// The copy view (Ctrl-b y): the selected terminal's history and screen, from a copy
+    /// taken now, alone in the window and at the bottom, with scrollback's keys. The
+    /// mouse goes back to your terminal meanwhile (`sync_mouse`), so a drag, or a press
+    /// and hold on a phone, selects only that text.
+    async fn open_copy_view(&mut self) -> Result<bool> {
+        let Some(v) = self.view() else {
+            self.flash("no terminal to copy from: Ctrl-b c starts a shell");
+            return Ok(false);
+        };
+        let id = v.id.clone();
+        let screen = v.parser.screen();
+        let cols = screen.size().1.get();
+        let shown: Vec<String> = screen.rows_formatted(0, cols).collect();
+        // A server before 0.8 gives no history: the screen alone, then.
+        let (lines, cols) = match self.history {
+            true => {
+                let r = self.call("terminal.history", json!({"id": id})).await?;
+                let cols = r["cols"].as_u64().map_or(cols, |c| c as u16);
+                (strings(&r["lines"]), cols)
+            }
+            false => (shown, cols),
+        };
+        let rows = self.layout().footer.y as usize;
+        let mut s = Scrollback::new(id, lines, 0, cols);
+        s.top = s.max_top(rows);
+        s.whole = true;
+        self.scroll = Some(s);
+        Ok(true)
+    }
+
     /// Moves through the scrollback. The wheel scrolling down to the bottom goes back to
     /// the live screen, as in most terminals; keys stay until q.
     fn scroll_by(&mut self, delta: isize, wheel: bool) {
-        let rows = self.body().height as usize;
+        let rows = self.reading_area().height as usize;
         let Some(s) = self.scroll.as_mut() else {
             return;
         };
@@ -2184,7 +2252,7 @@ impl Ui {
     /// Keys while reading scrollback. If one leaves it, returns where the rest of
     /// `bytes` starts, to go on as ordinary input.
     fn on_scroll_keys(&mut self, bytes: &[u8]) -> Option<usize> {
-        let rows = self.body().height.max(1) as isize;
+        let rows = self.reading_area().height.max(1) as isize;
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == PREFIX {
@@ -2376,12 +2444,22 @@ impl Ui {
         }
     }
 
+    /// The TUI's terminal reports the mouse as Ctrl-b m left it, except in the copy view,
+    /// which hands it back so that a plain drag selects. Off takes every move with it,
+    /// and on is presses and drags: the next draw asks for moves again if the program
+    /// wants them.
+    fn sync_mouse(&mut self) {
+        let want = self.mouse && !self.copying();
+        if want != self.mouse_sent {
+            self.mouse_sent = want;
+            set_mouse(want);
+            self.moves = false;
+        }
+    }
+
     fn toggle_mouse(&mut self) {
         self.mouse = !self.mouse;
-        set_mouse(self.mouse);
-        // Off took every move with it, and on is presses and drags; the next draw asks
-        // for moves again if the program wants them.
-        self.moves = false;
+        self.sync_mouse();
         self.flash(if self.mouse {
             "mouse on: the wheel scrolls back, a click picks a terminal · Shift-drag selects text"
         } else {
@@ -3655,6 +3733,16 @@ impl Ui {
             self.draw_footer(buf, l.footer);
             return;
         }
+        if self.copying()
+            && let Some(s) = self.reading()
+        {
+            let area = self.reading_area();
+            let buf = f.buffer_mut();
+            fill(buf, area, Style::default());
+            draw_scrollback(buf, area, s, false);
+            self.draw_footer(buf, l.footer);
+            return;
+        }
         let mut cursor = None;
         {
             let buf = f.buffer_mut();
@@ -3680,7 +3768,7 @@ impl Ui {
                     self.draw_header(buf, title, t, many.then_some(focused));
                 }
                 match (view, if focused { self.reading() } else { None }) {
-                    (Some(_), Some(s)) => draw_scrollback(buf, body, s),
+                    (Some(_), Some(s)) => draw_scrollback(buf, body, s, true),
                     (Some(v), None) => {
                         let screen = v.parser.screen();
                         draw_screen(buf, body, screen);
@@ -3850,16 +3938,25 @@ impl Ui {
                     Some(f) => format!(" · {}: {} of {}", f.query.iter().collect::<String>(), f.index, f.count),
                     None => String::new(),
                 };
-                format!("scrollback{since}{found} · {SCROLL_KEYS}")
+                if s.whole {
+                    // What leaves first: a phone shows only the start.
+                    let rows = self.reading_area().height as usize;
+                    let top = s.top.min(s.max_top(rows));
+                    let last = (top + rows).min(s.lines.len());
+                    let keys = SCROLL_KEYS.trim_start_matches("q back · ");
+                    format!("copy view · q back · select as usual: drag, or press and hold · lines {}–{last} of {}{since}{found} · {keys}", top + 1, s.lines.len())
+                } else {
+                    format!("scrollback{since}{found} · {SCROLL_KEYS}")
+                }
             }
             _ if self.layout().sidebar.is_some() => {
                 let waiting: u32 = self.terms.iter().map(|t| t.turns_unreviewed).sum();
                 let review = if waiting > 0 { format!("v review ({waiting})") } else { "v review".into() };
-                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · x kill · r restart · , rename · s sidebar · d detach")
+                format!("^b c new · n/p switch · 1-9 pick · a needs-you · b board · {review} · % \" split · o pane · [ scroll · y copy · x kill · r restart · , rename · s sidebar · d detach")
             }
             _ => match self.current() {
-                Some(t) if t.reviewer => format!("{} {} · the reviewer: Odnu types its tasks in · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
-                Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b s sidebar", t.name, t.id, t.summary),
+                Some(t) if t.reviewer => format!("{} {} · the reviewer: Odnu types its tasks in · {} · ^b d detach · ^b [ scroll · ^b y copy · ^b s sidebar", t.name, t.id, t.summary),
+                Some(t) => format!("{} {} · {} · ^b d detach · ^b [ scroll · ^b y copy · ^b s sidebar", t.name, t.id, t.summary),
                 None => "^b d detach".to_string(),
             },
         };
@@ -4010,6 +4107,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         last_search: None,
         renaming: None,
         mouse: true,
+        mouse_sent: true,
         moves: false,
         pending: Vec::new(),
         history,
@@ -4108,6 +4206,7 @@ async fn event_loop(
             ui.fit().await;
             ui.follow_selection();
             ui.save_layout();
+            ui.sync_mouse();
             ui.sync_moves();
             let area = terminal.draw(|f| ui.draw(f))?.area;
             // Resized between `fit` and the draw: drawn empty, so again at once.
@@ -4370,7 +4469,7 @@ mod tests {
             width: 42,
             height: 4,
         });
-        draw_scrollback(&mut buf, area, &s);
+        draw_scrollback(&mut buf, area, &s, true);
         fn row(buf: &Buffer, y: u16) -> String {
             (2..42).map(|x| buf[(x, y)].symbol().to_string()).collect()
         }
@@ -4384,8 +4483,12 @@ mod tests {
         assert_eq!(buf[(2, 2)].fg, Color::Indexed(1));
         // A window past the end (the pane grew) shows the last lines.
         let s = Scrollback { top: 99, ..s };
-        draw_scrollback(&mut buf, area, &s);
+        draw_scrollback(&mut buf, area, &s, true);
         assert!(row(&buf, 3).starts_with("line 10"), "{}", row(&buf, 3));
+        // The copy view leaves where they are out of the text, for the footer to say.
+        let mut buf = Buffer::empty(buf.area);
+        draw_scrollback(&mut buf, area, &s, false);
+        assert_eq!(row(&buf, 1).trim_end(), "line 8", "{}", row(&buf, 1));
     }
 
     fn rows(buf: &Buffer) -> Vec<String> {
@@ -4605,7 +4708,7 @@ mod tests {
             height: 3,
         };
         let mut buf = Buffer::empty(area);
-        draw_scrollback(&mut buf, area, &s);
+        draw_scrollback(&mut buf, area, &s, true);
         assert_eq!(buf[(4, 0)].bg, Color::Yellow);
         assert_eq!(buf[(8, 0)].bg, Color::Yellow);
         assert_eq!(buf[(9, 0)].bg, Color::Reset, "only the word");

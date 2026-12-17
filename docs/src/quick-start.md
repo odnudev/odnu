@@ -19,6 +19,7 @@ In the TUI, press **Ctrl-b** then:
 | `!` | close the pane (its terminal keeps running) |
 | `v` | the review queue ([Review](review.md)) |
 | `[` or `PgUp` | read the scrollback (below) |
+| `y` | the copy view: the terminal's text alone, to select and copy (below) |
 | `x` | end the program (again to remove it) |
 | `r` | restart |
 | `,` | rename it (below) |
@@ -107,6 +108,13 @@ on screen is marked, and the footer says which of how many it is. A search in lo
 case matches either case; one with a capital matches exactly. A program that draws
 a full screen of its own (an editor, a pager) has no scrollback here; its own keys
 scroll it.
+
+**Copying.** Your terminal's own selection, a Shift-drag or a press and hold on a
+phone, takes whole rows of the window, the sidebar's and other panes' with them.
+Ctrl-b `y` opens the copy view: the selected terminal's text alone in the window, from
+a copy taken then, at the bottom. Scrollback's keys move through it and search it, and
+`q` goes back. While it shows, the mouse is your terminal's, so a plain drag selects
+too.
 
 **Restarts and upgrades.** `odnu server stop` stops only the server: every
 terminal keeps running, and the next server takes them all over as they were, with
