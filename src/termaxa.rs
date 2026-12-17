@@ -2,9 +2,12 @@
 //! Claude Code plugin puts its hook on every project. When the person says yes, the
 //! Claude Code sessions Odnu starts get the same hooks, for that session alone: a
 //! settings file of Odnu's own, passed with `--settings`, and nothing written into the
-//! repository. Not where the plugin is on (its hooks would run beside these, and judge
-//! every call twice), and not without a `termaxa` new enough for them: a hook that
-//! can't run refuses every shell command and file write (`onFailure: block`).
+//! repository. Not where Termaxa is wired in already: where its plugin is on, its
+//! hooks and these would both judge every call; where the settings run `termaxa hook`
+//! before each call (`termaxa init --claude-code` puts it in the project's), Termaxa's
+//! plugin hook stands down for that one, so these would only start for nothing. And not
+//! without a `termaxa` new enough for them: a hook that can't run refuses every shell
+//! command and file write (`onFailure: block`).
 
 use crate::proto::{TERMAXA_CALLS_MAX, TermaxaCall, TermaxaInfo};
 use serde::Deserialize;
@@ -94,11 +97,13 @@ pub fn with_settings(argv: &[String], file: &Path) -> Result<Vec<String>, Skip> 
 }
 
 /// `argv` without Odnu's settings, when they are in it and the session isn't to be
-/// watched any more: watching was turned off, or `termaxa` is gone from its PATH. A
+/// watched by them any more: watching was turned off, `termaxa` is gone from its PATH,
+/// or Termaxa is wired in at `cwd` by then (its plugin, or a hook in the settings). A
 /// terminal that restarts goes on as it started otherwise.
 pub fn still_watched(
     argv: &[String],
     env: &[(String, String)],
+    cwd: &Path,
     watch: bool,
     state: &Path,
 ) -> Vec<String> {
@@ -107,7 +112,12 @@ pub fn still_watched(
         .windows(2)
         .position(|w| w[0] == "--settings" && w[1] == ours);
     match at {
-        Some(at) if !watch || which("termaxa", env).is_none() => {
+        Some(at)
+            if !watch
+                || which("termaxa", env).is_none()
+                || plugin_on(env, cwd)
+                || hook_in(env, cwd).is_some() =>
+        {
             let mut out = argv[..at].to_vec();
             out.extend_from_slice(&argv[at + 2..]);
             out
@@ -174,10 +184,10 @@ pub fn version_of(termaxa: &Path) -> Result<(u64, u64, u64), String> {
         .ok_or_else(|| format!("{} --version said {:?}", termaxa.display(), said.trim()))
 }
 
-/// Whether Termaxa's Claude Code plugin is on for a session started in `cwd`: an
-/// `enabledPlugins` entry `termaxa@…` that is on in the settings that decide it, the
-/// managed ones first, then the project's local and shared files, then the user's.
-pub fn plugin_on(env: &[(String, String)], cwd: &Path) -> bool {
+/// The Claude Code settings files for a session started in `cwd`, from the one that
+/// decides first: the managed ones, then the project's local and shared files, then the
+/// user's. Found without running git, so a restart can ask.
+fn settings_files(env: &[(String, String)], cwd: &Path) -> Vec<PathBuf> {
     let var = |k: &str| {
         env.iter()
             .find(|(key, _)| key == k)
@@ -192,15 +202,83 @@ pub fn plugin_on(env: &[(String, String)], cwd: &Path) -> bool {
         PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
         cwd.join(".claude/settings.local.json"),
     ];
-    // Claude Code keeps the local file at the repository's root.
-    if let Some(root) = crate::worktree::checkout_of(cwd) {
-        files.push(root.join(".claude/settings.local.json"));
+    // Claude Code keeps the local file at the top of the checkout: the nearest folder
+    // going up with a `.git`, a worktree's own.
+    if let Some(top) = cwd
+        .ancestors()
+        .find(|d| d.join(".git").symlink_metadata().is_ok())
+    {
+        files.push(top.join(".claude/settings.local.json"));
     }
     files.push(cwd.join(".claude/settings.json"));
     if let Some(user) = user {
         files.push(user.join("settings.json"));
     }
-    plugin_on_in(&files)
+    files
+}
+
+/// Whether Termaxa's Claude Code plugin is on for a session started in `cwd`: an
+/// `enabledPlugins` entry `termaxa@…` that is on in the settings that decide it.
+pub fn plugin_on(env: &[(String, String)], cwd: &Path) -> bool {
+    plugin_on_in(&settings_files(env, cwd))
+}
+
+/// The settings file that runs Termaxa's hook before each call (`PreToolUse`) for a
+/// session started in `cwd`, if one does: `termaxa init --claude-code` writes
+/// `termaxa hook` into the project's. Claude Code runs the hooks of every file, so any
+/// one of them is enough. Only there, as Termaxa's plugin hook reads it to stand down:
+/// a hook after each call judges nothing, and adding none for it would leave the session
+/// unjudged.
+pub fn hook_in(env: &[(String, String)], cwd: &Path) -> Option<PathBuf> {
+    hook_in_files(&settings_files(env, cwd))
+}
+
+fn hook_in_files(files: &[PathBuf]) -> Option<PathBuf> {
+    let runs_termaxa = |settings: Value| {
+        // Each group before a call, and each of its hooks.
+        settings["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group["hooks"].as_array())
+            .flatten()
+            .any(runs_termaxa_hook)
+    };
+    files
+        .iter()
+        .find(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
+                .is_some_and(runs_termaxa)
+        })
+        .cloned()
+}
+
+/// Whether a hook runs Termaxa's hook, read as Termaxa reads it: a word whose file name
+/// is `termaxa`, then `hook`, in its `command` and the `args` of the exec form. A path,
+/// quoted or not, and a launcher in front (`env X=1 termaxa hook`) count. So does the
+/// plugin's form (`--plugin`), which Termaxa's plugin hook doesn't stand down for: two
+/// of those would both judge.
+fn runs_termaxa_hook(hook: &Value) -> bool {
+    let mut words: Vec<&str> = hook["command"]
+        .as_str()
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.extend(
+        hook["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    );
+    words.windows(2).any(|pair| {
+        let name = pair[0].rsplit(['/', '\\']).next().unwrap_or_default();
+        (name.eq_ignore_ascii_case("termaxa") || name.eq_ignore_ascii_case("termaxa.exe"))
+            && pair[1] == "hook"
+    })
 }
 
 /// The same, over settings files from the one that decides first.
@@ -280,6 +358,8 @@ pub struct Prepared {
     pub version: Option<String>,
     /// The plugin is on: its own hooks watch the session, and Odnu adds none.
     pub plugin: bool,
+    /// The settings file whose hook runs Termaxa there: it watches, and Odnu adds none.
+    pub hook: Option<PathBuf>,
     /// Why the session isn't watched.
     pub why: Option<String>,
 }
@@ -287,8 +367,9 @@ pub struct Prepared {
 impl Prepared {
     pub fn to_json(&self) -> Value {
         json!({
-            "watching": self.argv.is_some() || self.plugin,
+            "watching": self.argv.is_some() || self.plugin || self.hook.is_some(),
             "plugin": self.plugin,
+            "hook": self.hook.as_ref().map(|f| f.display().to_string()),
             "version": self.version,
             "why": self.why,
         })
@@ -311,6 +392,12 @@ pub fn prepare(argv: &[String], env: &[(String, String)], cwd: &Path, state: &Pa
     if plugin_on(env, cwd) {
         return Prepared {
             plugin: true,
+            ..Default::default()
+        };
+    }
+    if let Some(file) = hook_in(env, cwd) {
+        return Prepared {
+            hook: Some(file),
             ..Default::default()
         };
     }
@@ -695,40 +782,153 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_drops_odnus_settings_once_watching_is_off_or_termaxa_gone() {
+    fn a_restart_drops_odnus_settings_once_watching_is_off_termaxa_gone_or_wired_in() {
         let state = Path::new("/state");
         let ours = settings_file(state).display().to_string();
         let started = argv(&["claude", "--settings", &ours, "--resume"]);
         let dir = std::env::temp_dir().join(format!("odnu-which-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
         let env = vec![("PATH".to_string(), dir.display().to_string())];
         let without = argv(&["claude", "--resume"]);
         assert_eq!(
-            still_watched(&started, &env, true, state),
+            still_watched(&started, &env, &project, true, state),
             without,
             "no termaxa"
         );
         fs::write(dir.join("termaxa"), "#!/bin/sh\n").unwrap();
         assert_eq!(
-            still_watched(&started, &env, true, state),
+            still_watched(&started, &env, &project, true, state),
             without,
             "not runnable"
         );
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir.join("termaxa"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(still_watched(&started, &env, true, state), started);
         assert_eq!(
-            still_watched(&started, &env, false, state),
+            still_watched(&started, &env, &project, true, state),
+            started
+        );
+        assert_eq!(
+            still_watched(&started, &env, &project, false, state),
             without,
             "turned off"
         );
         let theirs = argv(&["claude", "--settings", "mine.json"]);
         assert_eq!(
-            still_watched(&theirs, &env, false, state),
+            still_watched(&theirs, &env, &project, false, state),
             theirs,
             "not Odnu's"
         );
+        // Termaxa's plugin turned on there by then: its hooks and Odnu's would both judge.
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        let local = project.join(".claude/settings.local.json");
+        fs::write(&local, r#"{"enabledPlugins": {"termaxa@termaxa": true}}"#).unwrap();
+        assert_eq!(
+            still_watched(&started, &env, &project, true, state),
+            without,
+            "the plugin"
+        );
+        fs::remove_file(&local).unwrap();
+        assert_eq!(
+            still_watched(&started, &env, &project, true, state),
+            started
+        );
+        // The project runs Termaxa's hook itself by then, as `termaxa init` has it.
+        fs::write(
+            project.join(".claude/settings.json"),
+            json!({"hooks": {"PreToolUse": [{"matcher": "Bash",
+                "hooks": [{"type": "command", "command": "termaxa hook"}]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_watched(&started, &env, &project, true, state),
+            without,
+            "wired in"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hook_that_runs_termaxa_before_each_call_is_found_in_the_settings() {
+        let runs = |hook: Value| runs_termaxa_hook(&hook);
+        for command in [
+            "termaxa hook",
+            "/home/me/.cargo/bin/termaxa hook",
+            "'/opt/my tools/termaxa' hook --plugin",
+            r#""C:\Program Files\Termaxa\termaxa.exe" hook"#,
+            "env TERMAXA_X=1 termaxa hook",
+        ] {
+            assert!(
+                runs(json!({"type": "command", "command": command})),
+                "{command}"
+            );
+        }
+        assert!(
+            runs(json!({"command": "termaxa", "args": ["hook"]})),
+            "exec form"
+        );
+        for command in [
+            "",
+            "termaxa",
+            "termaxa log --json",
+            "termaxa-hookd hook",
+            "npm run lint",
+        ] {
+            assert!(!runs(json!({"command": command})), "{command}");
+        }
+        let dir = std::env::temp_dir().join(format!("odnu-hooks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hooks = |event: &str, command: &str| {
+            json!({"hooks": {event: [{"matcher": "Bash",
+                "hooks": [{"type": "command", "command": command}]}]}})
+        };
+        let file = |name: &str, settings: Value| {
+            let f = dir.join(name);
+            fs::write(&f, settings.to_string()).unwrap();
+            f
+        };
+        let lint = file("lint.json", hooks("PreToolUse", "npm run lint"));
+        let plugin = file(
+            "plugin.json",
+            json!({"enabledPlugins": {"termaxa@termaxa": true}}),
+        );
+        let after = file("after.json", hooks("PostToolUse", "termaxa hook"));
+        let broken = dir.join("broken.json");
+        fs::write(&broken, "{ not json").unwrap();
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            hook_in_files(&[missing.clone(), lint.clone(), plugin, after, broken]),
+            None,
+            "after a call it judges nothing, and the plugin is another question"
+        );
+        let init = file("init.json", hooks("PreToolUse", "termaxa hook"));
+        let odnus = dir.join("odnus.json");
+        fs::write(&odnus, settings_json(Path::new("/opt/termaxa"))).unwrap();
+        assert_eq!(
+            hook_in_files(&[lint, init.clone(), odnus.clone()]),
+            Some(init),
+            "the first file that has one"
+        );
+        assert_eq!(hook_in_files(&[missing, odnus.clone()]), Some(odnus));
+        // Where a session finds them: the checkout's top for the local file, the user's.
+        let top = dir.join("repo");
+        fs::create_dir_all(top.join(".git")).unwrap();
+        fs::create_dir_all(top.join("app")).unwrap();
+        fs::create_dir_all(top.join(".claude")).unwrap();
+        let local = top.join(".claude/settings.local.json");
+        fs::write(&local, hooks("PreToolUse", "termaxa hook").to_string()).unwrap();
+        assert_eq!(hook_in(&[], &top.join("app")), Some(local.clone()));
+        fs::remove_file(&local).unwrap();
+        assert_eq!(hook_in(&[], &top.join("app")), None);
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let user = home.join(".claude/settings.json");
+        fs::write(&user, hooks("PreToolUse", "termaxa hook").to_string()).unwrap();
+        let env = [("HOME".to_string(), home.display().to_string())];
+        assert_eq!(hook_in(&env, &top.join("app")), Some(user));
         let _ = fs::remove_dir_all(&dir);
     }
 

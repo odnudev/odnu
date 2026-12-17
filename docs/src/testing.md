@@ -303,16 +303,18 @@ publishes. What they check:
   A unit test covers what counts: edit calls that worked, made during the turn.
 - **Termaxa, offered:** with a stand-in `claude` and `termaxa`, `odnu run` starts
   Claude Code with Termaxa's hooks once watching is on, and not before; not where the
-  plugin is on, nor with a `termaxa` too old or missing (and says why), nor when the
-  command has `--settings` of its own, nor for `claude update`; and a terminal started
-  again after `odnu termaxa off` comes back without them. In a terminal, the question
-  comes once: no answer keeps nothing, anything but y or n asks again, Not now is
-  kept, and Yes runs a stand-in `brew install` first and then watches. It isn't asked
-  without a terminal, for `--bg`, nor inside a stand-in agent's terminal. The
-  config's `watch` decides over the answer, and `odnu wrap` gets the same hooks. Unit
-  tests cover the version floor, where the settings go in the command line, the hooks
-  file, which settings decide the plugin, what a restart keeps, the installer and the
-  question's words.
+  plugin is on or the project's settings run `termaxa hook` before each call (which
+  `odnu termaxa` names), nor with a `termaxa` too old or missing (and says why), nor
+  when the command has `--settings` of its own, nor for `claude update`; and a
+  terminal started again after `odnu termaxa off`, or once its project runs
+  `termaxa hook` itself, comes back without them. In a terminal, the question comes
+  once: no answer keeps nothing, anything but y or n asks again, Not now is kept, and
+  Yes runs a stand-in `brew install` first and then watches. It isn't asked without a
+  terminal, for `--bg`, nor inside a stand-in agent's terminal. The config's `watch`
+  decides over the answer, and `odnu wrap` gets the same hooks. Unit tests cover the
+  version floor, where the settings go in the command line, the hooks file, which
+  settings decide the plugin, which hooks run Termaxa and where they are found, what a
+  restart keeps, the installer and the question's words.
 - **Termaxa on each turn:** a stand-in Claude Code whose stand-in Termaxa hook writes
   verdicts as Termaxa's record has them, and a stand-in `termaxa log`. The turn shows
   the floor's refusal, what enforcement would have refused (with the copy taken) and

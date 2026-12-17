@@ -7345,6 +7345,111 @@ fn termaxa_watches_the_claude_code_odnu_starts_once_it_is_on_and_not_otherwise()
     assert_eq!(started_with(&s, &args), ["--resume"]);
 }
 
+#[test]
+fn termaxa_isnt_added_where_the_projects_own_hook_runs_it() {
+    let s = Server::start("");
+    let bin = s.dir.join("bin");
+    let args = s.dir.join("claude-args");
+    claude_and_termaxa(&bin, &args, Some("0.26.2"));
+    let conf = s.dir.join("claude-config");
+    std::fs::create_dir_all(&conf).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // Projects as `termaxa init --claude-code` leaves them: their settings run
+    // `termaxa hook`, as SynCircles' do. One has it from the start, one gets it later.
+    let (project, later) = (s.dir.join("project"), s.dir.join("later"));
+    let init = |dir: &Path| -> PathBuf {
+        let hook = json!([{"type": "command", "command": "termaxa hook"}]);
+        let groups = json!([{"matcher": "Bash", "hooks": hook},
+            {"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": hook}]);
+        let file = dir.join(".claude/settings.json");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            &file,
+            json!({"hooks": {"PreToolUse": groups, "PostToolUse": groups}}).to_string(),
+        )
+        .unwrap();
+        file
+    };
+    let file = init(&project);
+    std::fs::create_dir_all(&later).unwrap();
+    // Before any answer, the status names the project's hook, and Odnu still asks there:
+    // the answer covers every session it starts.
+    let mut rpc = Rpc::connect(&s);
+    let env = json!({"PATH": path, "CLAUDE_CONFIG_DIR": conf});
+    let mut status =
+        |dir: &Path| rpc.call("termaxa.status", json!({"cwd": dir, "env": env}))["result"].clone();
+    let there = status(&project);
+    assert_eq!(
+        (&there["hook"], &there["offer"]),
+        (&json!(file), &json!(true))
+    );
+    assert_eq!(status(&later)["hook"], Value::Null);
+    let odnu = |dir: &Path, a: &[&str]| -> (String, String) {
+        let out = s
+            .cmd()
+            .current_dir(dir)
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &conf)
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "odnu {a:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).trim_end().to_string(),
+        )
+    };
+    let claude = bin.join("claude");
+    let claude = claude.to_str().unwrap();
+    let start = |dir: &Path| -> (Vec<String>, String, String) {
+        let _ = std::fs::remove_file(&args);
+        let (out, said) = odnu(
+            dir,
+            &[
+                "run",
+                "--bg",
+                "--cwd",
+                dir.to_str().unwrap(),
+                "--",
+                claude,
+                "--resume",
+            ],
+        );
+        (started_with(&s, &args), said, first_field(&out))
+    };
+    let lines = |dir: &Path| -> Vec<String> {
+        odnu(dir, &["termaxa"])
+            .0
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+    odnu(&later, &["termaxa", "on"]);
+    assert_eq!(
+        lines(&project)[2],
+        format!(
+            "Its hook is in {}: it watches every Claude Code session here itself.",
+            file.display()
+        )
+    );
+    // A session there: the project's hook watches it, and Odnu adds none, saying nothing.
+    let (argv, said, _) = start(&project);
+    assert_eq!((argv, said.as_str()), (vec!["--resume".to_string()], ""));
+    // Elsewhere, Odnu's hooks; once that project runs its own, started again without.
+    let settings = s.dir.join("state/termaxa/claude-settings.json");
+    let (argv, _, id) = start(&later);
+    assert_eq!(argv, ["--settings", settings.to_str().unwrap(), "--resume"]);
+    assert_eq!(lines(&later).len(), 3, "{:?}", lines(&later));
+    init(&later);
+    std::fs::remove_file(&args).unwrap();
+    odnu(&later, &["restart", &id]);
+    assert_eq!(started_with(&s, &args), ["--resume"]);
+}
+
 /// A stand-in Claude Code that writes down how it was started, and is done.
 fn quick_claude(bin: &Path, args: &Path) {
     script(

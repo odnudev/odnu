@@ -59,7 +59,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "termaxa.status",
-        "Termaxa where a program would find it (cwd, env), its Claude Code plugin, the answer to Odnu's question, and whether to ask it.",
+        "Termaxa where a program would find it (cwd, env), its Claude Code plugin or a hook that runs it there, the answer to Odnu's question, and whether to ask it.",
     ),
     (
         "termaxa.answer",
