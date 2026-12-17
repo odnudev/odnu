@@ -53,6 +53,7 @@ pub struct Options {
     /// Start on the board.
     pub board: bool,
     pub focus: Option<String>,
+    /// The sidebar as the window's width has it; false: hidden until Ctrl-b s.
     pub sidebar: bool,
     /// `odnu run`: leave when the program exits, with its exit code.
     pub exit_with_program: bool,
@@ -67,6 +68,12 @@ pub struct Options {
 
 const PREFIX: u8 = 0x02; // Ctrl-b
 const SIDEBAR_W: u16 = 30;
+/// A window this wide shows the sidebar by itself, and the panes beside it keep 69
+/// columns. A narrower one (a phone) starts without it; Ctrl-b s shows it from
+/// `SIDEBAR_MIN` up.
+const SIDEBAR_FROM: u16 = 100;
+/// The narrowest window the sidebar shows in.
+const SIDEBAR_MIN: u16 = 60;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// What the TUI asks of the terminal it runs in: presses, releases, drags and the
 /// wheel, as SGR reports. Every move (1003) only while the program in focus asked for
@@ -371,7 +378,9 @@ struct Ui {
     views: BTreeMap<u32, View>,
     /// How the screen right of the sidebar is split into panes, and which has the keys.
     panes: panes::Panes,
-    sidebar: bool,
+    /// Whether the sidebar shows: as Ctrl-b s last left it, or by the window's width
+    /// (None) until then.
+    sidebar: Option<bool>,
     /// The first terminal the sidebar shows, when they don't all fit.
     side_top: usize,
     /// The selection the sidebar last scrolled to: a new one is scrolled to once.
@@ -1324,6 +1333,12 @@ fn draw_scrollback(buf: &mut Buffer, area: Rect, s: &Scrollback) {
     }
 }
 
+/// Whether the sidebar shows in a window `w` columns wide: as Ctrl-b s left it, else
+/// once the panes beside it keep enough room.
+fn side_shows(choice: Option<bool>, w: u16) -> bool {
+    w >= SIDEBAR_MIN && choice.unwrap_or(w >= SIDEBAR_FROM)
+}
+
 impl Ui {
     fn layout(&self) -> Layout {
         let (w, h) = (self.width, self.height.max(3));
@@ -1333,7 +1348,7 @@ impl Ui {
             width: w,
             height: 1,
         };
-        if self.sidebar && w >= 60 {
+        if side_shows(self.sidebar, w) {
             let main_x = SIDEBAR_W + 1;
             Layout {
                 sidebar: Some(Rect {
@@ -2043,7 +2058,13 @@ impl Ui {
                     None => Ok(()),
                 },
                 b"s" => {
-                    self.sidebar = !self.sidebar;
+                    let shown = self.layout().sidebar.is_some();
+                    self.sidebar = Some(!shown);
+                    if !shown && self.width < SIDEBAR_MIN {
+                        self.flash(format!(
+                            "the sidebar needs a window {SIDEBAR_MIN} columns wide"
+                        ));
+                    }
                     self.side_follows = None;
                     self.resize_view().await;
                     Ok(())
@@ -3953,7 +3974,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         selected: None,
         views: BTreeMap::new(),
         panes: panes::Panes::new(),
-        sidebar: opts.sidebar,
+        sidebar: (!opts.sidebar).then_some(false),
         side_top: 0,
         side_follows: None,
         dragging: None,
@@ -4171,6 +4192,19 @@ mod tests {
 
     fn keys(b: &[u8]) -> Input {
         Input::Keys(b.to_vec())
+    }
+
+    #[test]
+    fn the_sidebar_shows_by_itself_where_the_panes_keep_room_beside_it() {
+        // By the width: from 100 columns, where the panes keep 69.
+        assert!(!side_shows(None, 67), "a phone held upright");
+        assert!(!side_shows(None, 99));
+        assert!(side_shows(None, 100));
+        assert!(side_shows(None, 140), "the phone on its side");
+        // Ctrl-b s's choice holds at any width the sidebar fits in.
+        assert!(side_shows(Some(true), 67));
+        assert!(!side_shows(Some(false), 200));
+        assert!(!side_shows(Some(true), 59), "too narrow for it at all");
     }
 
     #[test]

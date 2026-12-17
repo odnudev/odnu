@@ -860,14 +860,85 @@ fn the_tui_draws_at_the_size_its_terminal_is_now() {
         "terminal.resize",
         json!({"id": tui, "rows": 14, "cols": 66}),
     );
+    // 66 columns are too few for the sidebar to show by itself: the footer, which names
+    // the terminal shown, is the 14th row.
     s.eventually("the TUI, 14 rows high", Duration::from_secs(10), || {
         let text = s.ok(&["read", &tui]);
-        let rows = right_of_sidebar(&text).len();
-        (!text.contains("quiet") || rows != 13).then(|| format!("{rows} rows: {text}"))
+        let footer = text.lines().position(|l| l.contains("quiet t1"));
+        (footer != Some(13)).then(|| format!("footer at {footer:?}: {text}"))
     });
     let text = s.ok(&["read", &tui]);
     assert_eq!(s.get(&tui)["life"], "running", "{text}");
     assert!(!text.contains("panicked"), "{text}");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+/// A window too narrow to keep 69 columns for the panes beside the sidebar, such as a
+/// phone's, starts without it, and the pane takes the whole width. Ctrl-b s shows it
+/// there and hides it on a wide one, and that holds as the window changes size.
+#[test]
+fn the_sidebar_gives_way_on_a_narrow_window_and_ctrl_b_s_brings_it_back() {
+    let s = Server::start("");
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "quiet",
+        "--",
+        "sleep",
+        "600",
+    ]);
+    let inner_cols = || -> Value {
+        let t: Value = serde_json::from_str(&s.ok(&["--session", "inner", "get", "t1"])).unwrap();
+        t["cols"].clone()
+    };
+    let tui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x66",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+    ]));
+    let screen = || s.ok(&["read", &tui]);
+    let sidebar_rows = || right_of_sidebar(&screen()).len();
+    // 66 columns, as a phone held upright has: no sidebar, and the pane is 66 wide.
+    s.eventually(
+        "the pane as wide as the window",
+        Duration::from_secs(6),
+        || (inner_cols() != 66 || sidebar_rows() != 0).then(screen),
+    );
+    // Ctrl-b s shows it, and the pane keeps what is right of it.
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "s"]);
+    s.eventually("the sidebar", Duration::from_secs(5), || {
+        (inner_cols() != 35 || sidebar_rows() != 23).then(screen)
+    });
+    // 100 wide it shows anyway. Ctrl-b s hides it there, and it stays hidden wider still.
+    let mut rpc = Rpc::connect(&s);
+    rpc.call(
+        "terminal.resize",
+        json!({"id": tui, "rows": 24, "cols": 100}),
+    );
+    s.eventually(
+        "69 columns beside the sidebar",
+        Duration::from_secs(5),
+        || (inner_cols() != 69).then(screen),
+    );
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "s"]);
+    rpc.call(
+        "terminal.resize",
+        json!({"id": tui, "rows": 24, "cols": 120}),
+    );
+    s.eventually("120 wide, and no sidebar", Duration::from_secs(5), || {
+        (inner_cols() != 120 || sidebar_rows() != 0).then(screen)
+    });
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
