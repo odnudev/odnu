@@ -104,9 +104,48 @@ fn nz(v: u64) -> NonZeroU16 {
 
 struct View {
     id: String,
-    parser: vt100::Parser,
+    parser: vt100::Parser<Copies>,
     /// Raw program output reaches `parser`: its OSCs are kept short, as the server's.
     osc: OscGuard,
+}
+
+impl View {
+    /// A program's output, drawn into the view; and what it asked to copy, if anything.
+    fn feed(&mut self, data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let View { parser, osc, .. } = self;
+        osc.pass(data, |piece, ignore| {
+            parser.callbacks_mut().ignore = ignore;
+            parser.process(piece);
+            parser.callbacks_mut().ignore = false;
+        });
+        std::mem::take(&mut parser.callbacks_mut().found)
+    }
+}
+
+/// What a program asked to copy to the clipboard (OSC 52), as the emulator found it:
+/// which clipboard, and the text in base64. A read of the clipboard is never among
+/// them, and an OSC cut short at `MAX_OSC` copies nothing.
+#[derive(Default)]
+struct Copies {
+    found: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The OSC ending now was cut short.
+    ignore: bool,
+}
+
+impl vt100::Callbacks for Copies {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if !self.ignore {
+            self.found.push((ty.to_vec(), data.to_vec()));
+        }
+    }
+}
+
+/// A view's screen, `rows` by `cols`, drawn from a snapshot. A snapshot copies nothing.
+fn screen_of(rows: u64, cols: u64, snapshot: &[u8]) -> vt100::Parser<Copies> {
+    let mut parser = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, Copies::default());
+    parser.process(snapshot);
+    parser.callbacks_mut().found.clear();
+    parser
 }
 
 enum Flow {
@@ -393,6 +432,9 @@ struct Ui {
     /// An Enter typed into the reviewer, held until a second one sends it: its tasks
     /// come from Odnu. Which terminal, and since when.
     enter_held: Option<(String, Instant)>,
+    /// The terminal you last sent a key or click to, and when: a copy it makes soon
+    /// after goes on to your clipboard (`COPY_AFTER_INPUT`).
+    typed: Option<(String, Instant)>,
     /// Where the panes are kept between runs, and what was last written there.
     layout_file: Option<std::path::PathBuf>,
     layout_saved: String,
@@ -812,6 +854,9 @@ const FAR_FIRST_WAIT: Duration = Duration::from_millis(1500);
 const NOTICE_FRESH_MS: u64 = 3_000;
 /// How long more Alt or Ctrl arrows go on moving a border without Ctrl-b.
 const RESIZE_REPEAT: Duration = Duration::from_millis(500);
+/// How long after a key or click you sent a program a copy it makes goes on to your
+/// clipboard.
+const COPY_AFTER_INPUT: Duration = Duration::from_secs(5);
 
 /// Alt and an arrow moves a border five cells, Ctrl and an arrow one: which way, and
 /// how far (right and down positive).
@@ -1454,6 +1499,42 @@ impl Ui {
         self.flash = Some((msg, Instant::now(), Duration::from_secs(12)));
     }
 
+    /// What a program asked to copy (OSC 52) goes on to the terminal the TUI runs in, and
+    /// so to your clipboard, when it follows a key or click you sent that program, as
+    /// Claude Code's copy of what you dragged over does. One it makes on its own is left
+    /// out: a command waiting in your clipboard to be pasted should be one you chose.
+    fn pass_copies(&mut self, id: &str, copies: Vec<(Vec<u8>, Vec<u8>)>) {
+        let label = self
+            .terms
+            .iter()
+            .find(|t| t.id == id)
+            .map_or_else(|| id.to_string(), |t| format!("{} {}", t.name, t.id));
+        let asked = self
+            .typed
+            .as_ref()
+            .is_some_and(|(t, at)| t == id && at.elapsed() < COPY_AFTER_INPUT);
+        for (ty, data) in copies.into_iter().filter(|(_, data)| !data.is_empty()) {
+            if !asked {
+                self.flash(format!(
+                    "{label} tried to copy to your clipboard without a key or click from you: left out"
+                ));
+                continue;
+            }
+            let mut copy = b"\x1b]52;".to_vec();
+            copy.extend_from_slice(if ty.is_empty() { b"c" } else { &ty });
+            copy.push(b';');
+            copy.extend_from_slice(&data);
+            copy.push(0x07);
+            write_out(&copy);
+            let chars = b64()
+                .decode(&data)
+                .map_or(0, |text| String::from_utf8_lossy(&text).chars().count());
+            self.flash(format!(
+                "{label} copied {chars} characters: sent to your terminal's clipboard"
+            ));
+        }
+    }
+
     fn sort_terms(&mut self) {
         let place = group_order(&self.machines, &self.terms);
         self.terms.sort_by_key(|t| place[&t.id]);
@@ -1653,12 +1734,9 @@ impl Ui {
                 json!({"id": id, "rows": rows, "cols": cols}),
             )
             .await?;
-        let mut parser = vt100::Parser::new(
-            nz(r["rows"].as_u64().unwrap_or(24)),
-            nz(r["cols"].as_u64().unwrap_or(80)),
-            0,
-        );
-        parser.process(
+        let parser = screen_of(
+            r["rows"].as_u64().unwrap_or(24),
+            r["cols"].as_u64().unwrap_or(80),
             &b64()
                 .decode(r["snapshot"].as_str().unwrap_or(""))
                 .unwrap_or_default(),
@@ -1881,11 +1959,12 @@ impl Ui {
             && t.notice
                 .as_ref()
                 .is_some_and(|n| now_ms().saturating_sub(n.at_ms) >= NOTICE_FRESH_MS);
-        if let Err(e) = self
+        match self
             .call("terminal.send", json!({"id": id, "data": data}))
             .await
         {
-            self.flash(format!("{e}"));
+            Ok(_) => self.typed = Some((id.clone(), Instant::now())),
+            Err(e) => self.flash(format!("{e}")),
         }
         // A notice on the terminal you're on waits until you look: typing into it is
         // looking, once the notice has been up long enough to be seen.
@@ -2553,9 +2632,14 @@ impl Ui {
                 let data = b64()
                     .decode(p["data"].as_str().unwrap_or(""))
                     .unwrap_or_default();
-                if let Some(v) = shown.and_then(|pane| self.views.get_mut(&pane)) {
-                    let View { parser, osc, .. } = v;
-                    osc.pass(&data, |piece, _| parser.process(piece));
+                let copies = match shown.and_then(|pane| self.views.get_mut(&pane)) {
+                    Some(v) => v.feed(&data),
+                    None => Vec::new(),
+                };
+                if !copies.is_empty()
+                    && let Some(id) = p["id"].as_str()
+                {
+                    self.pass_copies(id, copies);
                 }
                 if let Some(s) = &mut self.scroll
                     && p["id"].as_str() == Some(s.id.as_str())
@@ -2564,12 +2648,9 @@ impl Ui {
                 }
             }
             "terminal.snapshot" if shown.is_some() => {
-                let mut parser = vt100::Parser::new(
-                    nz(p["rows"].as_u64().unwrap_or(24)),
-                    nz(p["cols"].as_u64().unwrap_or(80)),
-                    0,
-                );
-                parser.process(
+                let parser = screen_of(
+                    p["rows"].as_u64().unwrap_or(24),
+                    p["cols"].as_u64().unwrap_or(80),
                     &b64()
                         .decode(p["snapshot"].as_str().unwrap_or(""))
                         .unwrap_or_default(),
@@ -3992,6 +4073,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         dragging: None,
         resizing: None,
         enter_held: None,
+        typed: None,
         // `odnu ui` keeps its panes; `odnu run`, `odnu attach` and `odnu board` look at
         // one terminal or none, and leave them be.
         layout_file: (!opts.board && opts.focus.is_none() && !opts.exit_with_program)
@@ -4341,6 +4423,33 @@ mod tests {
         p.process(MOUSE_OFF);
         assert_eq!(mode(&p), Mode::None);
         assert_eq!(p.screen().mouse_protocol_encoding(), Enc::Default);
+    }
+
+    #[test]
+    fn a_programs_copy_is_found_whole_and_a_read_or_a_cut_one_is_not() {
+        let mut v = View {
+            id: "t1".into(),
+            parser: screen_of(5, 20, b""),
+            osc: OscGuard::default(),
+        };
+        // Split across two reads, as output comes.
+        assert!(v.feed(b"hi \x1b]52;c;aGVs").is_empty());
+        assert_eq!(
+            v.feed(b"bG8=\x07there"),
+            [(b"c".to_vec(), b"aGVsbG8=".to_vec())]
+        );
+        // A read of the clipboard is never passed on.
+        assert!(v.feed(b"\x1b]52;c;?\x07").is_empty());
+        // Past MAX_OSC it is cut short, so it copies nothing.
+        let long = "A".repeat(crate::term::MAX_OSC + 8);
+        assert!(
+            v.feed(format!("\x1b]52;c;{long}\x1b\\").as_bytes())
+                .is_empty()
+        );
+        assert_eq!(v.parser.screen().contents().trim(), "hi there");
+        // A snapshot copies nothing either.
+        let p = screen_of(5, 20, b"\x1b]52;c;aGVsbG8=\x07x");
+        assert!(p.callbacks().found.is_empty());
     }
 
     #[test]

@@ -1648,6 +1648,66 @@ fn the_mouse_picks_terminals_and_reaches_programs_that_ask_for_it() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// What a program asks to copy (OSC 52), as Claude Code does with what you drag over,
+/// goes on to the terminal the TUI runs in when it follows a key you sent that program.
+/// One it makes on its own is left out, and the footer says which happened.
+#[test]
+fn a_copy_a_program_makes_after_your_key_reaches_your_terminal_and_one_on_its_own_does_not() {
+    let s = Server::start("");
+    let gate = s.dir.join("gate");
+    // "nope" on its own once the gate opens, then "hello" after a line from you.
+    let script = format!(
+        "while [ ! -e '{}' ]; do sleep 0.1; done; printf '\\033]52;c;bm9wZQ==\\007'; \
+         read x; printf '\\033]52;c;aGVsbG8=\\007'; sleep 600",
+        gate.display()
+    );
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "copier",
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ]);
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    s.eventually("copier shown", Duration::from_secs(6), || {
+        let text = screen();
+        (!text.contains("copier t1")).then_some(text)
+    });
+    // Everything the TUI writes to its terminal.
+    let mut rpc = Rpc::connect(&s);
+    rpc.call(
+        "terminal.attach",
+        json!({"id": tui, "rows": 24, "cols": 100}),
+    );
+    let mut seen = Vec::new();
+    std::fs::write(&gate, "").unwrap();
+    s.eventually("the copy on its own left out", Duration::from_secs(6), || {
+        let text = screen();
+        (!text.contains("copier t1 tried to copy to your clipboard without a key or click from you: left out"))
+            .then_some(text)
+    });
+    // A line to it, and the copy that follows goes on, whole.
+    s.ok(&["send", &tui, "x"]);
+    wait_output(&mut rpc, &mut seen, "\x1b]52;c;aGVsbG8=\x07", 1);
+    let out = String::from_utf8_lossy(&seen);
+    assert!(
+        !out.contains("bm9wZQ"),
+        "the copy on its own went on: {out:?}"
+    );
+    s.eventually("the footer", Duration::from_secs(5), || {
+        let text = screen();
+        (!text.contains("copier t1 copied 5 characters: sent to your terminal's clipboard"))
+            .then_some(text)
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// Reads what a terminal writes, from a connection attached to it, until `want` has
 /// come `times` times.
 fn wait_output(rpc: &mut Rpc, seen: &mut Vec<u8>, want: &str, times: usize) {
