@@ -1042,6 +1042,71 @@ fn the_tui_reads_back_what_scrolled_off_the_screen() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// The copy view (Ctrl-b y) shows the selected terminal's text alone in the window, with
+/// no sidebar beside it, at the bottom, with scrollback's keys. The TUI hands the mouse
+/// back to its terminal meanwhile, so a plain drag selects only that text, and takes it
+/// again on q.
+#[test]
+fn the_copy_view_shows_the_text_alone_and_hands_the_mouse_back_meanwhile() {
+    let s = Server::start("");
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "lines",
+        "--",
+        "sh",
+        "-c",
+        "i=1; while [ $i -le 40 ]; do echo \"line $i\"; i=$((i+1)); done; exec sleep 600",
+    ]);
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    let footer = |text: &str| text.lines().last().unwrap_or("").trim().to_string();
+    s.eventually(
+        "the lines beside the sidebar",
+        Duration::from_secs(6),
+        || {
+            let text = screen();
+            let ok = text.contains("line 40") && !right_of_sidebar(&text).is_empty();
+            (!ok).then_some(text)
+        },
+    );
+    // Everything the TUI writes to its terminal, for what it asks of the mouse.
+    let mut rpc = Rpc::connect(&s);
+    rpc.call(
+        "terminal.attach",
+        json!({"id": tui, "rows": 24, "cols": 100}),
+    );
+    let mut seen = Vec::new();
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "y"]);
+    // No sidebar: each line starts its row, and the footer says where they are.
+    s.eventually("the copy view", Duration::from_secs(5), || {
+        let text = screen();
+        let ok = footer(&text).starts_with("copy view · q back")
+            && right_of_sidebar(&text).is_empty()
+            && text.lines().any(|l| l.trim_end() == "line 40");
+        (!ok).then_some(text)
+    });
+    wait_output(&mut rpc, &mut seen, "\x1b[?1000l", 1);
+    // Its keys are scrollback's: g goes to the top, line 1.
+    s.ok(&["send", &tui, "--no-enter", "g"]);
+    s.eventually("the top", Duration::from_secs(5), || {
+        let text = screen();
+        (text.lines().next().map(str::trim_end) != Some("line 1")).then_some(text)
+    });
+    // q goes back, to the sidebar, and the mouse is the TUI's again.
+    s.ok(&["send", &tui, "--no-enter", "q"]);
+    s.eventually("back", Duration::from_secs(5), || {
+        let text = screen();
+        right_of_sidebar(&text).is_empty().then_some(text)
+    });
+    wait_output(&mut rpc, &mut seen, "\x1b[?1000h", 1);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
     let s = Server::start("");

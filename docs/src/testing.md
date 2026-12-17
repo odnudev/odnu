@@ -195,10 +195,15 @@ publishes. What they check:
   picked. Unit tests cover reading reports (SGR and the old X10 form, one cut off
   between reads, and the Escape key never held back), writing them in each mode and
   encoding a program asks for, asking for every move and back without losing presses
-  and drags, drawing scrollback in its colours, and mouse reports never ending up in a
+  and drags, drawing scrollback in its colours (in the copy view without where it
+  is), and mouse reports never ending up in a
   turn's prompt. Search has unit
   tests for lines as plain text (colours dropped, wide characters two cells), both
   ways round past either end, case, counting, and marking the matches on screen.
+  The copy view: with 40 lines printed, Ctrl-b `y` shows them alone in the window,
+  with no sidebar, "line 40" starting its row and the footer saying "copy view · q
+  back"; the TUI hands the mouse back (`?1000l`), `g` shows line 1 at the top, and `q`
+  brings the sidebar back and takes the mouse again (`?1000h`).
 - **Notes:** a note from you and one from an agent in another terminal, its colours
   taken out and its terminal named; the latest in `odnu turns`, every one in full in
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,
