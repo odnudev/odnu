@@ -1737,9 +1737,15 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
         .ok_or_else(|| anyhow!("no terminal t{id}"))?;
     let (rows, cols) = t.emu.size();
     t.session = Some(session_key(t, started_ms));
-    // Started again: without Termaxa's hooks once watching is off or termaxa is gone,
-    // which would refuse every command.
-    t.spec.argv = termaxa::still_watched(&t.spec.argv, &t.spec.env, watch, &paths::state_dir());
+    // Started again: without Odnu's Termaxa hooks once watching is off or termaxa is gone,
+    // which would refuse every command, or once Termaxa is wired in there by other means.
+    t.spec.argv = termaxa::still_watched(
+        &t.spec.argv,
+        &t.spec.env,
+        &t.spec.cwd,
+        watch,
+        &paths::state_dir(),
+    );
     let spec = hold::Spec {
         argv: t.spec.argv.clone(),
         cwd: t.spec.cwd.clone(),
@@ -3237,7 +3243,8 @@ struct TermaxaParams {
 }
 
 /// `termaxa.status`: Termaxa as found where a program started with `env` in `cwd`
-/// would find it, its plugin there, the answer, and whether to ask.
+/// would find it, its plugin there or a hook that runs it, the answer, and whether to
+/// ask.
 async fn termaxa_status(shared: &Shared, p: Value) -> Reply {
     let q: TermaxaParams = params(p)?;
     let (watch, by, env, from_agent) = {
@@ -3257,14 +3264,20 @@ async fn termaxa_status(shared: &Shared, p: Value) -> Reply {
         .as_deref()
         .map(paths::expand)
         .unwrap_or_else(paths::home);
-    let (found, plugin) =
-        tokio::task::spawn_blocking(move || (termaxa::found(&env), termaxa::plugin_on(&env, &cwd)))
-            .await
-            .map_err(|e| (code::SPAWN, e.to_string()))?;
+    let (found, plugin, hook) = tokio::task::spawn_blocking(move || {
+        (
+            termaxa::found(&env),
+            termaxa::plugin_on(&env, &cwd),
+            termaxa::hook_in(&env, &cwd),
+        )
+    })
+    .await
+    .map_err(|e| (code::SPAWN, e.to_string()))?;
     Ok(json!({
         "installed": found,
         "min": termaxa::show(termaxa::MIN),
         "plugin": plugin,
+        "hook": hook.as_ref().map(|f| f.display().to_string()),
         "watch": watch,
         "set_by": by,
         "offer": watch.is_none() && !plugin && !from_agent,

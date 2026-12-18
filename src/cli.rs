@@ -2027,8 +2027,9 @@ pub(crate) fn termaxa_said(t: &Value, just_on: bool) -> Option<String> {
     if !just_on || t["watching"].as_bool() != Some(true) {
         return None;
     }
-    Some(match t["plugin"].as_bool() {
-        Some(true) => "Termaxa's Claude Code plugin watches this session.".to_string(),
+    Some(match (t["plugin"].as_bool(), t["hook"].as_str()) {
+        (Some(true), _) => "Termaxa's Claude Code plugin watches this session.".to_string(),
+        (_, Some(file)) => format!("Termaxa's hook in {file} watches this session."),
         _ => format!(
             "Termaxa {} watches this session, and each Claude Code session Odnu starts from now on.",
             t["version"].as_str().unwrap_or_default()
@@ -2062,6 +2063,11 @@ fn termaxa_status_lines(status: &Value) -> Vec<String> {
         }
         _ => "Its Claude Code plugin isn't on here.".into(),
     });
+    if let Some(file) = status["hook"].as_str() {
+        lines.push(format!(
+            "Its hook is in {file}: it watches every Claude Code session here itself."
+        ));
+    }
     let config = status["set_by"].as_str() == Some("config");
     lines.push(match (status["watch"].as_bool(), config) {
         (Some(true), true) => "Odnu watches the Claude Code sessions it starts: `watch = true` under [termaxa] in the config says so.".into(),

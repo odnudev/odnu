@@ -31,11 +31,16 @@ Watch with Termaxa? [y/n]
   plugin registers (`termaxa hook --plugin`): a project with no Termaxa policy is
   watched, and one with a policy is judged by it. Nothing is written into the
   repository or your Claude Code settings.
-- **Never twice, and never a hook that can't run.** Where Termaxa's plugin is on, its
-  own hooks watch and Odnu adds none. Without `termaxa` 0.23.0 or later on the
-  session's PATH, or when the command has `--settings` of its own, Odnu adds none and
-  says why: Termaxa's hooks refuse every shell command and file write when they can't
-  run. A terminal set to restart loses them once watching is off or `termaxa` is gone.
+- **Never twice, and never a hook that can't run.** Odnu adds none where Termaxa is
+  wired in already. Where its plugin is on, its hooks and Odnu's would both judge
+  every call. Where Claude Code's settings run `termaxa hook` before each call
+  (`termaxa init --claude-code` puts it in the project's `.claude/settings.json`),
+  Termaxa's plugin hook stands down for it, so Odnu's would start for nothing;
+  `odnu termaxa` names that file. Without `termaxa` 0.23.0 or later on the session's
+  PATH, or when the command has `--settings` of its own, Odnu adds none and says why:
+  Termaxa's hooks refuse every shell command and file write when they can't run. A
+  terminal started again loses Odnu's hooks once watching is off, `termaxa` is gone,
+  or Termaxa is wired in there.
 - **What it reaches:** Claude Code started by `odnu run` or `odnu wrap`. A `claude`
   typed into an Odnu shell is watched by Termaxa's plugin if you install it, not by
   Odnu. Codex can't be watched this way yet.
