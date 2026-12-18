@@ -40,6 +40,10 @@
       "--claude-code"
     ],
     [
+      "termaxa",
+      "accept"
+    ],
+    [
       "git",
       "add",
       ".termaxa",

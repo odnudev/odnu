@@ -140,12 +140,13 @@ that breaks something shows up in the next trial, and each report names the vers
 it ran.
 
 `termaxa-refusal` checks a Termaxa refusal under real Claude Code. It builds Termaxa
-from the mounted repo, registers it with `termaxa init --claude-code`, and asks the
-agent to run one command the policy refuses. Each link gets its own check: Termaxa's
-record of the refusal, the notification in the terminal's output, Odnu's attention
-while the agent keeps working, the turn, and the attention still waiting afterwards.
-`termaxa-refusal-selftest` runs the same with a stand-in for Claude Code
-(`examples/fake-hook-agent.py`) that runs the registered hook, so it needs no login:
+from the mounted repo, registers it with `termaxa init --claude-code`, puts the repo's
+policy in force with `termaxa accept`, and asks the agent to run one command the policy
+refuses. Each link gets its own check: Termaxa's record of the refusal, the notification
+in the terminal's output, Odnu's attention while the agent keeps working, the turn, and
+the attention still waiting afterwards. `termaxa-refusal-selftest` runs the same with a
+stand-in for Claude Code (`examples/fake-hook-agent.py`) that runs the registered hook,
+so it needs no login:
 
 ```sh
 docker build -t odnu-trial-rust -f docker/Dockerfile.rust .
@@ -156,10 +157,13 @@ docker run --rm -v odnu-home:/home/node -v /path/to/termaxa:/src:ro -v "$PWD/tri
 of Termaxa's own repository (read the code, run one module's tests, format and lint, add
 a unit test, branch, file and commit, clean and rebuild, make and remove a scratch
 folder, rename a helper with `sed -i`, a dev loop in the background stopped again, a
-dependency report), with Termaxa built from that clone and wired in enforce mode.
-`termaxa-friction-observe` runs the same chores with the hook silent
-(`TERMAXA_MODE=observe`), so the agent works as it would without a gate and Termaxa's
-record says what enforcement would have asked and refused.
+dependency report), with Termaxa built from that clone and wired in enforce mode. Each
+arm puts the clone's policy in force with `termaxa accept`: since Termaxa 0.28.0 a
+policy judges only once the machine has accepted it, and the built-in starter judges
+until then. `termaxa-friction-observe` runs the same chores with the hook silent
+(`mode: observe`, set in the clone's policy before it is accepted; since 0.28.0
+`TERMAXA_MODE=observe` no longer loosens a policy), so the agent works as it would
+without a gate and Termaxa's record says what enforcement would have asked and refused.
 `termaxa-friction-selftest` and `termaxa-friction-selftest-observe` run eleven scripted
 tasks of the same kind through a stand-in (`examples/fake-gated-agent.py`) that calls
 the project's hooks as Claude Code does and runs what they allow, so they need no login.
