@@ -20,7 +20,7 @@ In the TUI, press **Ctrl-b** then:
 | `v` | the review queue ([Review](review.md)) |
 | `[` or `PgUp` | read the scrollback (below) |
 | `y` | the copy view: the terminal's text alone, to select and copy (below) |
-| `x` | end the program (again to remove it) |
+| `x` | end the program; on one that has ended, twice to remove the terminal |
 | `r` | restart |
 | `,` | rename it (below) |
 | `M` | merge its worktree into your branch, as `odnu merge` does ([worktrees](worktrees.md)) |

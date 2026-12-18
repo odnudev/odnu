@@ -117,6 +117,10 @@ publishes. What they check:
   to 14x66 before it listens for resizes (while it waits for a machine that never
   answers) draws its footer on the 14th row: it takes its terminal's size before each
   draw.
+- **Ending and removing:** in the TUI, Ctrl-b x ends a running program and its
+  terminal stays. On an ended terminal the first Ctrl-b x only asks ("Ctrl-b x again
+  to remove …"); pressed on another ended terminal it asks about that one instead,
+  and a second Ctrl-b x on the same terminal soon after removes it and only it.
 - **Names:** two shells no one named are `bash` and `bash-2`; one running `sleep` is
   `sleep` until Ctrl-c, then `bash-2` again, while a script started on its own keeps
   its name though `sh` runs it. A name given with `odnu rename` stays while `sleep`

@@ -1,9 +1,9 @@
 //! The TUI — one client of the public API like any other. A sidebar shows every
 //! terminal with its reported status (or inferred activity, marked as such) and
 //! what needs you; the selected terminal is drawn from its own screen model.
-//! Keys: Ctrl-b then c new · n/p next/prev · 1-9 pick · a attention · x kill ·
-//! r restart · M merge its worktree · s sidebar · v review · [ scrollback ·
-//! y copy view · m mouse · d detach · Ctrl-b sends Ctrl-b.
+//! Keys: Ctrl-b then c new · n/p next/prev · 1-9 pick · a attention · x end (on an
+//! ended one, x twice removes it) · r restart · M merge its worktree · s sidebar ·
+//! v review · [ scrollback · y copy view · m mouse · d detach · Ctrl-b sends Ctrl-b.
 //!
 //! Scrollback (Ctrl-b [ or Ctrl-b PgUp, or the wheel) reads a copy of the selected
 //! terminal's history, taken when you start, drawn as it showed: j/k line, PgUp/PgDn
@@ -88,7 +88,7 @@ const MOVES_ON: &[u8] = b"\x1b[?1003h";
 const MOVES_OFF: &[u8] = b"\x1b[?1003l\x1b[?1000h\x1b[?1002h";
 /// Lines a notch of the wheel moves.
 const WHEEL_LINES: isize = 3;
-const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · y copy view · v review · x kill · r restart · , rename · M merge · s sidebar · m mouse · d detach";
+const HELP: &str = "Ctrl-b then: c new · n/p switch · 1-9 pick · a attention · b board · % \" split · o or arrows pane · Alt or Ctrl+arrows resize · z zoom · ! close pane · [ scrollback · y copy view · v review · x end, twice to remove · r restart · , rename · M merge · s sidebar · m mouse · d detach";
 const BOARD_KEYS: &str =
     "board · ←→↑↓ or hjkl move · Enter open · v review · r start again · M merge · c new · q back";
 const SCROLL_KEYS: &str =
@@ -440,6 +440,9 @@ struct Ui {
     /// The terminal you last sent a key or click to, and when: a copy it makes soon
     /// after goes on to your clipboard (`COPY_AFTER_INPUT`).
     typed: Option<(String, Instant)>,
+    /// An ended terminal Ctrl-b x was pressed on, and when: a second Ctrl-b x on it
+    /// soon after removes it (`REMOVE_AGAIN`).
+    removing: Option<(String, Instant)>,
     /// Where the panes are kept between runs, and what was last written there.
     layout_file: Option<std::path::PathBuf>,
     layout_saved: String,
@@ -865,6 +868,9 @@ const RESIZE_REPEAT: Duration = Duration::from_millis(500);
 /// How long after a key or click you sent a program a copy it makes goes on to your
 /// clipboard.
 const COPY_AFTER_INPUT: Duration = Duration::from_secs(5);
+
+/// How soon a second Ctrl-b x on an ended terminal must come to remove it.
+const REMOVE_AGAIN: Duration = Duration::from_secs(5);
 
 /// Alt and an arrow moves a border five cells, Ctrl and an arrow one: which way, and
 /// how far (right and down positive).
@@ -1837,6 +1843,9 @@ impl Ui {
         }
     }
 
+    /// Ctrl-b x: end the program, which leaves the terminal to restart or read. On one
+    /// that has ended, the first Ctrl-b x says what a second one soon after removes for
+    /// good: the terminal, its command and its output.
     async fn kill_or_remove(&mut self) -> Result<()> {
         let Some(t) = self.current().cloned() else {
             return Ok(());
@@ -1845,6 +1854,18 @@ impl Ui {
             self.call("terminal.kill", json!({"id": t.id})).await?;
             self.flash(format!("ending {} ({})", t.name, t.id));
         } else {
+            let again = self
+                .removing
+                .take()
+                .is_some_and(|(id, at)| id == t.id && at.elapsed() < REMOVE_AGAIN);
+            if !again {
+                self.removing = Some((t.id.clone(), Instant::now()));
+                self.flash(format!(
+                    "Ctrl-b x again to remove {} ({}) for good, with its command and output",
+                    t.name, t.id
+                ));
+                return Ok(());
+            }
             let v = self.call("terminal.rm", json!({"id": t.id})).await?;
             let w = &v["worktree"];
             if w["removed"] == true {
@@ -1937,7 +1958,7 @@ impl Ui {
         };
         if t.life != "running" {
             bytes.clear();
-            self.flash("not running: Ctrl-b r restarts, Ctrl-b x removes");
+            self.flash("not running: Ctrl-b r restarts, Ctrl-b x twice removes");
             return;
         }
         // The reviewer's tasks come from Odnu: an Enter typed into it (a prompt, not an
@@ -4171,6 +4192,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         resizing: None,
         enter_held: None,
         typed: None,
+        removing: None,
         // `odnu ui` keeps its panes; `odnu run`, `odnu attach` and `odnu board` look at
         // one terminal or none, and leave them be.
         layout_file: (!opts.board && opts.focus.is_none() && !opts.exit_with_program)

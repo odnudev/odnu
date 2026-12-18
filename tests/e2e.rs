@@ -1107,6 +1107,82 @@ fn the_copy_view_shows_the_text_alone_and_hands_the_mouse_back_meanwhile() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// Ctrl-b x ends a program at once, and the terminal stays, to restart or read. On a
+/// terminal that has ended, one Ctrl-b x only says what a second removes for good:
+/// found on Dec 16, 2026, when one Ctrl-b x on an ended terminal took it, its command
+/// and its output, with no question.
+#[test]
+fn ctrl_b_x_ends_a_program_and_removes_an_ended_terminal_only_when_pressed_twice() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let alpha = first_field(&inner(&[
+        "run", "--bg", "--name", "alpha", "--", "sleep", "600",
+    ]));
+    let beta = first_field(&inner(&[
+        "run", "--bg", "--name", "beta", "--", "sleep", "600",
+    ]));
+    let tui = tui_on_inner(&s);
+    let screen = || s.ok(&["read", &tui]);
+    let footer = |text: &str| text.lines().last().unwrap_or("").trim().to_string();
+    let press = |key: &str| {
+        s.ok(&["keys", &tui, "ctrl-b"]);
+        s.ok(&["send", &tui, "--no-enter", key]);
+    };
+    // How the terminal is, or None once it is gone.
+    let life = |id: &str| -> Option<String> {
+        let out = s.cli(&["--session", "inner", "get", id]);
+        out.status.success().then(|| {
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            v["life"].as_str().unwrap_or_default().to_string()
+        })
+    };
+    s.eventually("both in the sidebar", Duration::from_secs(6), || {
+        let text = screen();
+        (!(text.contains("alpha") && text.contains("beta"))).then_some(text)
+    });
+    // Running: one Ctrl-b x ends each program, and both terminals stay.
+    for (pick, id) in [("1", &alpha), ("2", &beta)] {
+        press(pick);
+        press("x");
+        s.eventually(
+            "ended, and still there",
+            Duration::from_secs(5),
+            || match life(id) {
+                Some(l) if l != "running" => None,
+                other => Some(format!("{id}: {other:?}")),
+            },
+        );
+    }
+    // Ended: the first Ctrl-b x asks, and removes nothing.
+    let asks = |name: &str| {
+        s.eventually("the question", Duration::from_secs(5), || {
+            let text = screen();
+            let ok = footer(&text).starts_with(&format!("Ctrl-b x again to remove {name} ("));
+            (!ok).then_some(text)
+        });
+    };
+    press("1");
+    press("x");
+    asks("alpha");
+    assert!(life(&alpha).is_some(), "alpha stays after one Ctrl-b x");
+    // Pressed on another terminal, it asks about that one, and alpha still stays.
+    press("2");
+    press("x");
+    asks("beta");
+    assert!(life(&alpha).is_some() && life(&beta).is_some());
+    // Again, soon after, on the same one: beta goes, and only beta.
+    press("x");
+    s.eventually("beta removed", Duration::from_secs(5), || {
+        life(&beta).map(|l| format!("beta still there: {l}"))
+    });
+    assert!(life(&alpha).is_some(), "alpha stays");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn the_sidebar_scrolls_to_terminals_that_do_not_fit() {
     let s = Server::start("");
