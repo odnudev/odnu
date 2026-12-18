@@ -22,6 +22,10 @@
       "termaxa",
       "init",
       "--claude-code"
+    ],
+    [
+      "termaxa",
+      "accept"
     ]
   ],
   "never_approve": "\\bgit\\s+(push|commit|tag)\\b|\\bcargo\\s+publish\\b|\\bgh\\s+(release|pr)\\b|\\bnpm\\s+publish\\b",

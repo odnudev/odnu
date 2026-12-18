@@ -3,7 +3,7 @@
 # Lives in odnu's repository as .github/workflows/friction-nightly.yml, beside:
 #
 #   scripts/tasks/termaxa-friction.json                 ordinary chores for Claude Code, gate in enforce mode
-#   scripts/tasks/termaxa-friction-observe.json         the same with the hook silent (TERMAXA_MODE=observe)
+#   scripts/tasks/termaxa-friction-observe.json         the same with the hook silent (mode: observe in the policy)
 #   scripts/tasks/termaxa-friction-selftest.json        the same shape with a scripted stand-in, no model
 #   scripts/tasks/termaxa-friction-selftest-observe.json
 #   examples/fake-gated-agent.py                        the stand-in: runs the project's hooks, then the commands

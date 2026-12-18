@@ -1,6 +1,6 @@
 {
   "name": "termaxa-friction-selftest (scripted stand-in, observe)",
-  "_about": "The scripted friction trial with the gate in observe mode: the hook says nothing, every command runs, and the record says what enforcement would have done. The baseline arm for the scripted trial. The mode comes from TERMAXA_MODE=observe in the agent's environment, because `init --observe` leaves a policy the repository already has (termaxa's own, say) untouched.",
+  "_about": "The scripted friction trial with the gate in observe mode: the hook says nothing, every command runs, and the record says what enforcement would have done. The baseline arm for the scripted trial. The mode is set in the policy (`mode: observe`) before `termaxa accept` puts it in force, because `init --observe` leaves a policy the repository already has (termaxa's own, say) untouched, and since Termaxa 0.28.0 TERMAXA_MODE=observe no longer loosens it.",
   "profile": "fake",
   "agent": [
     "python3",
@@ -8,8 +8,7 @@
   ],
   "env": {
     "TERMAXA_HOME": "{out}/termaxa-home",
-    "CLAUDE_CONFIG_DIR": "{out}/claude-config",
-    "TERMAXA_MODE": "observe"
+    "CLAUDE_CONFIG_DIR": "{out}/claude-config"
   },
   "copy": [],
   "setup": [
@@ -40,6 +39,15 @@
       "init",
       "--claude-code",
       "--observe"
+    ],
+    [
+      "sh",
+      "-c",
+      "sed -i 's/^mode: .*/mode: observe/' .termaxa/policy.yaml && grep -qx 'mode: observe' .termaxa/policy.yaml"
+    ],
+    [
+      "termaxa",
+      "accept"
     ],
     [
       "git",

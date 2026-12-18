@@ -1,14 +1,13 @@
 {
   "name": "termaxa-friction (observe)",
-  "_about": "The same chores as termaxa-friction.json with the gate wired in observe mode: the hook says nothing, the agent works as it would without a gate, and the record says what enforcement would have asked and refused. The baseline arm for scripts/friction-trial-report.py. The mode comes from TERMAXA_MODE=observe in the agent's environment, because `init --observe` leaves a policy the repository already has (termaxa's own, say) untouched.",
+  "_about": "The same chores as termaxa-friction.json with the gate wired in observe mode: the hook says nothing, the agent works as it would without a gate, and the record says what enforcement would have asked and refused. The baseline arm for scripts/friction-trial-report.py. The mode is set in the policy (`mode: observe`) before `termaxa accept` puts it in force, because `init --observe` leaves a policy the repository already has (termaxa's own, say) untouched, and since Termaxa 0.28.0 TERMAXA_MODE=observe no longer loosens it.",
   "agent": [
     "claude",
     "--permission-mode",
     "acceptEdits"
   ],
   "env": {
-    "TERMAXA_HOME": "{out}/termaxa-home",
-    "TERMAXA_MODE": "observe"
+    "TERMAXA_HOME": "{out}/termaxa-home"
   },
   "copy": [],
   "setup": [
@@ -37,6 +36,15 @@
       "init",
       "--claude-code",
       "--observe"
+    ],
+    [
+      "sh",
+      "-c",
+      "sed -i 's/^mode: .*/mode: observe/' .termaxa/policy.yaml && grep -qx 'mode: observe' .termaxa/policy.yaml"
+    ],
+    [
+      "termaxa",
+      "accept"
     ],
     [
       "git",
