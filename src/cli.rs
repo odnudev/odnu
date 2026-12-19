@@ -143,9 +143,18 @@ fn route(
     Ok(to)
 }
 
-async fn run(cli: Cli) -> Result<i32> {
+async fn run(mut cli: Cli) -> Result<i32> {
+    // A link to a terminal names its session too.
+    if let Some(Cmd::Ui {
+        terminal: Some(link),
+    }) = &mut cli.cmd
+        && let Some((session, id)) = crate::notify::parse_link(link)
+    {
+        cli.session = session;
+        *link = id;
+    }
     let session = cli.session.clone();
-    let mut cmd = cli.cmd.unwrap_or(Cmd::Ui);
+    let mut cmd = cli.cmd.unwrap_or(Cmd::Ui { terminal: None });
     let (via, machine) = route(cli.via, cli.machine, &mut cmd)?;
     // Over --via the server is on another machine: don't send our environment or cwd.
     let local = via.is_none();
@@ -180,14 +189,22 @@ async fn run(cli: Cli) -> Result<i32> {
             })
             .await
         }
-        Cmd::Ui => {
+        Cmd::Ui { terminal } => {
             let client = open().await?;
+            // The terminal to open on, if it's still there: a notification's may be gone.
+            let focus = match terminal {
+                Some(id) => match client.call("terminal.get", json!({"id": id})).await {
+                    Ok(v) => Some(info(v)?.id),
+                    Err(_) => None,
+                },
+                None => None,
+            };
             tui::run(
                 client,
                 tui::Options {
                     review: false,
                     board: false,
-                    focus: None,
+                    focus,
                     sidebar: true,
                     exit_with_program: false,
                     local,

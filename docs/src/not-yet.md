@@ -15,7 +15,8 @@
   process the agent's name, which herdr goes by on Linux. Windows is not supported
   natively; the Docker image runs it there. What `odnu server autostart` sets up is
   tested without a real systemd, launchd or Windows: none of it has yet started a
-  server at a real login.
+  server at a real login. Clicking a notification opens its terminal on WSL only, and
+  that hasn't been tried on a real Windows yet.
 - **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
   stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
   in a tmux window rather than a terminal app.

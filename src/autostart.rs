@@ -317,6 +317,19 @@ fn wsl_args(distro: &str, user: &str, run: &[String]) -> String {
     words.join(" ")
 }
 
+/// What Windows runs, after `wsl.exe`, for an `odnu:` link (`%1`): Odnu's TUI on what
+/// the link names, in this distro as this user, through their login shell, in a window
+/// of its own. The link holds nothing a shell reads as more than words (`notify::link`).
+pub(crate) fn link_handler(distro: &str, user: &str, shell: &str, exe: &Path) -> String {
+    let run = [
+        login_shell_of(shell),
+        "-l".into(),
+        "-c".into(),
+        format!("exec {} ui $0", sh_word(&exe.display().to_string())),
+    ];
+    format!("{} \"%1\"", wsl_args(distro, user, &run))
+}
+
 /// Registers the task, for this Windows user's logins, and prints where their profile
 /// folder is. Its name, arguments and description come in the environment.
 const TASK_ON: &str = r#"$ErrorActionPreference = 'Stop'
@@ -743,6 +756,24 @@ mod tests {
             Some("C:\\Users\\Jörg")
         );
         assert_eq!(profile_folder("removed\r\n"), None);
+    }
+
+    #[test]
+    fn an_odnu_link_opens_the_tui_in_this_distro_through_a_login_shell() {
+        assert_eq!(
+            link_handler(
+                "Ubuntu-24.04",
+                "me",
+                "/bin/bash",
+                Path::new("/home/me/.cargo/bin/odnu")
+            ),
+            r#"-d Ubuntu-24.04 -u me --cd ~ --exec /bin/bash -l -c "exec /home/me/.cargo/bin/odnu ui $0" "%1""#
+        );
+        // fish reads no login as sh does: sh, then.
+        assert!(
+            link_handler("U", "me", "/usr/bin/fish", Path::new("/o"))
+                .contains("--exec /bin/sh -l -c")
+        );
     }
 
     #[test]

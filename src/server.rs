@@ -1476,7 +1476,15 @@ impl Core {
         for t in self.terms.values() {
             self.notify_rules.know(&t.label(), t.need().as_ref());
         }
-        self.notifier = crate::notify::Notifier::start(&self.config.notify, self.login_env.clone());
+        // The session that reaches this server, for links to its terminals: its socket's
+        // name, when `--session` with that name finds this socket.
+        let session = self
+            .socket
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| paths::socket_path(s) == self.socket);
+        self.notifier =
+            crate::notify::Notifier::start(&self.config.notify, self.login_env.clone(), session);
         if let Some(notifier) = &self.notifier
             && self.config.notify.machines != Some(false)
         {
