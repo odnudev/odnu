@@ -112,6 +112,12 @@ publishes. What they check:
   reads any more, as after `| head`.
 - **Protocol tolerance:** unknown fields are ignored; bad JSON and unknown methods
   get JSON-RPC errors.
+- **The API examples:** the programs in `examples/api/` run against a real server
+  with the stand-in agent. `run_and_review.py` shows a turn's diff and keeps it, undoes
+  the next, and says so when the agent stops to ask something; `seven_lines.py`
+  prints its diff and keeps it; `needs_you.py` names each of these as it happens; and
+  the client reaches the server through `odnu connect` too. A `terminal.wait` with
+  `after_turn` ends only once the turn is recorded, its files there to read.
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
   Ctrl-b c, and exits cleanly on Ctrl-b d. A TUI whose terminal shrinks from 24x100
   to 14x66 before it listens for resizes (while it waits for a machine that never

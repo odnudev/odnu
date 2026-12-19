@@ -36,6 +36,7 @@ pub const FEATURES: &[&str] = &[
     "termaxa",
     "turns.termaxa",
     "turns.keep",
+    "wait.recorded",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.

@@ -91,6 +91,7 @@ as the code. Odnu is meant to sit beside herdr and tmux, not to replace them.
   [a reviewer agent](https://odnu.dev/docs/reviewer-agent.html).
 - [Driving it from agents and scripts](https://odnu.dev/docs/agents-and-scripts.html),
   with [an agent skill](https://odnu.dev/docs/agent-skill.html),
+  [building on the API](https://odnu.dev/docs/api.html),
   [notifications](https://odnu.dev/docs/notifications.html),
   [services](https://odnu.dev/docs/services.html) and
   [other machines](https://odnu.dev/docs/other-machines.html).
@@ -128,7 +129,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `scripts/demo/` | The session on odnu.dev and in the demo video: a small project and a stand-in agent whose second turn breaks it, run by `session.sh`, and filmed in the TUI by `film/` |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
-| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, and an example service |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, an example service, and in `api/` a small client for the protocol with programs built on it |
 | `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
 | `site/` | odnu.dev's home page, its icons and the logo, and `.well-known/security.txt`, served by GitHub Pages with `install.sh` and the docs beside it |
