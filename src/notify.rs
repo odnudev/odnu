@@ -63,6 +63,8 @@ pub struct Note {
     pub name: String,
     /// The machine it is on, if not this one.
     pub machine: Option<String>,
+    /// What clicking it opens, where that works: `odnu:terminal/SESSION/ID`.
+    pub link: Option<String>,
 }
 
 /// A body longer than this many characters is cut.
@@ -123,7 +125,31 @@ impl Note {
             id,
             name: name.to_string(),
             machine: machine.map(String::from),
+            link: None,
         }
+    }
+}
+
+/// The link that opens terminal `id` of `session` in Odnu (`odnu ui LINK`), as clicking
+/// a Windows notification does: none when either holds more than letters, digits and
+/// `.`, `_`, `-` and `:`, which no command line or shell can take for something else.
+pub fn link(session: &str, id: &str) -> Option<String> {
+    let plain = |w: &str| {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
+    };
+    (plain(session) && plain(id)).then(|| format!("odnu:terminal/{session}/{id}"))
+}
+
+/// The session and terminal a link names, as `link` writes it, also with slashes after
+/// `odnu:` or at its end, as Windows may hand it over.
+pub fn parse_link(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix("odnu:")?;
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    match parts[..] {
+        ["terminal", session, id] => link(session, id).map(|_| (session.into(), id.into())),
+        _ => None,
     }
 }
 
@@ -453,7 +479,24 @@ pub(crate) fn runnable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// What shows a Windows notification. The words come from the environment.
+/// What Windows runs for an `odnu:` link, after `wsl.exe`: Odnu's TUI on what it names,
+/// in this distro, as this user. None off WSL or with no user known.
+fn link_handler(env: &[(String, String)]) -> Option<String> {
+    let distro = var(env, "WSL_DISTRO_NAME")?;
+    let user = var(env, "USER").or_else(|| var(env, "LOGNAME"))?;
+    let shell = var(env, "SHELL").unwrap_or("");
+    Some(crate::autostart::link_handler(
+        distro,
+        user,
+        shell,
+        &crate::hold::exe(),
+    ))
+}
+
+/// What shows a Windows notification. The words come from the environment; with a
+/// link (`ODNU_LINK`), clicking it opens that, through the command `ODNU_OPEN` gives
+/// `wsl.exe`, which it registers for `odnu:` for this Windows user, unless that's there
+/// already. A link that can't be registered is left off, and the notification shows.
 const TOAST: &str = r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -462,6 +505,22 @@ $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Wi
 $t = $x.GetElementsByTagName('text')
 [void]$t.Item(0).AppendChild($x.CreateTextNode("$env:ODNU_TITLE"))
 [void]$t.Item(1).AppendChild($x.CreateTextNode("$env:ODNU_BODY"))
+if ($env:ODNU_LINK -and $env:ODNU_OPEN) {
+    try {
+        $open = '"' + (Join-Path $env:SystemRoot 'System32\wsl.exe') + '" ' + $env:ODNU_OPEN
+        $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\odnu')
+        $c = $k.CreateSubKey('shell\open\command')
+        if ($c.GetValue('') -ne $open) {
+            $k.SetValue('', 'URL:Odnu')
+            $k.SetValue('URL Protocol', '')
+            $c.SetValue('', $open)
+        }
+        $c.Close()
+        $k.Close()
+        $x.DocumentElement.SetAttribute('activationType', 'protocol')
+        $x.DocumentElement.SetAttribute('launch', $env:ODNU_LINK)
+    } catch {}
+}
 $n = [Windows.UI.Notifications.ToastNotification]::new($x)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($n)
 "#;
@@ -507,7 +566,8 @@ const HIDDEN: &[&str] = &[
 
 /// The command that sends `n` this way, in environment `env` with the notification
 /// added: `ODNU_TITLE`, `ODNU_BODY`, `ODNU_REASON`, `ODNU_KIND` (for `blocked`, when
-/// the program said), `ODNU_ID` and `ODNU_NAME`.
+/// the program said), `ODNU_ID`, `ODNU_NAME` and `ODNU_LINK` (what `odnu ui` opens it
+/// with, when there is one).
 fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
     let mut c = match way {
         Way::Desktop(Desktop::NotifySend(p)) => {
@@ -556,6 +616,9 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
         .env("ODNU_REASON", &n.reason)
         .env("ODNU_ID", &n.id)
         .env("ODNU_NAME", &n.name);
+    if let Some(link) = &n.link {
+        c.env("ODNU_LINK", link);
+    }
     if let Some(k) = n.kind {
         c.env("ODNU_KIND", k.as_str());
     }
@@ -567,7 +630,15 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
         // The words cross to Windows in the environment, which takes WSLENV naming
         // them, with no flag: `/u` would keep them on this side, as it is for Windows
         // starting a Linux program only, and Windows showed an empty notification.
-        let more = "ODNU_TITLE:ODNU_BODY";
+        let mut more = "ODNU_TITLE:ODNU_BODY".to_string();
+        // Clicking it opens its terminal, through its link, which Windows hands to what
+        // the script registers for `odnu:` as it shows it.
+        if n.link.is_some()
+            && let Some(open) = link_handler(env)
+        {
+            c.env("ODNU_OPEN", open);
+            more.push_str(":ODNU_LINK:ODNU_OPEN");
+        }
         c.env(
             "WSLENV",
             match var(env, "WSLENV") {
@@ -608,13 +679,22 @@ pub struct Notifier {
     /// Each other machine followed for its terminals, for `server.status`: `up`,
     /// `this machine`, or why it can't be reached.
     pub machines: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The session `odnu --session` reaches this server by, for links to its
+    /// terminals; none when no session name reaches it.
+    session: Option<String>,
 }
 
 impl Notifier {
     /// The notifier the config asks for in this environment; none if nothing would be
-    /// sent anywhere.
-    pub fn start(cfg: &Config, env: Vec<(String, String)>) -> Option<Notifier> {
-        Notifier::start_on(cfg, env, System::here())
+    /// sent anywhere. Its notifications link to their terminals in `session`.
+    pub fn start(
+        cfg: &Config,
+        env: Vec<(String, String)>,
+        session: Option<String>,
+    ) -> Option<Notifier> {
+        let mut n = Notifier::start_on(cfg, env, System::here())?;
+        n.session = session;
+        Some(n)
     }
 
     fn start_on(cfg: &Config, env: Vec<(String, String)>, system: System) -> Option<Notifier> {
@@ -652,10 +732,14 @@ impl Notifier {
             tx,
             ways: names,
             machines: Arc::default(),
+            session: None,
         })
     }
 
-    pub fn send(&self, n: Note) {
+    pub fn send(&self, mut n: Note) {
+        if let Some(session) = &self.session {
+            n.link = link(session, &n.id);
+        }
         let _ = self.tx.send(n);
     }
 
@@ -1072,6 +1156,117 @@ mod tests {
             assert_eq!(env_of(c, "ODNU_SOCKET"), None);
         }
         assert_eq!(env_of(&send, "WSLENV").as_deref(), Some("WT_SESSION"));
+    }
+
+    #[test]
+    fn a_link_names_its_terminal_and_session_and_nothing_a_shell_reads_as_more() {
+        assert_eq!(
+            link("default", "t3").as_deref(),
+            Some("odnu:terminal/default/t3")
+        );
+        assert_eq!(
+            link("work", "box:t2").as_deref(),
+            Some("odnu:terminal/work/box:t2")
+        );
+        for (session, id) in [
+            ("default", "t3 x"),
+            ("de$fault", "t3"),
+            ("", "t3"),
+            ("a/b", "t1"),
+        ] {
+            assert_eq!(link(session, id), None, "{session:?} {id:?}");
+        }
+        let back = |l: &str| parse_link(l).map(|(s, i)| format!("{s} {i}"));
+        assert_eq!(
+            back("odnu:terminal/default/t3").as_deref(),
+            Some("default t3")
+        );
+        // As Windows may hand it over.
+        assert_eq!(
+            back("odnu://terminal/work/box:t2/").as_deref(),
+            Some("work box:t2")
+        );
+        for not in [
+            "odnu:terminal/default",
+            "odnu:t3",
+            "http://x/terminal/a/t1",
+            "t3",
+        ] {
+            assert_eq!(back(not), None, "{not}");
+        }
+        assert_eq!(back("odnu:terminal/default/$(id)"), None);
+    }
+
+    #[test]
+    fn a_windows_notification_opens_its_terminal_when_clicked() {
+        let a = attention("blocked", Some(Kind::Question), Some("Which one?"));
+        let mut n = Note::new("t3".into(), "claude", None, None, &a);
+        n.link = link("default", "t3");
+        let wsl = env(&[
+            ("PATH", "/usr/bin"),
+            ("WSLENV", "WT_SESSION"),
+            ("WSL_DISTRO_NAME", "Ubuntu-24.04"),
+            ("USER", "me"),
+            ("SHELL", "/bin/bash"),
+        ]);
+        let win = command(
+            &Way::Desktop(Desktop::Windows(WINDOWS_POWERSHELL.into())),
+            &n,
+            &wsl,
+        );
+        assert_eq!(
+            env_of(&win, "ODNU_LINK").as_deref(),
+            Some("odnu:terminal/default/t3")
+        );
+        let open = env_of(&win, "ODNU_OPEN").unwrap();
+        assert!(
+            open.starts_with("-d Ubuntu-24.04 -u me --cd ~ --exec /bin/bash -l -c \"exec ")
+                && open.ends_with(" ui $0\" \"%1\""),
+            "{open}"
+        );
+        assert_eq!(
+            env_of(&win, "WSLENV").as_deref(),
+            Some("WT_SESSION:ODNU_TITLE:ODNU_BODY:ODNU_LINK:ODNU_OPEN")
+        );
+        // The script registers what opens `odnu:` for this Windows user, then makes the
+        // notification open the link; nothing when the link can't be opened.
+        let at = |what: &str| TOAST.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(
+            at("if ($env:ODNU_LINK -and $env:ODNU_OPEN)")
+                < at("CreateSubKey('Software\\Classes\\odnu')")
+        );
+        assert!(at("$c.SetValue('', $open)") < at("SetAttribute('activationType', 'protocol')"));
+        assert!(at("SetAttribute('launch', $env:ODNU_LINK)") < at("::new($x)"));
+        assert!(TOAST.contains(
+            "'\"' + (Join-Path $env:SystemRoot 'System32\\wsl.exe') + '\" ' + $env:ODNU_OPEN"
+        ));
+        // Off WSL, or with no link, the notification is as it was; a command of your own
+        // gets the link to open it with.
+        let plain = env(&[("PATH", "/usr/bin"), ("WSLENV", "WT_SESSION")]);
+        let off = command(
+            &Way::Desktop(Desktop::Windows(WINDOWS_POWERSHELL.into())),
+            &n,
+            &plain,
+        );
+        assert_eq!(env_of(&off, "ODNU_OPEN"), None);
+        assert_eq!(
+            env_of(&off, "WSLENV").as_deref(),
+            Some("WT_SESSION:ODNU_TITLE:ODNU_BODY")
+        );
+        let own = command(&Way::Command(vec!["true".into()]), &n, &plain);
+        assert_eq!(
+            env_of(&own, "ODNU_LINK").as_deref(),
+            Some("odnu:terminal/default/t3")
+        );
+        assert_eq!(env_of(&own, "ODNU_OPEN"), None);
+        n.link = None;
+        let unlinked = command(
+            &Way::Desktop(Desktop::Windows(WINDOWS_POWERSHELL.into())),
+            &n,
+            &wsl,
+        );
+        assert_eq!(env_of(&unlinked, "ODNU_OPEN"), None);
+        assert_eq!(env_of(&unlinked, "ODNU_LINK"), None);
     }
 
     #[test]

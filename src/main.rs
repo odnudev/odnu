@@ -64,7 +64,12 @@ pub struct Cli {
 pub enum Cmd {
     /// The TUI: every terminal in a sidebar, the other machines' in the config too,
     /// one attached (default command).
-    Ui,
+    Ui {
+        /// Open on this terminal: an id or name, or a link to one
+        /// (`odnu:terminal/SESSION/ID`, what clicking a Windows notification opens).
+        /// One that's gone opens the TUI as usual.
+        terminal: Option<String>,
+    },
     /// Start a program in a new terminal. Without --bg, attach to it (or, when
     /// stdout is not a terminal, wait for it to exit and print its screen).
     Run {

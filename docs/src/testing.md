@@ -73,6 +73,13 @@ publishes. What they check:
   Windows (a name flagged `/u` alone doesn't), that each way sends them one at a time
   in the order things happened, however long one takes, and that Windows is reached
   through a WSL session still open.
+- **A notification's link:** each one carries `odnu:terminal/SESSION/ID` to a
+  command of the config's own; `odnu ui` with that link, and no `--session`, opens
+  on that terminal though another needs you, and a link to a terminal that's gone
+  opens the TUI as usual. Unit tests cover the link (nothing in it a shell reads as
+  more than words), what a Windows notification is given to open it with, and the
+  script that registers `odnu:` for the Windows user before the notification links
+  to it.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,

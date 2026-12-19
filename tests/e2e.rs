@@ -3989,6 +3989,82 @@ desktop = false
 command = ["sh", "-c", "printf '%s|%s|%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_KIND\" \"$ODNU_ID\" \"$ODNU_TITLE\" \"$ODNU_BODY\" >> \"$ODNU_RUNTIME_DIR/notes\""]
 "#;
 
+/// A notification carries a link to its terminal (`ODNU_LINK`), and `odnu ui LINK` opens
+/// the TUI on that terminal, in the session the link names: what clicking a Windows
+/// notification runs.
+#[test]
+fn a_notifications_link_opens_the_tui_on_its_terminal() {
+    let s = Server::start(
+        r#"
+[notify]
+desktop = false
+command = ["sh", "-c", "printf '%s|%s\\n' \"$ODNU_ID\" \"$ODNU_LINK\" >> \"$ODNU_RUNTIME_DIR/links\""]
+"#,
+    );
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let first = first_field(&inner(&[
+        "run", "--bg", "--name", "first", "--", "sleep", "600",
+    ]));
+    let second = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "second",
+        "--",
+        "sh",
+        "-c",
+        "echo second is here; sleep 600",
+    ]));
+    let ask = |id: &str| {
+        inner(&[
+            "status",
+            id,
+            "--source",
+            "ci",
+            "blocked",
+            "--kind",
+            "question",
+            "--msg",
+            "Which one?",
+        ]);
+    };
+    ask(&second);
+    let wanted = format!("{second}|odnu:terminal/inner/{second}");
+    s.eventually("the second's link", Duration::from_secs(5), || {
+        let lines = s.lines_of("links");
+        (!lines.contains(&wanted)).then(|| format!("{lines:?}"))
+    });
+    // Answered, and now the first needs you: a TUI opened as usual would show the first.
+    inner(&["status", &second, "--source", "ci", "--clear"]);
+    ask(&first);
+    let link = format!("odnu:terminal/inner/{second}");
+    let open = |link: &str| {
+        first_field(&s.ok(&["run", "--bg", "--size", "24x100", "--", BIN, "ui", link]))
+    };
+    let tui = open(&link);
+    s.eventually("the second, shown", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        let pane = right_of_sidebar(&text).join("\n");
+        (!(pane.contains("second is here") && text.contains("first"))).then_some(text)
+    });
+    // A link to a terminal that's gone opens the TUI as usual.
+    let gone = open("odnu:terminal/inner/t9");
+    s.eventually("the TUI, as usual", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &gone]);
+        (!(text.contains("second") && text.contains("first") && !text.contains("second is here")))
+            .then_some(text)
+    });
+    for t in [&tui, &gone] {
+        s.ok(&["keys", t, "ctrl-b"]);
+        s.ok(&["send", t, "--no-enter", "d"]);
+    }
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let s = Server::start(NOTES);

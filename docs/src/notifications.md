@@ -22,8 +22,8 @@ machine when it isn't this one. Its text is what the program said.
 #                     # overlap and done; bell is the one left out)
 # command = ["sh", "-c", "curl -s -H \"Title: $ODNU_TITLE\" -d \"$ODNU_BODY\" ntfy.sh/a-name-no-one-would-guess"]
 #                     # run for each one too, with ODNU_TITLE, ODNU_BODY,
-#                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME and, for a
-#                     # terminal on another machine, ODNU_MACHINE set
+#                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME, ODNU_LINK
+#                     # and, for a terminal on another machine, ODNU_MACHINE set
 # machines = false    # not for the other machines' terminals
 ```
 
@@ -42,6 +42,14 @@ odnu run --bg --name try -- sh -c "printf '\033]777;notify;Odnu;Is this on?\007'
 
 macOS shows them as Script Editor's, and Windows as Windows PowerShell's: if none
 appear, check that their notifications are allowed.
+
+**Clicking one, on WSL**, opens Odnu on its terminal, in a window of its own. Each
+notification carries a link to its terminal, `odnu:terminal/SESSION/ID`, and Odnu tells
+Windows, for your Windows user, that `odnu:` links open in this distro (in the registry,
+under `HKCU\Software\Classes\odnu`). Windows hands the link to `odnu ui LINK`, run
+through your login shell. A terminal that's gone by then opens Odnu as usual, and so
+does one on another machine, for now. On Linux and macOS, clicking does nothing new
+yet; a `command` of your own gets the link as `ODNU_LINK`, for `odnu ui "$ODNU_LINK"`.
 
 The terminals of the [other machines](other-machines.md) in the config are notified here
 too ("claude in app on box has a question"): the server follows each one while it runs,

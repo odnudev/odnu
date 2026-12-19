@@ -102,7 +102,9 @@ as in tmux. A border can be dragged too: the column between panes side by side, 
 the title of the lower of two. No pane gets smaller than 20 columns by 4 rows.
 `odnu ui` remembers its panes: started again, it shows the same panes at the same
 sizes, each with its terminal (found by name after a reboot), and the same one
-focused. A pane whose terminal is gone closes.
+focused. A pane whose terminal is gone closes. `odnu ui ID` (an id or name, or a
+notification's link) opens on that terminal instead, and leaves the panes it
+remembers as they were.
 
 **One terminal on two screens.** A terminal has one size at a time: that of the
 pane that last opened it or typed into it. Open it on your phone and it takes the
