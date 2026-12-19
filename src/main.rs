@@ -21,6 +21,7 @@ mod autostart;
 mod cli;
 mod client;
 mod far;
+mod flags;
 mod hold;
 mod ledger;
 mod machines;

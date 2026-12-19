@@ -658,14 +658,20 @@ impl NoteInfo {
     }
 }
 
-/// The note that gives a turn its mark: the latest with a verdict, else the latest.
-/// A plain note (one from Odnu, say) doesn't hide an earlier verdict.
+/// The note that gives a turn its mark: Odnu's own ⚑ or ✗ (a flag, say), which no
+/// review takes back; else the latest with a verdict, else the latest. A plain note
+/// (one from Odnu, say) doesn't hide an earlier verdict.
 pub fn leading_note(notes: &[NoteInfo]) -> Option<&NoteInfo> {
+    odnu_flag(notes)
+        .or_else(|| notes.iter().rev().find(|n| n.verdict.is_some()))
+        .or(notes.last())
+}
+
+/// Odnu's own ⚑ or ✗ on a turn: the turn waits for you whatever a review says after.
+pub fn odnu_flag(notes: &[NoteInfo]) -> Option<&NoteInfo> {
     notes
         .iter()
-        .rev()
-        .find(|n| n.verdict.is_some())
-        .or(notes.last())
+        .find(|n| n.by == "odnu" && matches!(n.verdict.as_deref(), Some("look" | "problem")))
 }
 
 pub fn verdict_mark(verdict: Option<&str>) -> &'static str {
@@ -1209,6 +1215,20 @@ mod tests {
             Some("c")
         );
         assert!(leading_note(&[]).is_none());
+        // Odnu's own ⚑ leads, whatever a review says after; its plain notes don't.
+        let mut flagged = vec![note(None, "a")];
+        flagged[0].by = "odnu".into();
+        flagged.push(note(Some("ok"), "b"));
+        assert_eq!(leading_note(&flagged).map(|n| n.text.as_str()), Some("b"));
+        flagged.push(NoteInfo {
+            by: "odnu".into(),
+            ..note(Some("look"), "flag")
+        });
+        flagged.push(note(Some("ok"), "c"));
+        assert_eq!(
+            leading_note(&flagged).map(|n| n.text.as_str()),
+            Some("flag")
+        );
     }
 
     #[test]

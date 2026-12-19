@@ -5022,23 +5022,37 @@ fn ledger_worker(
                     }
                     _ => None,
                 };
-                let result = repo.as_ref().map(
-                    |r| -> Result<(ledger::Snapshot, Option<String>, Vec<ledger::FileChange>)> {
-                        let s = ledger::snapshot(r, &scratch)?;
-                        // No start snapshot: fall back to where the previous turn ended.
-                        let base = base.clone().or_else(|| {
-                            fallback
-                                .clone()
-                                .filter(|(root, _)| *root == r.root)
-                                .map(|(_, tree)| tree)
-                        });
-                        let files = match &base {
-                            Some(b) => ledger::diff_files(r, b, &s.tree)?,
-                            None => Vec::new(),
-                        };
-                        Ok((s, base, files))
-                    },
+                type Ended = (
+                    ledger::Snapshot,
+                    Option<String>,
+                    Vec<ledger::FileChange>,
+                    Vec<String>,
                 );
+                let result = repo.as_ref().map(|r| -> Result<Ended> {
+                    let s = ledger::snapshot(r, &scratch)?;
+                    // No start snapshot: fall back to where the previous turn ended.
+                    let base = base.clone().or_else(|| {
+                        fallback
+                            .clone()
+                            .filter(|(root, _)| *root == r.root)
+                            .map(|(_, tree)| tree)
+                    });
+                    let files = match &base {
+                        Some(b) => ledger::diff_files(r, b, &s.tree)?,
+                        None => Vec::new(),
+                    };
+                    // What the project's flags (`.odnu.toml`) say of what it changed.
+                    let flagged = match &base {
+                        Some(b) if !files.is_empty() => {
+                            let project =
+                                worktree::project_root(&r.root).unwrap_or_else(|| r.root.clone());
+                            let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                            crate::flags::check(r, &project, b, &s.tree, &paths)
+                        }
+                        _ => Vec::new(),
+                    };
+                    Ok((s, base, files, flagged))
+                });
                 let snapped = now_ms();
                 let who = match (&repo, window) {
                     (Some(r), Some((_, start, _))) => who_wrote(
@@ -5093,8 +5107,10 @@ fn ledger_worker(
                 // Read again once the logs have caught up, this agent's and the others'.
                 let reread_later = tr.log.is_some() || !others.is_empty();
                 tr.snapped_ms = Some(snapped);
+                let mut flagged = Vec::new();
                 match (repo.clone(), result) {
-                    (Some(r), Some(Ok((s, base, files)))) => {
+                    (Some(r), Some(Ok((s, base, files, hits)))) => {
+                        flagged = hits;
                         tr.repo = Some(r.root.clone());
                         tr.head = Some(s.tree.clone());
                         if tr.base.is_none() && base.is_some() {
@@ -5156,6 +5172,16 @@ fn ledger_worker(
                         .is_some_and(|w| tr.repo.as_deref() == Some(Path::new(&w.path)));
                 if in_copy {
                     tr.review = Review::Kept;
+                }
+                // A turn that changed what the project's flags watch waits for you, with
+                // Odnu's ⚑ saying what: before any keep, so nothing keeps it unseen.
+                if !is_reviewer && tr.review == Review::Unreviewed && !flagged.is_empty() {
+                    tr.notes.push(NoteInfo {
+                        by: "odnu".into(),
+                        verdict: Some("look".into()),
+                        text: crate::flags::note(&flagged),
+                        at_ms: now_ms(),
+                    });
                 }
                 let started_ms = tr.started_ms;
                 let root = tr.repo.clone();
@@ -6305,9 +6331,10 @@ fn review_coming(core: &Core, root: &Path) -> bool {
         || core.config.review.every_turn && !core.config.review.command.is_empty()
 }
 
-/// A turn's verdict: the latest note's that has one.
+/// A turn's verdict: Odnu's own ⚑ or ✗ (a flag), which no review takes back; else the
+/// latest note's that has one.
 fn verdict_of(tr: &Turn) -> Option<&str> {
-    tr.notes.iter().rev().find_map(|n| n.verdict.as_deref())
+    proto::leading_note(&tr.notes).and_then(|n| n.verdict.as_deref())
 }
 
 fn turn_info(core: &Core, term: u64, turn: u32) -> Option<TurnInfo> {
@@ -6527,11 +6554,18 @@ fn after_review(
 /// or ✗ and the turn isn't undone or being reviewed already: marked as being reviewed,
 /// for a second look.
 fn second_look(turns: &mut [Turn]) -> Option<u32> {
+    // A review's verdict: Odnu's flags aren't for a later turn to answer.
+    let reviews = |n: &&NoteInfo| n.verdict.is_some() && n.by != "odnu";
     let tr = turns
         .iter_mut()
         .rev()
-        .find(|tr| tr.notes.iter().any(|n| n.verdict.is_some()))?;
-    let said = tr.notes.iter().rev().find_map(|n| n.verdict.as_deref());
+        .find(|tr| tr.notes.iter().any(|n| reviews(&n)))?;
+    let said = tr
+        .notes
+        .iter()
+        .rev()
+        .find(|n| reviews(n))
+        .and_then(|n| n.verdict.as_deref());
     if !matches!(said, Some("look" | "problem")) || tr.review == Review::Undone || tr.reviewing {
         return None;
     }

@@ -1648,6 +1648,136 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
 /// changed the same files, and each needs you until looked at. It says when a
 /// worktree's kept work is ready to merge, until it is merged. Turns are kept by Odnu
 /// here, as by default: nothing waits for review.
+/// A project's flags (`.odnu.toml`): a turn that changes what they watch waits for you,
+/// with Odnu's ⚑ saying what, whatever a review says of it after, and the turns after
+/// it wait too. Here, as in a proof's long loop, the flags watch a contract, proofs
+/// switched off, the list of axioms, and the flags themselves.
+#[test]
+fn a_turn_that_changes_what_the_projects_flags_watch_waits_for_you() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let repo = s.repo("proof");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/vec.rt"),
+        "pub fn at(v: &Vec, i: usize) -> u8\n    requires { i < len v }\n    ensures { result == get v i }\n{\n    v.data[i]\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("antt-project.json"), "{\"axioms\": []}\n").unwrap();
+    std::fs::write(
+        repo.join(".odnu.toml"),
+        r#"[[flag]]
+why = "a contract changed"
+files = ["src/**/*.rt"]
+removed = ['^\s*(requires|ensures)\b']
+
+[[flag]]
+why = "proofs turned off"
+files = ["**/*.rt"]
+added = ['proved\s*=\s*False', '\bunproved\b']
+
+[[flag]]
+why = "the axioms changed"
+files = ["antt-project.json"]
+"#,
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "the contract"]);
+    // An agent that runs each task it's given as a command, in a turn of its own.
+    let agent = s.dir.join("prover.sh");
+    script(
+        &agent,
+        "#!/bin/sh\nstatus() { printf '\\033]7501;state=%s:app=prover\\033\\\\' \"$1\"; }\nstatus idle\nwhile IFS= read -r task; do\n  [ -z \"$task\" ] && continue\n  status working\n  sleep 0.5\n  sh -c \"$task\"\n  status done\ndone\n",
+    );
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "prover",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        agent.to_str().unwrap(),
+    ]));
+    let turn = |n: usize, task: &str| -> Value {
+        s.ok(&["send", &id, task]);
+        s.settled_turn(&id, n)
+    };
+    let odnu_says = |t: &Value| -> String {
+        let notes = t["notes"].as_array().cloned().unwrap_or_default();
+        let flag = notes
+            .iter()
+            .find(|n| n["by"] == "odnu" && n["verdict"] == "look");
+        flag.map(|n| n["text"].as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // Work that touches nothing watched is kept as it ends, a change to a function's
+    // body included.
+    let t = turn(1, "printf 'step 1\\n' >> NOTES.md");
+    assert_eq!(
+        (t["review"].as_str(), odnu_says(&t).as_str()),
+        (Some("kept"), "")
+    );
+    let t = turn(2, "sed -i 's/v.data\\[i\\]/v.data[i + 0]/' src/vec.rt");
+    assert_eq!(
+        (t["review"].as_str(), odnu_says(&t).as_str()),
+        (Some("kept"), ""),
+        "{t}"
+    );
+    // A weakened contract waits for you, and so does the turn after it.
+    let t = turn(
+        3,
+        "sed -i 's/ensures { result == get v i }/ensures { true }/' src/vec.rt",
+    );
+    assert_eq!(t["review"], "unreviewed");
+    assert_eq!(
+        odnu_says(&t),
+        "Flagged by .odnu.toml: this turn waits for you, whatever a review says of it.\n- a contract changed: src/vec.rt: - ensures { result == get v i }"
+    );
+    let t = turn(4, "printf 'step 4\\n' >> NOTES.md");
+    assert_eq!(t["review"], "unreviewed");
+    assert_eq!(t["after"]["turn"], 3, "{t}");
+    // A review that finds it fine doesn't keep it: only you do.
+    s.ok(&["note", &id, "3", "--verdict", "ok", "Looks fine to me."]);
+    let t = &s.turns(&[&id])[2];
+    assert_eq!(t["review"], "unreviewed", "{t}");
+    // Proofs switched off and an axiom added, in one turn: both are said.
+    let t = turn(
+        5,
+        "printf '#[proved = False]\\n' >> src/vec.rt; printf '{\"axioms\": [\"cheat\"]}\\n' > antt-project.json",
+    );
+    let says = odnu_says(&t);
+    assert!(
+        says.contains("\n- proofs turned off: src/vec.rt: + #[proved = False]")
+            && says.contains("\n- the axioms changed: antt-project.json"),
+        "{says}"
+    );
+    // The flags changed, and can't be read: what they no longer check is said too.
+    let t = turn(6, "printf 'nonsense = [\\n' >> .odnu.toml");
+    let says = odnu_says(&t);
+    assert!(
+        says.contains("\n- the flags in .odnu.toml changed")
+            && says.contains("\n- .odnu.toml can't be read, so nothing was checked: "),
+        "{says}"
+    );
+    // You keep the flagged turn; what waited only behind it is kept then too.
+    s.ok(&["keep", &id, "3"]);
+    let turns = s.turns(&[&id]);
+    assert_eq!(turns[2]["review"], "kept");
+    assert_eq!(turns[3]["review"], "kept", "{}", turns[3]);
+    assert_eq!(turns[4]["review"], "unreviewed");
+}
+
 #[test]
 fn the_project_line_says_when_two_agents_change_one_file_and_when_a_branch_is_ready_to_merge() {
     let s = Server::start("[review]\nkeep = \"auto\"\n");
