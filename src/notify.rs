@@ -37,8 +37,10 @@ pub struct Config {
 }
 
 /// Every reason something needs you (`attention.reason`).
-pub const REASONS: &[&str] = &["blocked", "error", "exited", "notice", "done", "bell"];
-const DEFAULT_REASONS: &[&str] = &["blocked", "error", "exited", "notice", "done"];
+pub const REASONS: &[&str] = &[
+    "blocked", "error", "exited", "notice", "overlap", "done", "bell",
+];
+const DEFAULT_REASONS: &[&str] = &["blocked", "error", "exited", "notice", "overlap", "done"];
 
 impl Config {
     pub fn wants(&self, reason: &str) -> bool {
@@ -101,6 +103,8 @@ impl Note {
             ("exited", _) => "stopped",
             ("done", _) => "is done",
             ("bell", _) => "rang the bell",
+            // The message says who and which file: "claude-2 (t2) changed app.rs too".
+            ("overlap", _) => "and another agent changed the same file",
             // A desktop notification of its own (OSC 777): its words are the message.
             _ => "needs you",
         };
@@ -810,6 +814,18 @@ mod tests {
         );
         assert_eq!(n("done", None, None).title, "claude is done");
         assert_eq!(n("done", None, None).body, "");
+        let overlap = n(
+            "overlap",
+            None,
+            Some("claude-2 (t3) changed src/app.rs too"),
+        );
+        assert_eq!(
+            (overlap.title.as_str(), overlap.body.as_str()),
+            (
+                "claude and another agent changed the same file",
+                "claude-2 (t3) changed src/app.rs too"
+            )
+        );
         let notice = n(
             "notice",
             None,

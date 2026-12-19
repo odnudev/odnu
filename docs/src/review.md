@@ -135,7 +135,9 @@ How it stays safe and honest:
   count the undo as its own change. `--force` (`U` in the queue) undoes anyway.
 - **Shared checkouts are flagged, and each change is credited.** When two agents'
   turns overlap in time in the same checkout, each turn says so, because their
-  changes can mix. For agents whose log Odnu reads (Claude Code, Codex and Gemini
+  changes can mix. When both changed the same file, each terminal needs you until you
+  look at it, and the project's line says how many agents and files ("2 agents, 1
+  file"); so does a file two agents' turns waiting for review both changed. For agents whose log Odnu reads (Claude Code, Codex and Gemini
   CLI), each changed file is credited to the agents whose edit calls wrote it while
   the turn was open. Undo then
   leaves alone the files that only another agent wrote, and asks for `--force` before

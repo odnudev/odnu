@@ -37,6 +37,8 @@ pub const FEATURES: &[&str] = &[
     "turns.termaxa",
     "turns.keep",
     "wait.recorded",
+    "turns.shared",
+    "worktrees.to_merge",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -410,6 +412,24 @@ pub struct TerminalInfo {
     /// The project it works in, from the folder of what runs in front in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectInfo>,
+    /// Files its recent turns changed that another agent in the same checkout changed
+    /// too, at the same time, or in a turn that waits for review while its own does.
+    /// Recent: waiting for review, or kept by Odnu since someone last looked at it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<SharedFile>,
+    /// Its worktree has kept work that the last merge hasn't taken in, and none of its
+    /// turns is open or waits for review: ready for `terminal.merge`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_merge: bool,
+}
+
+/// A file that a terminal's recent turns changed, and the other agents that changed it
+/// too.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SharedFile {
+    pub path: String,
+    /// The other agents' terminals, by id.
+    pub with: Vec<String>,
 }
 
 /// The project a terminal works in: the git repository of the folder its program is

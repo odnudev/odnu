@@ -18,8 +18,8 @@ machine when it isn't this one. Its text is what the program said.
 [notify]
 # desktop = false     # no desktop notifications
 # reasons = ["blocked", "notice"]
-#                     # only these (default: blocked, error, exited, notice and
-#                     # done; bell is the one left out)
+#                     # only these (default: blocked, error, exited, notice,
+#                     # overlap and done; bell is the one left out)
 # command = ["sh", "-c", "curl -s -H \"Title: $ODNU_TITLE\" -d \"$ODNU_BODY\" ntfy.sh/a-name-no-one-would-guess"]
 #                     # run for each one too, with ODNU_TITLE, ODNU_BODY,
 #                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME and, for a

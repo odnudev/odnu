@@ -32,8 +32,12 @@ In the TUI, press **Ctrl-b** then:
 The sidebar lists terminals by **project**: the git repository each works in (a
 worktree goes with the repository it came from), found from the folder of what runs
 in it, so a shell that changes into a repository moves there. Each project's line
-says what it needs from you, most pressing first: `needs you`, turns a review
-`flagged`, turns `to review`, then `working` or `idle`. A project where nothing runs
+says what it needs from you, most pressing first: `needs you`; `2 agents, 1 file`
+when agents working at the same time in one checkout changed the same files (or both
+have turns waiting for review that did), until you look at each; turns a review
+`flagged`; turns `to review`; `1 to merge` for each [worktree](worktrees.md) whose
+kept work its last merge hasn't taken, with no turn open or waiting; then `working`
+or `idle`. A project where nothing runs
 any more folds into one line at the bottom ("old · 2 stopped"); a click on it, or
 showing one of its terminals, opens it. Projects keep the order their first terminal
 came in.
@@ -46,9 +50,10 @@ wide one, and that holds as the window changes size.
 The sidebar shows each terminal's status. ◆ blocked, ✗ error, ✓ done and the
 ◐ spinner (working) are reported states; `~` active and `·` quiet are inferred
 from output timing. `!` means it needs you: blocked, an unseen error or done, a
-failed exit, a notice, or the bell. `◉3` counts its turns waiting for you to keep
-or undo. Looking at a terminal clears done, error and the bell; typing into it clears
-a notice, once it has been up for a few seconds. The [reviewer agent](reviewer-agent.md) says
+failed exit, a notice, another agent changing a file it changed, or the bell. `◉3`
+counts its turns waiting for you to keep or undo. Looking at a terminal clears done,
+error, another agent's change and the bell; typing into it clears a notice, once it
+has been up for a few seconds. The [reviewer agent](reviewer-agent.md) says
 `reviewer` there, in its pane's title and in `odnu ls`.
 When there are more terminals than fit, the sidebar says how many more are above
 and below: the wheel scrolls it, a click on "↓ 3 more" turns a page, and it scrolls
@@ -64,7 +69,8 @@ ids never change.
 
 **The board.** Ctrl-b `b` (or `odnu board`) shows every terminal on one screen,
 project by project, in four columns by what it needs from you: **Needs you** (a
-question, an error, a failed exit, a refusal from Termaxa), **Working**, **To
+question, an error, a failed exit, a refusal from Termaxa, another agent changing
+the same file), **Working**, **To
 review** (a finished turn with files to keep or undo, or one you haven't looked at)
 and **Idle**. Each project is a band of its own under the line the sidebar gives it
 ("api  needs you · 1 to review"), in the sidebar's order, and the columns' headings
