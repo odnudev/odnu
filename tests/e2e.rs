@@ -15,6 +15,7 @@ const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-agent.sh"
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-claude.py");
 const FAKE_QUIET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-quiet-agent.py");
 const FAKE_OTHER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-other-agent.py");
+const API_EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/api");
 const FAKE_REVIEWER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fake-reviewer.sh");
 const FAKE_REVIEWER_AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -7524,6 +7525,139 @@ fn termaxa_isnt_added_where_the_projects_own_hook_runs_it() {
     std::fs::remove_file(&args).unwrap();
     odnu(&later, &["restart", &id]);
     assert_eq!(started_with(&s, &args), ["--resume"]);
+}
+
+/// The programs in examples/api, run against a real server with the stand-in agent,
+/// as the API docs show them. They also hold `terminal.wait` to its word: after a wait
+/// with `after_turn`, the turn is recorded and its files are there to read.
+#[test]
+fn the_api_examples_keep_and_undo_turns_and_say_when_an_agent_needs_you() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let python = |args: &[&str]| {
+        let mut c = Command::new("python3");
+        c.args(args)
+            .current_dir(API_EXAMPLES)
+            .env("ODNU_RUNTIME_DIR", &s.dir)
+            .env("ODNU_STATE_DIR", s.dir.join("state"))
+            .env("ODNU_CONFIG", s.dir.join("config.toml"))
+            .env_remove("ODNU_SOCKET")
+            .env_remove("ODNU_TERMINAL_ID")
+            .env("FAKE_AGENT_STEP", "0.05")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        c
+    };
+    // A program to its end, with a minute to get there: its exit code, and what it said.
+    let run = |args: &[&str]| -> (i32, String) {
+        let mut child = python(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("python3 {args:?} took over a minute");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code().unwrap_or(-1), said)
+    };
+    let id_in = |said: &str| -> String {
+        let start = said.find("(t").expect(said) + 1;
+        said[start..].split(')').next().unwrap().to_string()
+    };
+    let repo_dir = repo.to_str().unwrap();
+    let agent = ["--", "sh", FAKE];
+
+    // needs_you.py, watching from the start.
+    let mut watcher = python(&["needs_you.py"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let (heard, out) = (heard.clone(), watcher.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                heard.lock().unwrap().push(line);
+            }
+        });
+    }
+    let hears = |what: &str| {
+        s.eventually(
+            &format!("needs_you.py: {what}"),
+            Duration::from_secs(20),
+            || {
+                let lines = heard.lock().unwrap().clone();
+                (!lines.iter().any(|l| l.contains(what))).then(|| format!("{lines:?}"))
+            },
+        );
+    };
+    hears("watching 0 terminal(s)");
+
+    // A turn shown and kept, with its files known as soon as the wait ends.
+    let (code, said) = run(&[
+        &["run_and_review.py", repo_dir, "add a note", "--keep"],
+        &agent[..],
+    ]
+    .concat());
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("+add a note"), "{said}");
+    assert!(
+        said.trim_end()
+            .ends_with("kept: turn 1, NOTES.fake.md, fake-out/1.txt"),
+        "{said}"
+    );
+    let first = id_in(&said);
+    hears(&format!("({first}) needs you, done: Finished: add a note"));
+    hears(&format!("({first}) has a turn to review"));
+
+    // The next turn undone: the files are as the first left them.
+    let (code, said) = run(&[
+        &["run_and_review.py", repo_dir, "another note", "--undo"],
+        &agent[..],
+    ]
+    .concat());
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("undone: turn 1, "), "{said}");
+    let read = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap();
+    assert_eq!(read("NOTES.fake.md"), "- add a note\n");
+    assert_eq!(read("fake-out/1.txt"), "add a note\n");
+
+    // The seven lines, as the docs show them.
+    let (code, said) = run(&[&["seven_lines.py", repo_dir, "seven lines"], &agent[1..]].concat());
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("+seven lines"), "{said}");
+    assert_eq!(read("fake-out/1.txt"), "seven lines\n");
+
+    // An agent that stops to ask: run_and_review.py says so, and so does needs_you.py.
+    let (code, said) = run(&[
+        &["run_and_review.py", repo_dir, "delete the build", "--keep"],
+        &agent[..],
+    ]
+    .concat());
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("needs you: Allow deleting build/?"), "{said}");
+    hears(&format!(
+        "({}) needs you, blocked: Allow deleting build/?",
+        id_in(&said)
+    ));
+
+    // The client also reaches the server through `odnu connect`.
+    let script = format!(
+        "from odnu_client import Odnu; print(Odnu(command=[{BIN:?}, 'connect']).call('hello')['protocol'])"
+    );
+    let (code, said) = run(&["-c", &script]);
+    assert_eq!((code, said.trim()), (0, "1"));
+
+    let _ = watcher.kill();
+    let _ = watcher.wait();
 }
 
 /// A stand-in Claude Code that writes down how it was started, and is done.

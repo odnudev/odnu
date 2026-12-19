@@ -14,6 +14,7 @@
 - [Termaxa, if you want it](termaxa.md)
 - [Driving it from agents and scripts](agents-and-scripts.md)
   - [An agent skill](agent-skill.md)
+  - [Building on the API](api.md)
 - [Notifications](notifications.md)
 - [Services](services.md)
 - [Other machines](other-machines.md)

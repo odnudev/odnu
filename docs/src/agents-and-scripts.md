@@ -56,4 +56,5 @@ External records follow the spec's lifetime rules. `working`, `blocked` and
 **The protocol.** In short: connect to the socket, send
 `{"jsonrpc":"2.0","id":1,"method":"hello"}`, then use `terminal.*`, `status.*` and
 `events.subscribe`. `odnu methods` lists everything, and [The protocol](protocol.md)
-has all of it.
+has all of it. [Building on the API](api.md) has a small client for it in Python, and
+programs built on it.

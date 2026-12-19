@@ -2228,6 +2228,15 @@ fn wait_verdict(t: &Term, p: &WaitParams, now: u64) -> Option<&'static str> {
             if matches!(t.life, Life::Restarting { .. }) {
                 return None;
             }
+            // A turn that has ended is recorded a moment later, when its end is
+            // snapshotted: until then its files and review aren't known, and a client
+            // that waited for the turn would read them half done.
+            if t.turns
+                .last()
+                .is_some_and(|x| x.ended_ms.is_some() && x.review == Review::Open)
+            {
+                return None;
+            }
             let quiet_ms = p.quiet_ms.unwrap_or(2000);
             // A program that just started hasn't had a chance to speak yet.
             let quiet = now.saturating_sub(t.last_output_ms.max(t.started_ms)) >= quiet_ms;

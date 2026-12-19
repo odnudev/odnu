@@ -85,7 +85,9 @@ Notes:
   counter passed `after_turn`), `quiet` (nothing reported, and no output for
   `quiet_ms`, counted from the later of the last output and the program's start),
   `attention`, `exit`, `timeout`, `removed`. To wait for a reply to something you
-  just sent, pass `after_turn` and `since_ms` from the `send` result.
+  just sent, pass `after_turn` and `since_ms` from the `send` result. A turn that has
+  just ended counts as settled once it is recorded, its review no longer `open`, so
+  what the client asks next finds its files (feature `wait.recorded`).
 - **`run` with `worktree`** (feature `worktrees`) starts the program in a git worktree
   of its own, beside the checkout `cwd` is in: `REPO.worktrees/NAME`, on the branch
   `odnu/NAME`, made from the commit checked out there. `NAME` is the value given, or
