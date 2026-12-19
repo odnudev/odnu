@@ -4135,6 +4135,167 @@ fn a_wrapped_program_that_fails_is_notified_but_a_closed_wrapper_is_not() {
     s.settled_lines("notes", 1);
 }
 
+/// Linux under Windows with its interop on, as Odnu tells it: where Windows' programs
+/// run.
+fn on_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("microsoft")
+        && std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("WSLInterop"))
+        })
+}
+
+#[test]
+fn autostart_sets_up_what_starts_the_server_at_login_and_off_takes_it_away() {
+    // On WSL it sets up a task in Windows itself, which no test should.
+    if on_wsl() {
+        eprintln!("skipped on WSL");
+        return;
+    }
+    let s = Server::start("");
+    s.ok(&["server", "stop"]);
+    let home = s.dir.join("home");
+    let bin = s.dir.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    // systemctl writes down what it is asked, or fails as it does with no systemd for
+    // the user to reach.
+    script(
+        &bin.join("systemctl"),
+        "#!/bin/sh\nif [ -n \"$NO_BUS\" ]; then\n  echo 'Failed to connect to bus: No medium found' >&2\n  exit 1\nfi\necho \"$*\" >> \"${0%/*}/../systemctl-calls\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        s.cmd()
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v)
+            .unwrap()
+            .to_string_lossy()
+    );
+    let with_home = |mut c: Command| {
+        c.env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("SHELL", "/bin/sh")
+            .env("PATH", &path);
+        c
+    };
+    let autostart = |args: &[&str]| {
+        let mut c = with_home(s.cmd());
+        let out = c.args(["server", "autostart"]).args(args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let mac = cfg!(target_os = "macos");
+    let file = match mac {
+        true => home.join("Library/LaunchAgents/dev.odnu.server.plist"),
+        false => home.join(".config/systemd/user/odnu.service"),
+    };
+    let (ok, said, err) = autostart(&[]);
+    assert!(ok, "{err}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    // What runs at login: this Odnu starting the server, through a login shell.
+    let login: Vec<String> = match mac {
+        true => {
+            assert!(
+                said.contains("~/Library/LaunchAgents/dev.odnu.server.plist"),
+                "{said}"
+            );
+            let array = text.split("<key>ProgramArguments</key>").nth(1).unwrap();
+            let array = array.split("</array>").next().unwrap();
+            array
+                .split("<string>")
+                .skip(1)
+                .map(|a| a.split("</string>").next().unwrap().to_string())
+                .collect()
+        }
+        false => {
+            assert!(
+                said.contains("~/.config/systemd/user/odnu.service, enabled"),
+                "{said}"
+            );
+            assert_eq!(
+                s.lines_of("systemctl-calls"),
+                ["--user daemon-reload", "--user enable odnu.service"]
+            );
+            let exec = text
+                .lines()
+                .find_map(|l| l.strip_prefix("ExecStart="))
+                .unwrap();
+            let line = exec.strip_prefix("/bin/sh -l -c \"").unwrap();
+            vec![
+                "/bin/sh".into(),
+                "-l".into(),
+                "-c".into(),
+                line.strip_suffix('"').unwrap().to_string(),
+            ]
+        }
+    };
+    assert_eq!(login[..3], ["/bin/sh", "-l", "-c"]);
+    let exe = login[3]
+        .strip_prefix("exec ")
+        .and_then(|l| l.strip_suffix(" server start"))
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(exe).unwrap(),
+        std::fs::canonicalize(BIN).unwrap()
+    );
+    // Logging in starts the server.
+    let base = s.cmd();
+    let mut c = Command::new(&login[0]);
+    c.args(&login[1..]).current_dir(&home);
+    for (k, v) in base.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    let out = with_home(c).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("running: pid "));
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    assert!(status["pid"].as_u64().is_some_and(|p| p > 0), "{status}");
+    // --off takes it away, and says so when there's nothing to take.
+    let (ok, said, err) = autostart(&["--off"]);
+    assert!(ok, "{err}");
+    assert!(said.contains("is gone"), "{said}");
+    assert!(!file.exists());
+    if !mac {
+        assert_eq!(
+            s.lines_of("systemctl-calls")[2..],
+            ["--user disable odnu.service", "--user daemon-reload"]
+        );
+    }
+    let (ok, said, _) = autostart(&["--off"]);
+    assert!(ok && said.starts_with("Nothing to undo"), "{said}");
+    // With no systemd to take the unit, it says so and leaves no unit behind.
+    if !mac {
+        let out = with_home(s.cmd())
+            .args(["server", "autostart"])
+            .env("NO_BUS", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            err.contains("Failed to connect to bus") && err.contains("systemd didn't take"),
+            "{err}"
+        );
+        assert!(!file.exists());
+    }
+}
+
 #[test]
 fn a_desktop_notification_goes_where_the_server_has_a_desktop() {
     let s = Server::start("[notify]\nreasons = [\"notice\", \"blocked\"]\n");
@@ -4152,17 +4313,9 @@ fn a_desktop_notification_goes_where_the_server_has_a_desktop() {
         String::from_utf8_lossy(&out.stderr)
     );
     // WSL, with its interop on, shows Windows' own.
-    let wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .contains("microsoft")
-        && std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|d| {
-            d.flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("WSLInterop"))
-        });
     let way = if cfg!(target_os = "macos") {
         "osascript"
-    } else if wsl {
+    } else if on_wsl() {
         "windows"
     } else {
         "notify-send"

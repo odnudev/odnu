@@ -144,6 +144,18 @@ themselves. Each running terminal has a small `odnu-hold` process that keeps it
 open. One server runs per session: one started while the last is still stopping
 waits for it.
 
+**Starting with the machine.** `odnu server autostart` has the server start whenever
+you log in, so it's there when you come to the machine from your phone, and
+terminals set to `--restart always` run again after a restart without you. On Linux
+that's a systemd user unit (with `loginctl enable-linger` it starts when the machine
+does, before you log in), on macOS a LaunchAgent, and on WSL a Windows task that runs
+at your Windows login. WSL also stops a distro soon after its last window closes,
+Odnu and its terminals with it, so on WSL it also sets `instanceIdleTimeout=-1` under
+`[general]` in `.wslconfig` in your Windows profile folder, which takes effect once
+WSL starts again (when Windows restarts, say). The server starts through your login
+shell, so terminals started again after a restart find what your login sets up, on
+PATH and elsewhere. `odnu server autostart --off` undoes all of it.
+
 **Mouse.** On by default. The wheel scrolls back, and over the sidebar or the board
 scrolls them; a click in the sidebar picks a terminal. In the review queue a click
 picks a turn and the wheel scrolls its diff. A

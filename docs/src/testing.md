@@ -92,6 +92,13 @@ publishes. What they check:
   session waits for it, and one started while a server listens leaves at once. Unit
   tests cover a screen carried to the next server (scrollback, colours, cursor, modes,
   the alternate screen) and passing a terminal between processes.
+- **Starting with the machine:** with a stand-in `systemctl`, `odnu server autostart`
+  writes a systemd user unit and enables it (on macOS, a LaunchAgent); what it runs at
+  login, a login shell starting this Odnu, starts the server; `--off` takes it away,
+  and with no systemd to reach, it says so and leaves no unit behind. The test does
+  nothing on WSL, where it would set up a real Windows task. Unit tests cover the
+  Windows task's command line and `.wslconfig`: the setting added, with the file's own
+  line ends and settings kept, and put back as it was.
 - **Checked with real Claude Code 2.1.332** against a stand-in model: a server restart
   in the middle of a turn left it running and `working`, and the turn ended on the
   new server as one turn, with the file written before the restart and the one after,
