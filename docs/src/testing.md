@@ -119,7 +119,9 @@ publishes. What they check:
   the client reaches the server through `odnu connect` too. A `terminal.wait` with
   `after_turn` ends only once the turn is recorded, its files there to read.
 - **The TUI:** it runs inside an Odnu terminal, draws the sidebar, starts a shell on
-  Ctrl-b c, and exits cleanly on Ctrl-b d. A TUI whose terminal shrinks from 24x100
+  Ctrl-b c, and exits cleanly on Ctrl-b d. A shell started in the test's folder says
+  so in `dir`; after `cd app/src` its `dir` is that folder while its `cwd` stays, and
+  Ctrl-b c starts the new shell there. A TUI whose terminal shrinks from 24x100
   to 14x66 before it listens for resizes (while it waits for a machine that never
   answers) draws its footer on the 14th row: it takes its terminal's size before each
   draw.

@@ -487,14 +487,16 @@ writes `refs/odnu/ledger` and leaves the old ref as it was.
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
 `changes` names what changed: `status`, `activity`, `attention`, `notice` (a
 desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns`
-(a turn opened, closed, or was reviewed), `shared` (its `shared` files) or
-`worktree` (a merge took its work in). Every event carries the complete TerminalInfo after the change.
+(a turn opened, closed, or was reviewed), `shared` (its `shared` files), `worktree`
+(a merge took its work in), `dir` (its program works in another folder now) or
+`project` (and so in another project). Every event carries the complete TerminalInfo after the change.
 
 ## TerminalInfo
 
 | field | meaning |
 |---|---|
-| `id`, `name`, `argv`, `cwd`, `labels`, `parent` | identity |
+| `id`, `name`, `argv`, `cwd`, `labels`, `parent` | identity; `cwd` is the folder it started in |
+| `dir` | the folder the program in front in it works in, as last looked at (every second while it runs): where the TUI starts a new shell beside it. Absent until known, and for a wrapped terminal |
 | `life` | `running` · `exited` · `restarting` · `stopped` (back after the machine restarted, its program gone: `terminal.restart` starts it again) · `waiting` (a wrapped program the server expects its wrapper to bring back) |
 | `pid`, `exit_code`, `exit_signal` | the process |
 | `restart`, `restarts`, `restart_at_ms` | the restart policy, how many restarts, and when the next one happens |
