@@ -1079,6 +1079,7 @@ impl Term {
             name: self.name.clone(),
             argv: self.spec.argv.clone(),
             cwd: self.spec.cwd.display().to_string(),
+            dir: self.project_dir.display().to_string(),
             labels: self.labels.clone(),
             parent: self.parent.clone(),
             life: life.into(),
@@ -3025,10 +3026,12 @@ fn look_at_what_runs(core: &mut Core) {
             let project = project_for(&dir);
             let t = core.terms.get_mut(&id).unwrap();
             t.project_dir = dir;
+            let mut changes = vec!["dir"];
             if t.project.as_ref() != Some(&project) {
                 t.project = Some(project);
-                core.emit(id, "updated", vec!["project"]);
+                changes.push("project");
             }
+            core.emit(id, "updated", changes);
         }
         if let Some(base) = name {
             let name = core.unique_name_except(&base, Some(id));

@@ -1804,16 +1804,20 @@ impl Ui {
 
     async fn new_shell(&mut self) -> Result<()> {
         let (rows, cols) = self.pane_size();
-        // New shells start where the current one is, on its machine. Only a local server
-        // gets our env; another machine's uses its own login env.
+        // New shells start where the current one works now, on its machine. Only a local
+        // server gets our env; another machine's uses its own login env.
         let machine = self
             .current()
             .and_then(|t| far::machine_of(&t.id))
             .map(str::to_string);
+        let here = |t: &TerminalInfo| match t.dir.is_empty() {
+            true => t.cwd.clone(),
+            false => t.dir.clone(),
+        };
         let params = if self.local && machine.is_none() {
             let cwd = self
                 .current()
-                .map(|t| t.cwd.clone())
+                .map(here)
                 .filter(|c| std::path::Path::new(c).is_dir())
                 .or_else(|| {
                     std::env::current_dir()
@@ -1823,7 +1827,7 @@ impl Ui {
             json!({"cwd": cwd, "env": std::env::vars().collect::<BTreeMap<_, _>>(), "rows": rows, "cols": cols,
                    "parent": std::env::var("ODNU_TERMINAL_ID").ok()})
         } else {
-            json!({"cwd": self.current().map(|t| t.cwd.clone()), "rows": rows, "cols": cols})
+            json!({"cwd": self.current().map(here), "rows": rows, "cols": cols})
         };
         let v = self
             .call_on(machine.as_deref(), "terminal.run", params)

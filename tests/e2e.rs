@@ -713,6 +713,53 @@ fn the_tui_is_just_another_client() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// Ctrl-b c starts the new shell in the folder the current terminal works in now, not
+/// the one it started in: a shell that went into a folder of its own takes its new
+/// shell there. Found on Dec 11, 2026; on the board since Dec 16.
+#[test]
+fn a_new_shell_starts_where_the_current_terminal_works_now() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let deeper = s.dir.join("app").join("src");
+    std::fs::create_dir_all(&deeper).unwrap();
+    let start = s.dir.to_str().unwrap().to_string();
+    let shell = first_field(&inner(&["run", "--bg", "--cwd", &start, "--", "sh"]));
+    let tui = tui_on_inner(&s);
+    s.eventually("the shell, shown", Duration::from_secs(6), || {
+        let text = s.ok(&["read", &tui]);
+        (!text.contains("sh t1")).then_some(text)
+    });
+    s.eventually(
+        "where it works, from the start",
+        Duration::from_secs(5),
+        || {
+            let t = get(&shell);
+            (t["dir"] != start.as_str()).then(|| t.to_string())
+        },
+    );
+    inner(&["send", &shell, "cd app/src"]);
+    let now = deeper.to_str().unwrap();
+    s.eventually("its new folder", Duration::from_secs(5), || {
+        let t = get(&shell);
+        (t["dir"] != now).then(|| t.to_string())
+    });
+    assert_eq!(get(&shell)["cwd"], start, "where it started stays");
+    s.ok(&["keys", &tui, "ctrl-b"]);
+    s.ok(&["send", &tui, "--no-enter", "c"]);
+    s.eventually("a second shell", Duration::from_secs(5), || {
+        let list = inner(&["ls"]);
+        (list.lines().count() < 3).then_some(list)
+    });
+    let new: Value = serde_json::from_str(&inner(&["get", "t2"])).unwrap();
+    assert_eq!(new["cwd"], now, "{new}");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn a_terminal_no_one_named_is_named_after_what_runs_in_it() {
     let s = Server::start("");

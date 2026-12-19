@@ -320,8 +320,14 @@ pub struct TerminalInfo {
     pub name: String,
     #[serde(default)]
     pub argv: Vec<String>,
+    /// The folder it started in.
     #[serde(default)]
     pub cwd: String,
+    /// The folder the program in front in it works in, as last looked at (every second
+    /// while it runs): where a new shell beside it starts. Empty until known, and for a
+    /// wrapped terminal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dir: String,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

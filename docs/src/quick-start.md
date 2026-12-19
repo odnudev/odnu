@@ -8,7 +8,7 @@ In the TUI, press **Ctrl-b** then:
 
 | Key | Action |
 |---|---|
-| `c` | new shell |
+| `c` | new shell, in the folder the current terminal works in now |
 | `n` / `p`, `1`–`9` | next / previous, pick |
 | `a` | jump to the next terminal that needs you |
 | `b` | the board: every terminal by project and what it needs (below) |
