@@ -31,8 +31,10 @@ or no server reached to make it, nothing runs, rather than run in the checkout.
   and other agents it knows by name, and any program that reports its status; a
   shell or a dev server doesn't count).
 
-`odnu merge` brings an agent's work back as one commit on your branch (in the TUI,
-Ctrl-b `M` on its terminal, or `M` on its card on the board):
+Once an agent's turns there are kept and none is open, its project's line says `1 to
+merge`, and its terminal "ready to merge" under its name, until a merge takes that
+work in. `odnu merge` brings an agent's work back as one commit on your branch (in the
+TUI, Ctrl-b `M` on its terminal, or `M` on its card on the board):
 
 ```console
 ~/code/app$ odnu merge claude

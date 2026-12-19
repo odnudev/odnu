@@ -486,8 +486,9 @@ writes `refs/odnu/ledger` and leaves the old ref as it was.
 
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
 `changes` names what changed: `status`, `activity`, `attention`, `notice` (a
-desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `turns`
-(a turn opened, closed, or was reviewed). Every event carries the complete TerminalInfo after the change.
+desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns`
+(a turn opened, closed, or was reviewed), `shared` (its `shared` files) or
+`worktree` (a merge took its work in). Every event carries the complete TerminalInfo after the change.
 
 ## TerminalInfo
 
@@ -501,7 +502,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `reported` | the program ever sent an OSC 7501 report |
 | `records[]` | `id, via, state, kind?, progress?, app?, title?, msg?, at_ms`. `via` is `osc` for in-band reports, otherwise the `status.report` source. `app` is inherited from the nearest ancestor. |
 | `activity` | `active` · `quiet`, inferred from output timing (quiet after 1.5 s) |
-| `attention` | `{reason, kind?, msg?, from}`, or absent. Reasons in priority order: `blocked`, `error` (unseen), `exited` (failed, unseen), `notice` (unseen), `done` (unseen), `bell`. "Unseen" means newer than the last `terminal.ack`. |
+| `attention` | `{reason, kind?, msg?, from}`, or absent. Reasons in priority order: `blocked`, `error` (unseen), `exited` (failed, unseen), `notice` (unseen), `overlap` (another agent changed a file in `shared`, unseen; `msg` says who and which), `done` (unseen), `bell`. "Unseen" means newer than the last `terminal.ack`. |
 | `notice` | `{title, body, at_ms}`: the latest desktop notification (OSC 777), kept after it is seen; absent if there never was one |
 | `summary` | one word: the most urgent reported state, else `exited` · `restarting` · `stopped` · `waiting` · `active` · `quiet` |
 | `turn` | goes up each time the root record leaves `working` (including into `blocked`, so it counts more often than ledger turns) |
@@ -513,6 +514,8 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels` or `tur
 | `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
 | `worktree` | `{path, branch, repo, merged?, merged_turn?}`: the git worktree it was started in (`terminal.run` with `worktree`), the checkout it was made from (absent for one from before 0.20), and from `terminal.merge`, the branch's last commit as the last merge took it in (full) and that merge's last turn; absent otherwise |
+| `shared` | `[{path, with[]}]`: files its recent turns changed that other agents (`with`, by id) changed too in the same checkout: in a turn of theirs that ran at the same time (by that turn's files, or by this turn's `by`), or in a turn of theirs waiting for review while this one's waits too. Recent: waiting for review, or kept by Odnu and ended since the last `terminal.ack`. Absent when none. Feature `turns.shared` |
+| `to_merge` | its worktree has kept work that the last `terminal.merge` hasn't taken in, and no turn of its is open or waits for review (absent otherwise). Feature `worktrees.to_merge` |
 | `project` | `{name, root}`: the project it works in, from the folder of what runs in front in it, looked at every second: the git repository that folder is in (a worktree's is the repository it came from, so its root is that repository's), or the folder itself when it is in none. `name` is the root's folder name, `~` for the home folder |
 | `infer_turns` | its turns are inferred from typing and quiet now: asked for (or Gemini CLI), recorded, and nothing reported yet (absent otherwise) |
 | `brief` | the turn a board shows, absent before the first: the open one, else the latest waiting for review, else the latest. `{turn, state: "open" \| "finished", started_ms, ended_ms?, input, files, review}`, where `input` is the prompt's first line with text, at most 120 characters (empty when the agent started the turn itself), and `files` how many files it changed (known once it ends). `verdict` is the latest verdict among its notes (`ok`, `look`, `problem`), else `note` when none has one; absent when the turn has no notes. |

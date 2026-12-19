@@ -63,6 +63,7 @@ fn need(t: &TerminalInfo) -> u8 {
         Some("error") => 40,
         Some("exited") => 30,
         Some("notice") => 25,
+        Some("overlap") => 22,
         _ => 0,
     }
 }
@@ -221,6 +222,13 @@ fn plain_words(t: &TerminalInfo) -> (String, Option<u64>) {
                     return (n.text(), Some(n.at_ms));
                 }
             }
+            "overlap" => {
+                let msg = a.msg.clone();
+                return (
+                    msg.unwrap_or_else(|| "another agent changed its files too".into()),
+                    None,
+                );
+            }
             _ => {}
         }
     }
@@ -255,13 +263,19 @@ fn plain_words(t: &TerminalInfo) -> (String, Option<u64>) {
             "waiting" => ("waiting for its `odnu wrap` to come back".into(), None),
             "restarting" => (format!("restarting ({} so far)", t.restarts), None),
             "exited" => (ended(t), None),
-            _ if is_agent(t) => match &t.brief {
-                Some(b) => (
-                    format!("{} · last: {}", t.summary, prompt(b)),
-                    since.or(b.ended_ms),
-                ),
-                None => (t.summary.clone(), since),
-            },
+            _ if is_agent(t) => {
+                let state = match t.to_merge {
+                    true => "ready to merge",
+                    false => t.summary.as_str(),
+                };
+                match &t.brief {
+                    Some(b) => (
+                        format!("{state} · last: {}", prompt(b)),
+                        since.or(b.ended_ms),
+                    ),
+                    None => (state.to_string(), since),
+                }
+            }
             _ => {
                 let quiet_since =
                     (t.activity == "quiet" && t.last_output_ms > 0).then_some(t.last_output_ms);
@@ -1110,6 +1124,37 @@ mod tests {
             "brief": {"turn": 3, "state": "open", "started_ms": NOW, "input": ""}}),
         );
         assert_eq!(words(&own).0, "(started by the agent)");
+        // Another agent changed its files too: it needs you, and says who and which.
+        let shared = agent(
+            "t12",
+            "cc",
+            "idle",
+            json!({"turns_unreviewed": 1,
+            "attention": {"reason": "overlap", "from": "turns",
+                          "msg": "claude-2 (t2) changed src/app.rs too"},
+            "shared": [{"path": "src/app.rs", "with": ["t2"]}]}),
+        );
+        assert_eq!(group(&shared), Group::NeedsYou);
+        assert_eq!(words(&shared).0, "claude-2 (t2) changed src/app.rs too");
+        // Seen, it waits for review like any other turn.
+        let seen = agent(
+            "t12",
+            "cc",
+            "idle",
+            json!({"turns_unreviewed": 1, "shared": [{"path": "src/app.rs", "with": ["t2"]}]}),
+        );
+        assert_eq!(group(&seen), Group::ToReview);
+        // Its worktree's kept work is ready to merge.
+        let ready = agent(
+            "t13",
+            "cc",
+            "idle",
+            json!({"to_merge": true,
+            "brief": {"turn": 2, "state": "finished", "started_ms": NOW, "input": "fix the header",
+                      "review": "kept"}}),
+        );
+        assert_eq!(group(&ready), Group::Idle);
+        assert_eq!(words(&ready).0, "ready to merge · last: fix the header");
     }
 
     #[test]

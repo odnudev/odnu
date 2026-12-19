@@ -153,6 +153,22 @@ publishes. What they check:
   goes on into the next project, to the group nearest, and back up; across stays in
   the project; stacked, down and across go on through both projects in reading
   order. The server's unit test covers which turn a board is told about.
+- **The project line:** with turns kept by Odnu, as by default, two stand-in agents
+  working at the same time in one checkout both append to NOTES.fake.md and write
+  fake-out/1.txt: each terminal's `shared` names both files and the other, it needs
+  you (`overlap`, "slow (t2) changed NOTES.fake.md and 1 more of its files too"), and
+  the board's line says "needs you · 2 agents, 2 files". Each looked at needs you no
+  more and shares nothing seen; once both are, the line says "idle". An agent in a
+  worktree of its own shares nothing, and with its turn kept it is `to_merge`: the
+  line says "1 to merge" until `odnu merge`. Unit tests cover what is shared: by two
+  turns waiting for review, or by turns that ran at the same time (their files, or
+  edit calls credited to an agent whose turn overlapped), and not by turns one after
+  the other, by one undone or kept by a person, or by one seen already. Sharing more
+  needs you again, and less or as much doesn't. A worktree is ready to merge with kept
+  work since its last merge and no turn open or waiting, never for the reviewer. The
+  line's order and counts (another machine's agents by its ids too), the terminal's
+  line under its name, the board's words and column, and the notification's words
+  are covered too.
 - **The sidebar:** with 14 terminals in a TUI 24 rows tall, the sidebar shows their
   project's line, ten terminals and "↓ 4 more"; the wheel scrolls one entry at a time
   without changing the terminal shown, a click on "↓ 3 more" turns a page up to the

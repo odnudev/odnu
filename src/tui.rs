@@ -40,7 +40,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::{Frame, Terminal};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -569,14 +569,17 @@ fn detail(t: &TerminalInfo) -> String {
             None => a.reason.clone(),
         };
     }
-    if let Some(m) = t.top_record().and_then(|r| r.msg.clone()) {
-        return m;
-    }
     let prog = t
         .argv
         .first()
         .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
         .unwrap_or_default();
+    if t.to_merge {
+        return format!("ready to merge · {prog}");
+    }
+    if let Some(m) = t.top_record().and_then(|r| r.msg.clone()) {
+        return m;
+    }
     if !t.reported && t.life == "running" {
         format!("{} (inferred) · {prog}", t.summary)
     } else {
@@ -980,7 +983,9 @@ fn project_name(t: &TerminalInfo) -> String {
 }
 
 /// What a project needs from you, most pressing first: a terminal that needs you,
-/// turns a review flagged, turns to review; then whether its agents are working.
+/// agents that changed the same files (at the same time, or in turns both waiting for
+/// review), turns a review flagged, turns to review, worktrees ready to merge; then
+/// whether its agents are working.
 fn project_says<'a>(group: impl Iterator<Item = &'a TerminalInfo> + Clone) -> Vec<(String, Color)> {
     let needs = group.clone().filter(|t| t.attention.is_some()).count();
     let flagged: u32 = group.clone().map(|t| t.turns_flagged).sum();
@@ -989,16 +994,42 @@ fn project_says<'a>(group: impl Iterator<Item = &'a TerminalInfo> + Clone) -> Ve
         .map(|t| t.turns_unreviewed)
         .sum::<u32>()
         .saturating_sub(flagged);
+    let merge = group.clone().filter(|t| t.to_merge).count();
     let working = group.clone().any(|t| t.summary == "working");
+    // The files shared, and the agents sharing them, by id (another machine's with it).
+    let (mut files, mut agents) = (HashSet::new(), HashSet::new());
+    for t in group.clone() {
+        let on = |id: &str| match far::machine_of(&t.id) {
+            Some(m) => format!("{m}:{id}"),
+            None => id.to_string(),
+        };
+        for f in &t.shared {
+            files.insert(f.path.as_str());
+            agents.insert(t.id.clone());
+            agents.extend(f.with.iter().map(|w| on(w)));
+        }
+    }
     let mut says = Vec::new();
     if needs > 0 {
         says.push(("needs you".to_string(), Color::Yellow));
+    }
+    if !files.is_empty() {
+        let n = files.len();
+        let files = if n == 1 {
+            "1 file".into()
+        } else {
+            format!("{n} files")
+        };
+        says.push((format!("{} agents, {files}", agents.len()), Color::Red));
     }
     if flagged > 0 {
         says.push((format!("{flagged} flagged"), Color::LightRed));
     }
     if review > 0 {
         says.push((format!("{review} to review"), Color::Magenta));
+    }
+    if merge > 0 {
+        says.push((format!("{merge} to merge"), Color::Green));
     }
     if working {
         says.push(("working".to_string(), Color::Cyan));
@@ -1334,6 +1365,7 @@ fn draw_side_term(
         Some("blocked") => Color::Yellow,
         Some("error") | Some("exited") => Color::Red,
         Some("notice") => Color::LightRed,
+        Some("overlap") => Color::Red,
         _ => Color::Green,
     };
     buf.set_stringn(
@@ -4809,6 +4841,70 @@ mod tests {
             }
         );
         assert_eq!(rows[6..], [SideRow::Term(3), SideRow::Term(4)]);
+    }
+
+    #[test]
+    fn a_projects_line_says_which_agents_changed_the_same_files_and_what_is_ready_to_merge() {
+        let term = |id: &str, extra: Value| {
+            let mut v = json!({"id": id, "name": "claude", "life": "running", "summary": "idle",
+                               "activity": "quiet", "argv": ["claude"], "reported": true,
+                               "project": {"name": "app", "root": "/code/app"}});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value::<TerminalInfo>(v).unwrap()
+        };
+        let says = |list: &[(&str, Color)]| -> Vec<(String, Color)> {
+            list.iter().map(|(s, c)| (s.to_string(), *c)).collect()
+        };
+        let terms = [
+            term(
+                "t1",
+                json!({"turns_unreviewed": 1,
+                "attention": {"reason": "overlap", "from": "turns",
+                              "msg": "claude-2 (t2) changed src/app.rs and 1 more of its files too"},
+                "shared": [{"path": "src/app.rs", "with": ["t2"]},
+                           {"path": "src/lib.rs", "with": ["t2", "t3"]}]}),
+            ),
+            term(
+                "t2",
+                json!({"turns_unreviewed": 1, "shared": [{"path": "src/app.rs", "with": ["t1"]}]}),
+            ),
+            term("t4", json!({"to_merge": true})),
+            term("t5", json!({"summary": "working"})),
+        ];
+        // In the order they press: needs you, the files shared, the turns to review,
+        // what is ready to merge, and whether its agents work.
+        assert_eq!(
+            project_says(terms.iter()),
+            says(&[
+                ("needs you", Color::Yellow),
+                ("3 agents, 2 files", Color::Red),
+                ("2 to review", Color::Magenta),
+                ("1 to merge", Color::Green),
+                ("working", Color::Cyan),
+            ])
+        );
+        assert_eq!(
+            detail(&terms[0]),
+            "overlap: claude-2 (t2) changed src/app.rs and 1 more of its files too"
+        );
+        assert_eq!(detail(&terms[2]), "ready to merge · claude");
+        // On another machine, the agents are its terminals, whatever their ids say.
+        let far = [
+            term(
+                "box:t1",
+                json!({"shared": [{"path": "a.rs", "with": ["t2"]}]}),
+            ),
+            term(
+                "box:t2",
+                json!({"shared": [{"path": "a.rs", "with": ["t1"]}]}),
+            ),
+        ];
+        assert_eq!(
+            project_says(far.iter()),
+            says(&[("2 agents, 1 file", Color::Red)])
+        );
     }
 
     fn reading(lines: &[&str]) -> Scrollback {

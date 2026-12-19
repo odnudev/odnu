@@ -10,7 +10,8 @@ use crate::ledger;
 use crate::paths;
 use crate::proto::{
     self, Attention, Event, NoteInfo, NoticeInfo, ProjectInfo, RanInfo, RecordInfo, Request,
-    TermaxaInfo, TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code, now_ms,
+    SharedFile, TermaxaInfo, TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code,
+    now_ms,
 };
 use crate::review::Keep;
 use crate::status::{self, Kind, Record, State, Table};
@@ -760,6 +761,11 @@ struct Term {
     /// The project it works in ([`project_for`]), and the folder that said so.
     project: Option<ProjectInfo>,
     project_dir: PathBuf,
+    /// Files its recent turns share with other agents ([`shares`]), in words for its
+    /// attention, and since when: it needs you while that is newer than `seen_ms`.
+    shared: Vec<SharedFile>,
+    shared_said: String,
+    shared_ms: u64,
 }
 
 impl Term {
@@ -841,6 +847,9 @@ impl Term {
             auto_base: String::new(),
             project: None,
             project_dir: PathBuf::new(),
+            shared: Vec::new(),
+            shared_said: String::new(),
+            shared_ms: 0,
         }
     }
 
@@ -1005,6 +1014,19 @@ impl Term {
                 },
             );
         }
+        // Another agent changed a file its recent turns changed, until someone looks.
+        // Above `done`, so the agent finishing doesn't hide it.
+        if !self.shared.is_empty() && self.shared_ms > self.seen_ms {
+            consider(
+                22,
+                Attention {
+                    reason: "overlap".into(),
+                    kind: None,
+                    msg: Some(self.shared_said.clone()),
+                    from: "turns".into(),
+                },
+            );
+        }
         if self.bell {
             consider(
                 10,
@@ -1104,7 +1126,29 @@ impl Term {
             worktree: self.worktree.clone(),
             brief: self.brief(),
             project: self.project.clone(),
+            shared: self.shared.clone(),
+            to_merge: self.to_merge(),
         }
+    }
+
+    /// Its worktree has kept work the last merge didn't take in, and no turn of its own
+    /// is open or waits for review.
+    fn to_merge(&self) -> bool {
+        let Some(w) = &self.worktree else {
+            return false;
+        };
+        !self.reviewer
+            && !self.restored
+            && self.open_turn.is_none()
+            && !self.turns.iter().any(|t| t.review == Review::Unreviewed)
+            && self
+                .turns
+                .get(w.merged_turn as usize..)
+                .is_some_and(|since| {
+                    since
+                        .iter()
+                        .any(|t| t.review == Review::Kept && !t.files.is_empty())
+                })
     }
 
     /// It works in the checkout whose root is `root`: started there, or its turns were.
@@ -1356,7 +1400,16 @@ impl Core {
         }
     }
 
-    fn emit(&mut self, id: u64, kind: &str, changes: Vec<&str>) {
+    fn emit(&mut self, id: u64, kind: &str, mut changes: Vec<&str>) {
+        // Turns decide which files agents share: when they change, so may what this
+        // terminal and others share.
+        let shares = match changes.contains(&"turns") {
+            true => self.share(Some(now_ms())),
+            false => Vec::new(),
+        };
+        if shares.contains(&id) {
+            changes.push("shared");
+        }
         let Some(t) = self.terms.get(&id) else { return };
         self.seq += 1;
         let _ = self.events.send(Event {
@@ -1371,6 +1424,24 @@ impl Core {
         } else {
             self.notify_if_new(id);
         }
+        for other in shares.into_iter().filter(|o| *o != id) {
+            self.emit(other, "updated", vec!["shared"]);
+        }
+    }
+
+    /// Works out again which files each terminal shares with another agent
+    /// ([`shares`]), and returns the terminals whose share changed. One that shares more
+    /// than before needs you again from `now`, when given.
+    fn share(&mut self, now: Option<u64>) -> Vec<u64> {
+        let mut found = shares(&self.terms);
+        let mut changes = Vec::new();
+        for t in self.terms.values_mut() {
+            let (shared, said) = found.remove(&t.id).unwrap_or_default();
+            if take_share(t, shared, said, now) {
+                changes.push(t.id);
+            }
+        }
+        changes
     }
 
     /// A notification if terminal `id` has just started needing you, or needs you for
@@ -2460,8 +2531,20 @@ async fn dispatch(
             t.seen_ms = now_ms();
             t.bell = false;
             let has = t.attention().is_some();
+            // Files it shared in turns that ended before now have been seen.
+            let shares = core.share(None);
+            let mut changes = Vec::new();
             if had != has {
-                core.emit(id, "updated", vec!["attention"]);
+                changes.push("attention");
+            }
+            if shares.contains(&id) {
+                changes.push("shared");
+            }
+            if !changes.is_empty() {
+                core.emit(id, "updated", changes);
+            }
+            for other in shares.into_iter().filter(|o| *o != id) {
+                core.emit(other, "updated", vec!["shared"]);
             }
             Ok(json!(core.terms[&id].info()))
         }),
@@ -2984,6 +3067,10 @@ async fn rm(shared: &Shared, p: Value) -> Reply {
         unmark_reviewer(&mut core, id);
         core.emit(id, "removed", vec![]);
         let t = core.terms.remove(&id).unwrap();
+        // What it shared with others goes with it.
+        for other in core.share(None) {
+            core.emit(other, "updated", vec!["shared"]);
+        }
         core.save_layout();
         // Another terminal is there still: started in it, or with it as its own.
         let shared_worktree = t.worktree.as_ref().and_then(|w| {
@@ -3135,6 +3222,7 @@ async fn merge(shared: &Shared, p: Value) -> Reply {
         w.merged = Some(merged.tip.clone());
         w.merged_turn = last_turn;
     }
+    core.emit(id, "updated", vec!["worktree"]);
     core.save_layout();
     Ok(json!({
         "id": format!("t{id}"),
@@ -5272,6 +5360,125 @@ fn ledger_worker(
     }
 }
 
+/// Which files each terminal shares with another agent in the same checkout, with what
+/// to say about it. A file one of its recent turns changed is shared with another agent
+/// that changed it too: in a turn of its own that ran at the same time (by that turn's
+/// files, or by this turn's edit calls credited to it), or in a turn of its own waiting
+/// for review while this one waits too. Recent: waiting for review, or kept by Odnu
+/// and ended since someone last looked at the terminal.
+fn shares(terms: &BTreeMap<u64, Term>) -> HashMap<u64, (Vec<SharedFile>, String)> {
+    // Each file's turns, terminal and place, in each checkout; none undone.
+    let mut changed: HashMap<(&Path, &str), Vec<(u64, usize)>> = HashMap::new();
+    for t in terms.values() {
+        for (i, tr) in t.turns.iter().enumerate() {
+            let Some(root) = tr.repo.as_deref().filter(|_| tr.review != Review::Undone) else {
+                continue;
+            };
+            for f in &tr.files {
+                changed.entry((root, &f.path)).or_default().push((t.id, i));
+            }
+        }
+    }
+    let named: HashMap<&str, u64> = terms.values().map(|t| (t.name.as_str(), t.id)).collect();
+    let mut found = HashMap::new();
+    for t in terms.values() {
+        let mut files: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+        for tr in &t.turns {
+            let waits = tr.review == Review::Unreviewed;
+            let unseen = tr.review == Review::Kept
+                && tr.auto_kept
+                && tr.ended_ms.is_some_and(|end| end > t.seen_ms);
+            let Some(root) = tr.repo.as_deref().filter(|_| waits || unseen) else {
+                continue;
+            };
+            // This turn ran at the same time as that terminal's turn there, or as any.
+            let ran_with = |o: u64, n: Option<u32>| {
+                tr.overlaps.iter().any(|x| match n {
+                    Some(n) => *x == format!("t{o} turn {n}"),
+                    None => x.starts_with(&format!("t{o} ")),
+                })
+            };
+            for f in &tr.files {
+                let mut with = BTreeSet::new();
+                for &(o, i) in changed.get(&(root, f.path.as_str())).into_iter().flatten() {
+                    let other = &terms[&o].turns[i];
+                    let both_wait = waits && other.review == Review::Unreviewed;
+                    if o != t.id && (both_wait || ran_with(o, Some(other.n))) {
+                        with.insert(o);
+                    }
+                }
+                // Credited by name, as it was then: only a terminal with that name now,
+                // whose turn there ran at the same time, counts.
+                for name in &f.by {
+                    if let Some(&o) = named.get(name.as_str())
+                        && o != t.id
+                        && ran_with(o, None)
+                    {
+                        with.insert(o);
+                    }
+                }
+                if !with.is_empty() {
+                    files.entry(&f.path).or_default().extend(with);
+                }
+            }
+        }
+        let Some(&first) = files.keys().next() else {
+            continue;
+        };
+        let others: BTreeSet<u64> = files.values().flatten().copied().collect();
+        let who: Vec<String> = others
+            .iter()
+            .map(|o| format!("{} (t{o})", terms[o].name))
+            .collect();
+        let said = match files.len() {
+            1 => format!("{} changed {first} too", and_list(&who)),
+            n => format!(
+                "{} changed {first} and {} more of its files too",
+                and_list(&who),
+                n - 1
+            ),
+        };
+        let shared = files
+            .into_iter()
+            .map(|(path, with)| SharedFile {
+                path: path.to_string(),
+                with: with.iter().map(|o| format!("t{o}")).collect(),
+            })
+            .collect();
+        found.insert(t.id, (shared, said));
+    }
+    found
+}
+
+/// A terminal's share of files, as [`shares`] found it now. True when it changed; one
+/// that shares more than before (another file, or another agent) needs you from `now`.
+fn take_share(t: &mut Term, shared: Vec<SharedFile>, said: String, now: Option<u64>) -> bool {
+    if shared == t.shared {
+        return false;
+    }
+    let more = shared.iter().any(|f| {
+        let before = t.shared.iter().find(|b| b.path == f.path);
+        f.with
+            .iter()
+            .any(|w| before.is_none_or(|b| !b.with.contains(w)))
+    });
+    if more && let Some(now) = now {
+        t.shared_ms = now;
+    }
+    t.shared = shared;
+    t.shared_said = said;
+    true
+}
+
+/// Items in words: "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Other terminals' turns in the same checkout whose time overlapped this one.
 fn overlapping(core: &Core, term: u64, turn: u32, root: Option<&Path>) -> Vec<String> {
     let (Some(root), Some(me)) = (
@@ -7256,6 +7463,8 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || finish_adoption(&shared, pending, reviews)).await?;
     }
+    // What the turns brought back share, as already seen: it isn't new.
+    lock(&shared).share(None);
     std::thread::Builder::new()
         .name("ledger".into())
         .spawn(move || ledger_worker(worker, jobs_rx, scratch, known))?;
@@ -7466,11 +7675,14 @@ mod tests {
         TurnRecord, WorktreeInfo, allowed_commands, capture_input, clean_input, credit,
         infers_by_default, installs, is_agent, is_shell, listed_runs, looks_automatic,
         looks_like_id, merge_message, merged, name_of, own_output, owner, quiet_close,
-        review_task_text, reviews_from, save_due, typed,
+        review_task_text, reviews_from, save_due, shares, take_share, typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
+    use crate::proto::SharedFile;
     use crate::term::Emulator;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     #[test]
     fn a_reviewer_takes_turns_only_while_its_program_runs_or_will_again() {
@@ -8305,6 +8517,277 @@ mod tests {
             merge_message(&t, &none),
             "gemini: the work on odnu/gemini\n\nFrom gemini (t1), on odnu/gemini.\n"
         );
+    }
+
+    /// An agent's terminal, `t{id}`, with its turns.
+    fn agent(id: u64, name: &str, turns: Vec<Turn>) -> Term {
+        let spec = Spec {
+            argv: vec!["claude".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+        };
+        let restart = crate::supervise::Restart::Never;
+        let mut t = Term::new(
+            id,
+            name.into(),
+            spec,
+            Default::default(),
+            None,
+            restart,
+            (24, 80),
+            true,
+        );
+        t.life = Life::Running { pid: 1 };
+        t.turns = turns;
+        t
+    }
+
+    /// A finished turn in the checkout at `root`, with the files it changed, each with
+    /// the agents credited with writing it.
+    fn done(n: u32, root: &str, review: Review, files: &[(&str, &[&str])]) -> Turn {
+        let mut tr = Turn::new(n, 1000 * n as u64, "a prompt".into(), None);
+        tr.ended_ms = Some(1000 * n as u64 + 500);
+        tr.review = review;
+        tr.repo = Some(PathBuf::from(root));
+        tr.files = files
+            .iter()
+            .map(|(path, by)| FileChange {
+                path: path.to_string(),
+                status: "M".into(),
+                added: Some(1),
+                removed: None,
+                by: by.iter().map(|b| b.to_string()).collect(),
+            })
+            .collect();
+        tr
+    }
+
+    fn shared(path: &str, with: &[&str]) -> SharedFile {
+        SharedFile {
+            path: path.into(),
+            with: with.iter().map(|w| w.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn agents_whose_turns_both_wait_for_review_share_the_files_both_changed_in_one_checkout() {
+        use Review::*;
+        let app = "/code/app";
+        let mut terms = BTreeMap::new();
+        for t in [
+            agent(
+                1,
+                "claude",
+                vec![done(
+                    1,
+                    app,
+                    Unreviewed,
+                    &[("src/app.rs", &[]), ("src/lib.rs", &[])],
+                )],
+            ),
+            agent(
+                2,
+                "claude-2",
+                vec![done(1, app, Unreviewed, &[("src/app.rs", &[])])],
+            ),
+            // The same file, kept by a person: its work is in, and nothing waits on it.
+            agent(3, "codex", vec![done(1, app, Kept, &[("src/lib.rs", &[])])]),
+            // The same file in a worktree of its own: another checkout.
+            agent(
+                4,
+                "gemini",
+                vec![done(
+                    1,
+                    "/code/app.worktrees/gemini",
+                    Unreviewed,
+                    &[("src/app.rs", &[])],
+                )],
+            ),
+        ] {
+            terms.insert(t.id, t);
+        }
+        let found = shares(&terms);
+        assert_eq!(found[&1].0, vec![shared("src/app.rs", &["t2"])]);
+        assert_eq!(found[&1].1, "claude-2 (t2) changed src/app.rs too");
+        assert_eq!(found[&2].0, vec![shared("src/app.rs", &["t1"])]);
+        assert_eq!(found[&2].1, "claude (t1) changed src/app.rs too");
+        assert!(
+            !found.contains_key(&3) && !found.contains_key(&4),
+            "{found:?}"
+        );
+        // Kept or undone, a turn shares nothing.
+        terms.get_mut(&2).unwrap().turns[0].review = Undone;
+        assert!(shares(&terms).is_empty());
+    }
+
+    #[test]
+    fn a_file_another_agent_wrote_during_a_turn_is_shared_while_that_turn_waits() {
+        use Review::*;
+        let app = "/code/app";
+        // claude's turn changed two files. Its log and claude-2's say who wrote them:
+        // claude-2, whose turn there overlapped, wrote both, and its own turn is still
+        // open. codex wrote one too, but its turn was over: a name of a terminal now
+        // that wasn't there then. And "old", a name no terminal has now.
+        let mut mine = done(
+            1,
+            app,
+            Unreviewed,
+            &[
+                ("a.rs", &["claude", "claude-2"]),
+                ("b.rs", &["claude-2", "codex", "old"]),
+            ],
+        );
+        mine.overlaps = vec!["t2 turn 1".into()];
+        let mut theirs = Turn::new(1, 1200, "refactor".into(), None);
+        theirs.repo = Some(PathBuf::from(app));
+        let mut terms = BTreeMap::new();
+        for t in [
+            agent(1, "claude", vec![mine]),
+            agent(2, "claude-2", vec![theirs]),
+            agent(3, "codex", vec![done(1, app, Kept, &[])]),
+        ] {
+            terms.insert(t.id, t);
+        }
+        let found = shares(&terms);
+        assert_eq!(
+            found[&1].0,
+            vec![shared("a.rs", &["t2"]), shared("b.rs", &["t2"])]
+        );
+        assert_eq!(
+            found[&1].1,
+            "claude-2 (t2) changed a.rs and 1 more of its files too"
+        );
+        assert_eq!(
+            found.len(),
+            1,
+            "claude-2's turn is open: it knows no files yet"
+        );
+    }
+
+    #[test]
+    fn turns_that_ran_at_the_same_time_share_their_files_until_someone_looks() {
+        use Review::*;
+        let app = "/code/app";
+        // Kept by Odnu, as when no review is coming: claude and claude-2 ran at the same
+        // time and both changed a.rs; codex changed it later, on its own.
+        let kept = |n: u32, ended: u64, by_odnu: bool, with: &[&str]| {
+            let mut tr = done(n, app, Kept, &[("a.rs", &[])]);
+            tr.ended_ms = Some(ended);
+            tr.auto_kept = by_odnu;
+            tr.overlaps = with.iter().map(|w| w.to_string()).collect();
+            tr
+        };
+        let mut terms = BTreeMap::new();
+        for (id, name, tr) in [
+            (1, "claude", kept(1, 5_000, true, &["t2 turn 1"])),
+            (2, "claude-2", kept(1, 6_000, true, &["t1 turn 1"])),
+            (3, "codex", kept(1, 9_000, true, &[])),
+        ] {
+            let mut t = agent(id, name, vec![tr]);
+            t.seen_ms = 1_000;
+            terms.insert(id, t);
+        }
+        let found = shares(&terms);
+        assert_eq!(found[&1].0, vec![shared("a.rs", &["t2"])]);
+        assert_eq!(found[&2].0, vec![shared("a.rs", &["t1"])]);
+        assert!(
+            !found.contains_key(&3),
+            "one after the other is working together"
+        );
+        // Looked at since: claude's is seen, claude-2's not yet.
+        terms.get_mut(&1).unwrap().seen_ms = 7_000;
+        let found = shares(&terms);
+        assert!(!found.contains_key(&1));
+        assert_eq!(found[&2].0, vec![shared("a.rs", &["t1"])]);
+        // Kept by a person, who has seen its diff.
+        terms.get_mut(&2).unwrap().turns[0].auto_kept = false;
+        assert!(shares(&terms).is_empty());
+        // Undone, a turn shares nothing, with anyone.
+        terms.get_mut(&2).unwrap().turns[0] = kept(1, 6_000, true, &["t1 turn 1"]);
+        terms.get_mut(&1).unwrap().seen_ms = 1_000;
+        terms.get_mut(&1).unwrap().turns[0].review = Undone;
+        assert!(shares(&terms).is_empty());
+    }
+
+    #[test]
+    fn sharing_more_needs_you_again_and_sharing_less_or_as_much_does_not() {
+        let mut t = agent(1, "claude", Vec::new());
+        t.seen_ms = 1_000;
+        let said = |s: &str| s.to_string();
+        let one = vec![shared("a.rs", &["t2"])];
+        assert!(take_share(
+            &mut t,
+            one.clone(),
+            said("t2 changed a.rs too"),
+            Some(2_000)
+        ));
+        let a = t.attention().unwrap();
+        assert_eq!(
+            (a.reason.as_str(), a.msg.as_deref()),
+            ("overlap", Some("t2 changed a.rs too"))
+        );
+        assert!(!take_share(
+            &mut t,
+            one.clone(),
+            said("t2 changed a.rs too"),
+            Some(3_000)
+        ));
+        // Looked at, it needs you no more; the files are still shared.
+        t.seen_ms = 4_000;
+        assert!(t.attention().is_none());
+        assert_eq!(t.info().shared, one);
+        // Another agent on that file: again.
+        let two = vec![shared("a.rs", &["t2", "t3"])];
+        assert!(take_share(
+            &mut t,
+            two.clone(),
+            said("t2 and t3"),
+            Some(5_000)
+        ));
+        assert_eq!(t.attention().unwrap().reason, "overlap");
+        t.seen_ms = 6_000;
+        // Less, or worked out again after a restart: nothing new to see.
+        assert!(take_share(&mut t, one.clone(), said("t2"), Some(7_000)));
+        assert!(t.attention().is_none());
+        assert!(take_share(&mut t, two, said("t2 and t3"), None));
+        assert!(t.attention().is_none());
+        assert!(take_share(&mut t, Vec::new(), String::new(), Some(8_000)));
+        assert!(t.info().shared.is_empty());
+    }
+
+    #[test]
+    fn a_worktree_is_ready_to_merge_once_its_kept_work_waits_for_nothing() {
+        use Review::*;
+        let wt = "/code/app.worktrees/claude";
+        let mut t = agent(1, "claude", Vec::new());
+        assert!(!t.info().to_merge, "no worktree");
+        t.worktree = Some(WorktreeInfo {
+            path: wt.into(),
+            branch: "odnu/claude".into(),
+            ..WorktreeInfo::default()
+        });
+        assert!(!t.info().to_merge, "nothing done in it yet");
+        t.turns.push(done(1, wt, Kept, &[("a.rs", &[])]));
+        assert!(t.info().to_merge);
+        // A turn open, or one waiting for review: not yet.
+        t.turns.push(Turn::new(2, 3_000, "more".into(), None));
+        t.open_turn = Some(1);
+        assert!(!t.info().to_merge);
+        t.open_turn = None;
+        t.turns[1] = done(2, wt, Unreviewed, &[("b.rs", &[])]);
+        assert!(!t.info().to_merge);
+        // Undone, the kept work before it is still to merge.
+        t.turns[1].review = Undone;
+        assert!(t.info().to_merge);
+        // Merged: nothing kept since. A turn that changed nothing changes that not.
+        t.worktree.as_mut().unwrap().merged_turn = 2;
+        t.turns.push(done(3, wt, Empty, &[]));
+        assert!(!t.info().to_merge);
+        t.turns.push(done(4, wt, Kept, &[("c.rs", &[])]));
+        assert!(t.info().to_merge);
+        // The reviewer's worktree holds copies of other agents' work: never its own.
+        t.reviewer = true;
+        assert!(!t.info().to_merge);
     }
 
     #[test]

@@ -1597,6 +1597,130 @@ fn the_board_groups_terminals_by_what_they_need_and_opens_them() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// A project's line says when two agents working at the same time in one checkout
+/// changed the same files, and each needs you until looked at. It says when a
+/// worktree's kept work is ready to merge, until it is merged. Turns are kept by Odnu
+/// here, as by default: nothing waits for review.
+#[test]
+fn the_project_line_says_when_two_agents_change_one_file_and_when_a_branch_is_ready_to_merge() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let repo = s.repo("app");
+    let cwd = repo.to_str().unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git").args(args).current_dir(&repo).status();
+        assert!(done.unwrap().success(), "git {args:?}");
+    };
+    git(&["config", "user.name", "Me"]);
+    git(&["config", "user.email", "me@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let get = |id: &str| -> Value { serde_json::from_str(&inner(&["get", id])).unwrap() };
+    let fast = first_field(&inner(&[
+        "run", "--bg", "--name", "fast", "--cwd", cwd, "--", "sh", FAKE,
+    ]));
+    let slow = s
+        .cmd()
+        .env("FAKE_AGENT_STEP", "1.2")
+        .args([
+            "--session",
+            "inner",
+            "run",
+            "--bg",
+            "--name",
+            "slow",
+            "--cwd",
+            cwd,
+        ])
+        .args(["--", "sh", FAKE])
+        .output()
+        .unwrap();
+    let slow = first_field(&String::from_utf8_lossy(&slow.stdout));
+    let board = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x120",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "board",
+    ]));
+    let line = |want: &str, what: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let text = s.ok(&["read", &board]);
+            let line = text.lines().find(|l| l.starts_with(" app  ")).unwrap_or("");
+            (line.trim() != want).then_some(text)
+        });
+    };
+    // Each appends to NOTES.fake.md and writes fake-out/1.txt, at the same time.
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &slow, "long refactor"]);
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &fast, "quick fix"]);
+    let both = |with: &str| json!([{"path": "NOTES.fake.md", "with": [with]}, {"path": "fake-out/1.txt", "with": [with]}]);
+    s.eventually("both share both files", Duration::from_secs(15), || {
+        let (a, b) = (get(&fast)["shared"].clone(), get(&slow)["shared"].clone());
+        (a != both(&slow) || b != both(&fast)).then(|| format!("{a} · {b}"))
+    });
+    let t = get(&fast);
+    assert_eq!(t["attention"]["reason"], "overlap", "{t}");
+    assert_eq!(
+        t["attention"]["msg"],
+        format!("slow ({slow}) changed NOTES.fake.md and 1 more of its files too")
+    );
+    line(
+        "app  needs you · 2 agents, 2 files",
+        "the line: two agents, two files",
+    );
+    // Looked at, one needs you no more and shares nothing it hasn't seen; the other
+    // still does, until it is looked at too.
+    inner(&["ack", &fast]);
+    let t = get(&fast);
+    assert!(t["shared"].is_null() && t["attention"].is_null(), "{t}");
+    assert_eq!(get(&slow)["attention"]["reason"], "overlap");
+    line(
+        "app  needs you · 2 agents, 2 files",
+        "the line, slow still unseen",
+    );
+    inner(&["ack", &slow]);
+    line("app  idle", "the line, both seen");
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "the two agents' work"]);
+    // An agent in a worktree of its own: what it did there is its own, and kept, it is
+    // ready to merge.
+    let tree = first_field(&inner(&[
+        "run",
+        "--bg",
+        "--name",
+        "tree",
+        "--cwd",
+        cwd,
+        "--worktree",
+        "--",
+        "sh",
+        FAKE,
+    ]));
+    std::thread::sleep(Duration::from_millis(400));
+    inner(&["send", &tree, "a branch of its own"]);
+    s.eventually("ready to merge", Duration::from_secs(10), || {
+        let t = get(&tree);
+        (t["to_merge"] != true).then(|| t.to_string())
+    });
+    assert!(get(&tree)["shared"].is_null(), "another checkout");
+    inner(&["ack", &tree]);
+    line("app  1 to merge", "the line: one to merge");
+    let merged = inner(&["merge", &tree]);
+    assert!(merged.contains("odnu/tree merged into"), "{merged}");
+    assert!(get(&tree)["to_merge"].is_null());
+    line("app  idle", "the line, merged");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn borders_move_by_keys_and_drags_and_the_panes_come_back_next_time() {
     let s = Server::start("");
