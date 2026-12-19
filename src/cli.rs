@@ -1306,6 +1306,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
                 Ok(0)
             }
+            ServerCmd::Autostart { off } => {
+                let said = match off {
+                    true => crate::autostart::off(&session)?,
+                    false => crate::autostart::on(&session)?,
+                };
+                for line in said {
+                    outln!("{line}");
+                }
+                Ok(0)
+            }
             ServerCmd::Stop { kill } => {
                 match Client::connect(&paths::socket_path(&session)).await {
                     Ok(client) => {

@@ -17,6 +17,7 @@ macro_rules! outln {
 }
 
 mod agentlog;
+mod autostart;
 mod cli;
 mod client;
 mod far;
@@ -443,6 +444,15 @@ pub enum ServerCmd {
         kill: bool,
     },
     Status,
+    /// Start the server whenever you log in (on WSL, when you log in to Windows), so
+    /// it's up after the machine restarts. Through a systemd user unit on Linux, a
+    /// LaunchAgent on macOS, and on WSL a Windows task, with WSL kept running when no
+    /// window is open.
+    Autostart {
+        /// Undo it.
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 fn main() {

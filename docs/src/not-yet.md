@@ -13,7 +13,9 @@
   Apple silicon runners; the Intel Mac build is built but not run, and nobody has
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which herdr goes by on Linux. Windows is not supported
-  natively; the Docker image runs it there.
+  natively; the Docker image runs it there. What `odnu server autostart` sets up is
+  tested without a real systemd, launchd or Windows: none of it has yet started a
+  server at a real login.
 - **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
   stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
   in a tmux window rather than a terminal app.

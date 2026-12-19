@@ -384,12 +384,12 @@ impl System {
 }
 
 /// Where WSL keeps the sockets its programs reach Windows through, one per session.
-const WSL_SOCKETS: &str = "/run/WSL";
+pub(crate) const WSL_SOCKETS: &str = "/run/WSL";
 
 /// The socket to reach Windows through, when the one `WSL_INTEROP` names is gone: it
 /// belongs to the session the server was started from, which ends with the terminal
 /// window it ran in, as tmux's does. Then the newest there is. None to keep it.
-fn interop(env: &[(String, String)], sockets: &Path) -> Option<String> {
+pub(crate) fn interop(env: &[(String, String)], sockets: &Path) -> Option<String> {
     if var(env, "WSL_INTEROP").is_some_and(|p| Path::new(p).exists()) {
         return None;
     }
@@ -404,7 +404,8 @@ fn interop(env: &[(String, String)], sockets: &Path) -> Option<String> {
 
 /// Windows' own PowerShell where WSL puts the C: drive, for when Windows' folders
 /// aren't on PATH. Windows PowerShell, not PowerShell 7: it has Windows' notifications.
-const WINDOWS_POWERSHELL: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+pub(crate) const WINDOWS_POWERSHELL: &str =
+    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 
 fn var<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env.iter()
@@ -447,7 +448,7 @@ pub fn find_desktop(
     }
 }
 
-fn runnable(p: &Path) -> bool {
+pub(crate) fn runnable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
@@ -474,7 +475,7 @@ fn escaped(text: &str) -> String {
 }
 
 /// A script as PowerShell's `-EncodedCommand` takes it: UTF-16LE, in base64.
-fn encoded(script: &str) -> String {
+pub(crate) fn encoded(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
