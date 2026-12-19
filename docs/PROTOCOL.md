@@ -63,7 +63,7 @@ should keep.
 | `terminal.history` | `id`, `lines?` (scrollback lines to include; default all, up to 5,000) | `id, rows, cols, lines[], alternate_screen`: the scrollback, oldest first, then every row of the screen, each drawn as it showed, colours included. Each line starts from no attributes, and the cursor has to be placed before each one. A program in the alternate screen has no scrollback here. Feature `history`. |
 | `terminal.send` | `id`, `text?`, `data?` (base64 bytes), `enter?`, `paste?` (`auto` · `always` · `never`) | `turn, at_ms` |
 | `terminal.keys` | `id`, `keys[]` (`enter esc tab backtab backspace space up down left right home end pageup pagedown delete ctrl-a…ctrl-z`) | `sent` |
-| `terminal.resize` | `id`, `rows`, `cols` | `rows, cols` |
+| `terminal.resize` | `id`, `rows`, `cols` | `rows, cols`. A new width lays the text out again at that width, the scrollback's too, as a terminal window does: a line the program wrote runs on to as many rows as it needs. What a program draws in the alternate screen is its own to draw again. Every viewer gets a `terminal.snapshot`. |
 | `terminal.attach` | `id`, `rows?`, `cols?` | `id, rows, cols, snapshot` (base64), then notifications |
 | `terminal.detach` | `id` | `detached` |
 | `terminal.snapshot` | `id` | `id, rows, cols, snapshot` |
@@ -477,7 +477,7 @@ writes `refs/odnu/ledger` and leaves the old ref as it was.
 
 | method | params |
 |---|---|
-| `terminal.output` | `id, data` (base64) |
+| `terminal.output` | `id, data` (base64): the program's output as the screen took it. An escape sequence or a character cut off at the end of one read comes with the next, so a `terminal.snapshot` never lands inside one. |
 | `terminal.snapshot` | `id, rows, cols, snapshot` (base64), after a resize or when a viewer fell behind |
 | `event` | `seq, type, changes[], terminal` |
 | `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |

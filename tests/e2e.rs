@@ -874,6 +874,63 @@ fn the_tui_draws_at_the_size_its_terminal_is_now() {
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// What a terminal printed while a phone had it at the phone's width reads whole once a
+/// wider screen has it: the server lays the text out again at each new width. Typing in
+/// a TUI takes the terminal back to that TUI's pane, whoever sized it last. Found on
+/// Dec 20, 2026: test output printed at a phone's 34 columns stayed 34 wide on the
+/// laptop, until a key typed there made the program draw again.
+#[test]
+fn text_printed_at_a_phones_width_reads_whole_wider_and_typing_takes_the_size_back() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let size = |id: &str| {
+        let t: Value = serde_json::from_str(&inner(&["get", id])).unwrap();
+        (t["rows"].as_u64().unwrap(), t["cols"].as_u64().unwrap())
+    };
+    let rows = |id: &str| -> Vec<String> {
+        inner(&["read", id])
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    };
+    let shell = first_field(&inner(&["run", "--bg", "--name", "shell", "--", "sh"]));
+    let tui = tui_on_inner(&s);
+    let sized = |want: (u64, u64), what: &str| {
+        s.eventually(what, Duration::from_secs(5), || {
+            let got = size(&shell);
+            (got != want).then(|| format!("{got:?}"))
+        });
+    };
+    sized((22, 69), "the shell at the size of the TUI's pane");
+    // A phone has it at 30 columns, and it prints a line twice that long.
+    let mut phone = Rpc::connect_to(&s.dir.join("inner.sock"));
+    phone.call(
+        "terminal.resize",
+        json!({"id": shell, "rows": 20, "cols": 30}),
+    );
+    let line = "abcdefghij".repeat(6);
+    inner(&["send", &shell, &format!("printf '%s\\n' {line}")]);
+    s.eventually("the line in two rows", Duration::from_secs(5), || {
+        let rows = rows(&shell);
+        (rows.iter().filter(|r| **r == line[..30]).count() != 2).then(|| rows.join("\n"))
+    });
+    // Back on the laptop, a key typed in the TUI: the shell takes the pane's size again,
+    // and the line is one row of it.
+    s.ok(&["send", &tui, "--no-enter", " "]);
+    sized((22, 69), "the pane's size again");
+    s.eventually("the line in one row", Duration::from_secs(5), || {
+        let rows = rows(&shell);
+        (!rows.contains(&line)).then(|| rows.join("\n"))
+    });
+    let text = s.ok(&["read", &tui]);
+    assert!(text.lines().any(|l| l.contains(&line)), "{text}");
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// A window too narrow to keep 69 columns for the panes beside the sidebar, such as a
 /// phone's, starts without it, and the pane takes the whole width. Ctrl-b s shows it
 /// there and hides it on a wide one, and that holds as the window changes size.
