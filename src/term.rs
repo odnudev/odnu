@@ -4,12 +4,14 @@
 
 use crate::status::{self, Parsed, Report};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::num::NonZeroU16;
 
 pub const SCROLLBACK: usize = 5000;
 
 /// A terminal's screen as one server leaves it for the next: its scrollback, a line
-/// each as `history` gives it, then the screen with its modes, as `snapshot` draws it.
+/// each as the program wrote it (the rows it ran on to joined, so they run on again),
+/// then the screen with its modes, as `snapshot` draws it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Carried {
     pub rows: u16,
@@ -81,6 +83,11 @@ impl Default for OscGuard {
 }
 
 impl OscGuard {
+    /// In an OSC past `MAX_OSC`, which the parser is to ignore when it ends.
+    pub fn cut(&self) -> bool {
+        self.at == OscAt::Cut
+    }
+
     /// Hand `bytes` on in order, leaving out whatever would take an OSC past
     /// `MAX_OSC`. `ignore` is true for the byte that ends such an OSC: the parser
     /// should end the sequence and not act on it.
@@ -253,11 +260,88 @@ impl vt100::Callbacks for Hooks {
     }
 }
 
+/// The longest end of a read held back for the next: an OSC at the limit, with room
+/// for how it starts and ends. Anything longer goes in as it comes.
+const HOLD: usize = MAX_OSC + 64;
+
+/// Where the escape sequence or UTF-8 character that `bytes` ends in the middle of
+/// begins, if it ends in the middle of one: what vte 0.15 would still be waiting to
+/// finish. Any ESC begins a sequence, whatever came before it, so only the last one
+/// counts; and vte reads characters only outside sequences.
+fn unfinished(bytes: &[u8]) -> Option<usize> {
+    if let Some(at) = bytes.iter().rposition(|&b| b == 0x1b)
+        && !ends(&bytes[at + 1..])
+    {
+        return Some(at);
+    }
+    // A character's first byte, then fewer of the bytes that go on from it than it needs.
+    let n = bytes.len();
+    for back in 1..=n.min(3) {
+        let b = bytes[n - back];
+        if b & 0xc0 == 0x80 {
+            continue;
+        }
+        let needs = match b {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 0,
+        };
+        return (needs > back).then_some(n - back);
+    }
+    None
+}
+
+/// Whether vte 0.15 is back in its ground state once ESC and then `rest` have gone in,
+/// `rest` holding no ESC: the sequence ESC began has ended.
+fn ends(rest: &[u8]) -> bool {
+    enum At {
+        Esc,
+        Intermediate,
+        Csi,
+        Osc,
+        DcsHead,
+        DcsBody,
+        String,
+    }
+    let mut at = At::Esc;
+    for &b in rest {
+        // CAN and SUB end whatever is going on.
+        if b == 0x18 || b == 0x1a {
+            return true;
+        }
+        at = match at {
+            At::Esc => match b {
+                0x20..=0x2f => At::Intermediate,
+                b'[' => At::Csi,
+                b']' => At::Osc,
+                b'P' => At::DcsHead,
+                b'X' | b'^' | b'_' => At::String,
+                0x30..=0x7e => return true,
+                // Controls run without ending it; DEL and the rest go unseen.
+                _ => At::Esc,
+            },
+            At::Intermediate if (0x30..=0x7e).contains(&b) => return true,
+            At::Csi if (0x40..=0x7e).contains(&b) => return true,
+            At::Osc if b == 0x07 => return true,
+            At::DcsHead if (0x40..=0x7e).contains(&b) => At::DcsBody,
+            At::DcsBody if b == 0x9c => return true,
+            other => other,
+        };
+    }
+    false
+}
+
 pub struct Emulator {
     parser: vt100::Parser<Hooks>,
     osc: OscGuard,
-    /// The previous chunk ended in ESC, for spotting RIS across reads.
-    pending_esc: bool,
+    /// The end of the last read when it began an escape sequence or a character that
+    /// the next read finishes. It waits for the rest, so between reads the screen is
+    /// never in the middle of one: what is drawn then (a new size, a snapshot) can't
+    /// land inside it.
+    held: Vec<u8>,
+    /// What the last `feed` put on the screen, for those who draw it to follow.
+    fed: Vec<u8>,
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -274,25 +358,25 @@ impl Emulator {
                 Hooks::default(),
             ),
             osc: OscGuard::default(),
-            pending_esc: false,
+            held: Vec::new(),
+            fed: Vec::new(),
         }
     }
 
-    /// Feed program output; returns what it asked for, in order.
+    /// Feed program output; returns what it asked for, in order. An escape sequence or
+    /// a character cut off at the end waits for the next read to finish it.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        let mut start = 0;
-        let mut i = 0;
-        // Split at every RIS so the reset lands in order with other effects.
-        if self.pending_esc && bytes.first() == Some(&b'c') {
-            self.process(&bytes[..1], &mut effects);
-            effects.push(Effect::Reset);
-            start = 1;
-            i = 1;
+        let mut all = std::mem::take(&mut self.held);
+        all.extend_from_slice(bytes);
+        if let Some(at) = unfinished(&all).filter(|at| all.len() - at <= HOLD) {
+            self.held = all.split_off(at);
         }
-        while i + 1 < bytes.len() {
-            if bytes[i] == 0x1b && bytes[i + 1] == b'c' {
-                self.process(&bytes[start..i + 2], &mut effects);
+        let mut effects = Vec::new();
+        let (mut start, mut i) = (0, 0);
+        // Split at every RIS so the reset lands in order with other effects.
+        while i + 1 < all.len() {
+            if all[i] == 0x1b && all[i + 1] == b'c' {
+                self.process(&all[start..i + 2], &mut effects);
                 effects.push(Effect::Reset);
                 start = i + 2;
                 i += 2;
@@ -300,9 +384,15 @@ impl Emulator {
                 i += 1;
             }
         }
-        self.process(&bytes[start..], &mut effects);
-        self.pending_esc = bytes.last() == Some(&0x1b);
+        self.process(&all[start..], &mut effects);
+        self.fed = all;
         effects
+    }
+
+    /// What the last `feed` put on the screen: what came in, after what the read before
+    /// held back for it, and without what it holds back for the next.
+    pub fn fed(&self) -> &[u8] {
+        &self.fed
     }
 
     fn process(&mut self, bytes: &[u8], effects: &mut Vec<Effect>) {
@@ -323,8 +413,86 @@ impl Emulator {
         (r.get(), c.get())
     }
 
+    /// A new width lays the normal screen's text out again, its scrollback's too: each
+    /// line the program wrote runs from one row on to the next at the new width, as it
+    /// does in a terminal window made wider or narrower. What the alternate screen shows
+    /// is its program's to draw again; the screen behind it is laid out all the same.
     pub fn resize(&mut self, rows: u16, cols: u16) {
+        if cols.max(1) == self.size().1 {
+            self.parser.set_size(nz(rows), nz(cols));
+        } else {
+            self.rewrap(rows.max(1), cols.max(1));
+        }
+    }
+
+    /// The text of the normal screen, drawn again at a new size: read off the screen,
+    /// cleared with its scrollback, then written back at the new width, the cursor and
+    /// the saved cursor on the characters they were on. Done by writing to the screen,
+    /// so the parser keeps the rest of its state (modes, the alternate screen); the
+    /// screen is never in the middle of a sequence then, as `feed` holds one back.
+    fn rewrap(&mut self, rows: u16, cols: u16) {
+        let alternate = self.parser.screen().alternate_screen();
+        let attrs = self.parser.screen().attributes_formatted();
+        // What is written here may end an OSC the program left open: the end the program
+        // writes next would end it anyway, but one cut short at `MAX_OSC` is ignored.
+        self.parser.callbacks_mut().ignore_osc = self.osc.cut();
+        if alternate {
+            self.parser.process(b"\x1b[?47l");
+        }
+        let cursor = self.parser.screen().cursor_position();
+        // The saved cursor and its attributes, read the only way vt100 has: by restoring.
+        self.parser.process(b"\x1b8");
+        let saved = self.parser.screen().cursor_position();
+        let saved_attrs = self.parser.screen().attributes_formatted();
+        let text = Relaid::read(self.parser.screen_mut(), cols, cursor, saved);
         self.parser.set_size(nz(rows), nz(cols));
+        let lo = text.rows.saturating_sub(rows as usize);
+        // A screen that showed something down to its bottom row still does; on one that
+        // didn't, the text stays where it began, unless that leaves the cursor or what
+        // follows it below the bottom.
+        let top = if text.full {
+            lo
+        } else {
+            text.top.clamp(lo, text.cursor.0.max(lo))
+        };
+        let row = |r: usize| r.saturating_sub(top).min(rows as usize - 1) + 1;
+        let mut out = String::from("\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+        out.push_str(&text.draw);
+        if top > lo {
+            let _ = write!(out, "\x1b[{rows};1H{}", "\n".repeat(top - lo));
+        }
+        let _ = write!(
+            out,
+            "\x1b[{};{}H{saved_attrs}\x1b7",
+            row(text.saved.0),
+            text.saved.1.min(cols - 1) + 1
+        );
+        match &text.again {
+            // A cursor at the end of a full row waits there to wrap: writing what it
+            // follows again puts it back in that state.
+            Some((last, width)) if text.cursor.1 >= cols => {
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H{last}",
+                    row(text.cursor.0),
+                    cols - width + 1
+                );
+            }
+            _ => {
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H",
+                    row(text.cursor.0),
+                    text.cursor.1.min(cols - 1) + 1
+                );
+            }
+        }
+        out.push_str(&attrs);
+        if alternate {
+            out.push_str("\x1b[?47h");
+        }
+        self.parser.process(out.as_bytes());
+        self.parser.callbacks_mut().ignore_osc = false;
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -344,8 +512,12 @@ impl Emulator {
     /// The screen, its scrollback and its modes, to carry to the next server.
     pub fn carry(&mut self) -> Carried {
         let (rows, cols) = self.size();
-        let mut scrollback = self.history(SCROLLBACK);
-        scrollback.truncate(scrollback.len().saturating_sub(rows as usize));
+        let mut scrollback = Vec::new();
+        read_lines(self.parser.screen_mut(), false, |line, _| {
+            let mut drawn = String::new();
+            line.draw(line.shown(), &mut drawn);
+            scrollback.push(drawn);
+        });
         Carried {
             rows,
             cols,
@@ -355,24 +527,26 @@ impl Emulator {
         }
     }
 
-    /// An emulator showing what `carry` took. Scrollback lines go in through a screen
-    /// one row tall, so each scrolls off on its own and none comes in blank. Growing a
-    /// screen pulls rows back out of the scrollback, so blank rows go in last, for the
-    /// growth to take; then the screen is drawn, with its modes.
+    /// An emulator showing what `carry` took. The scrollback's lines go in at the full
+    /// size, so a line longer than a row runs on to the next as it did, then up into the
+    /// scrollback, every row they took; then the screen is drawn, with its modes.
     pub fn restored(c: &Carried) -> Emulator {
-        let mut e = Emulator::new(1, c.cols);
-        let mut bytes = Vec::new();
-        for line in &c.scrollback {
-            bytes.extend_from_slice(b"\r\x1b[0m");
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.extend_from_slice(b"\x1b[0m\n");
+        let mut e = Emulator::new(c.rows, c.cols);
+        if !c.scrollback.is_empty() {
+            let mut bytes = Vec::new();
+            for (i, line) in c.scrollback.iter().enumerate() {
+                if i > 0 {
+                    bytes.extend_from_slice(b"\r\n");
+                }
+                bytes.extend_from_slice(b"\x1b[0m");
+                bytes.extend_from_slice(line.as_bytes());
+            }
+            bytes.extend_from_slice(b"\x1b[0m");
+            e.parser.process(&bytes);
+            let took = e.parser.screen().cursor_position().0 as usize + 1;
+            let up = format!("\x1b[{};1H{}", c.rows.max(1), "\n".repeat(took));
+            e.parser.process(up.as_bytes());
         }
-        bytes.extend(std::iter::repeat_n(
-            b'\n',
-            c.rows.saturating_sub(1) as usize,
-        ));
-        e.parser.process(&bytes);
-        e.resize(c.rows, c.cols);
         let mut screen = Vec::new();
         if c.alternate {
             screen.extend_from_slice(b"\x1b[?1049h");
@@ -426,6 +600,353 @@ impl Emulator {
             .map(|l| l.trim_end())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+/// How a cell looks: its colours and attributes, all that vt100 keeps of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Look {
+    fg: vt100::Color,
+    bg: vt100::Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl Look {
+    fn of(cell: &vt100::Cell) -> Look {
+        Look {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        }
+    }
+
+    /// The SGR that sets this look, whatever was set before.
+    fn write(&self, out: &mut String) {
+        out.push_str("\x1b[0");
+        for (on, code) in [
+            (self.bold, ";1"),
+            (self.dim, ";2"),
+            (self.italic, ";3"),
+            (self.underline, ";4"),
+            (self.inverse, ";7"),
+        ] {
+            if on {
+                out.push_str(code);
+            }
+        }
+        for (color, kind) in [(self.fg, 38), (self.bg, 48)] {
+            let _ = match color {
+                vt100::Color::Default => Ok(()),
+                vt100::Color::Idx(i) => write!(out, ";{kind};5;{i}"),
+                vt100::Color::Rgb(r, g, b) => write!(out, ";{kind};2;{r};{g};{b}"),
+            };
+        }
+        out.push('m');
+    }
+}
+
+/// A character of a line: where its text is in the line's, how it looks, and whether
+/// it is two columns wide.
+#[derive(Clone, Copy)]
+struct Glyph {
+    from: usize,
+    to: usize,
+    look: Look,
+    wide: bool,
+}
+
+impl Glyph {
+    fn cols(&self) -> usize {
+        if self.wide { 2 } else { 1 }
+    }
+}
+
+/// A line as the program wrote it: a row, and the rows it ran on to, joined.
+#[derive(Default)]
+struct Line {
+    text: String,
+    glyphs: Vec<Glyph>,
+}
+
+impl Line {
+    /// A glyph's text; a space for an empty cell.
+    fn of(&self, g: &Glyph) -> &str {
+        match &self.text[g.from..g.to] {
+            "" => " ",
+            s => s,
+        }
+    }
+
+    /// Whether a glyph shows nothing: no character or a space, with no colour behind
+    /// it and no line under it.
+    fn blank(&self, g: &Glyph) -> bool {
+        let s = &self.text[g.from..g.to];
+        (s.is_empty() || s == " ")
+            && g.look.bg == vt100::Color::Default
+            && !g.look.inverse
+            && !(g.look.underline && !s.is_empty())
+    }
+
+    /// Its columns up to the end of the last glyph that shows something.
+    fn shown(&self) -> usize {
+        let (mut col, mut shown) = (0, 0);
+        for g in &self.glyphs {
+            col += g.cols();
+            if !self.blank(g) {
+                shown = col;
+            }
+        }
+        shown
+    }
+
+    /// The escape codes and text that draw its first `cols` columns, starting from no
+    /// attributes and going back to none.
+    fn draw(&self, cols: usize, out: &mut String) {
+        let mut look = Look::default();
+        let mut col = 0;
+        for g in &self.glyphs {
+            if col >= cols {
+                break;
+            }
+            if g.look != look {
+                g.look.write(out);
+                look = g.look;
+            }
+            out.push_str(self.of(g));
+            col += g.cols();
+        }
+        if look != Look::default() {
+            out.push_str("\x1b[0m");
+        }
+    }
+}
+
+/// Reads a screen's rows into the lines the program wrote.
+struct Reader<F> {
+    line: Line,
+    /// The screen rows in the line so far, each with the column of the line it starts at.
+    marks: Vec<(u16, usize)>,
+    cols: usize,
+    each: F,
+}
+
+impl<F: FnMut(&Line, &[(u16, usize)])> Reader<F> {
+    /// Adds a row to the line, the screen row `mark` if it is one; ends the line unless
+    /// the row runs on to the next.
+    fn row(&mut self, screen: &vt100::Screen, row: u16, mark: Option<u16>) {
+        if let Some(r) = mark {
+            self.marks.push((r, self.cols));
+        }
+        for col in 0..screen.size().1.get() {
+            let at = self.line.text.len();
+            let glyph = match screen.cell(row, col) {
+                Some(cell) if cell.is_wide_continuation() => continue,
+                Some(cell) => {
+                    self.line.text.push_str(cell.contents());
+                    Glyph {
+                        from: at,
+                        to: self.line.text.len(),
+                        look: Look::of(cell),
+                        wide: cell.is_wide(),
+                    }
+                }
+                None => Glyph {
+                    from: at,
+                    to: at,
+                    look: Look::default(),
+                    wide: false,
+                },
+            };
+            self.cols += glyph.cols();
+            self.line.glyphs.push(glyph);
+        }
+        if !screen.row_wrapped(row) {
+            self.end();
+        }
+    }
+
+    fn end(&mut self) {
+        (self.each)(&self.line, &self.marks);
+        self.line.text.clear();
+        self.line.glyphs.clear();
+        self.marks.clear();
+        self.cols = 0;
+    }
+}
+
+/// The lines of a screen's text, its scrollback's first, then its own rows' if
+/// `rows_too`: each goes to `each`, with the screen rows in it.
+fn read_lines(
+    screen: &mut vt100::Screen,
+    rows_too: bool,
+    each: impl FnMut(&Line, &[(u16, usize)]),
+) {
+    let rows = screen.size().0.get();
+    let mut r = Reader {
+        line: Line::default(),
+        marks: Vec::new(),
+        cols: 0,
+        each,
+    };
+    let mut offset = screen.scrollback_len();
+    while offset > 0 {
+        screen.set_scrollback(offset);
+        let take = offset.min(rows as usize) as u16;
+        for row in 0..take {
+            r.row(screen, row, None);
+        }
+        offset -= take as usize;
+    }
+    screen.set_scrollback(0);
+    if rows_too {
+        for row in 0..rows {
+            r.row(screen, row, Some(row));
+        }
+    }
+    if !r.line.glyphs.is_empty() {
+        r.end();
+    }
+}
+
+/// The normal screen's text, its scrollback first, laid out again at another width.
+struct Relaid {
+    /// What draws it on a cleared screen from the top left: each line the program
+    /// wrote, and CR LF before the next. Lines below the last one that shows something
+    /// or holds the cursor are left out.
+    draw: String,
+    /// The rows it takes.
+    rows: usize,
+    /// Where the cursor is in it, row and column. At the width it waits at the end of
+    /// a full row, for the next character to wrap.
+    cursor: (usize, u16),
+    /// When the cursor waits so: what it follows, to write again, and its width.
+    again: Option<(String, u16)>,
+    saved: (usize, u16),
+    /// The row that the screen's top row now starts in.
+    top: usize,
+    /// The screen showed something on its bottom row, or had the cursor there.
+    full: bool,
+}
+
+impl Relaid {
+    /// The text of `screen`, laid out `cols` wide, with where its `cursor` and `saved`
+    /// cursor go.
+    fn read(
+        screen: &mut vt100::Screen,
+        cols: u16,
+        cursor: (u16, u16),
+        saved: (u16, u16),
+    ) -> Relaid {
+        let bottom = screen.size().0.get() - 1;
+        let width = cols as usize;
+        let mut out = Relaid {
+            draw: String::new(),
+            rows: 0,
+            cursor: (0, 0),
+            again: None,
+            saved: (0, 0),
+            top: 0,
+            full: false,
+        };
+        // The end of the draw, and the rows to it, after the last line that counts.
+        let mut end = (0, 0);
+        let mut shown_row = 0;
+        let mut first = true;
+        read_lines(screen, true, |line, marks| {
+            let at = |p: (u16, u16)| {
+                marks
+                    .iter()
+                    .find(|(r, _)| *r == p.0)
+                    .map(|(_, c)| c + p.1 as usize)
+            };
+            let (on_cursor, on_saved, on_top) = (at(cursor), at(saved), at((0, 0)));
+            let shown = line.shown();
+            if let Some((r, _)) = marks.iter().rev().find(|(_, c)| *c < shown) {
+                shown_row = shown_row.max(*r);
+            }
+            // A line's blanks after what it shows are left out, unless a cursor is past them.
+            let keep = shown.max(on_cursor.unwrap_or(0)).max(on_saved.unwrap_or(0));
+            if !first {
+                out.draw.push_str("\r\n");
+            }
+            first = false;
+            let base = out.rows;
+            let (mut row, mut col, mut from) = (0, 0, 0);
+            let mut look = Look::default();
+            let mut last = None;
+            for g in &line.glyphs {
+                if from >= keep {
+                    break;
+                }
+                let w = g.cols();
+                // vt100 leaves out a character wider than the screen.
+                if w > width {
+                    from += w;
+                    continue;
+                }
+                if col + w > width {
+                    row += 1;
+                    col = 0;
+                }
+                let here = (base + row, col as u16);
+                let on = |k: Option<usize>| k.is_some_and(|k| (from..from + w).contains(&k));
+                if on(on_cursor) {
+                    out.cursor = here;
+                }
+                if on(on_saved) {
+                    out.saved = here;
+                }
+                if on(on_top) {
+                    out.top = here.0;
+                }
+                if g.look != look {
+                    g.look.write(&mut out.draw);
+                    look = g.look;
+                }
+                out.draw.push_str(line.of(g));
+                col += w;
+                from += w;
+                last = Some(g);
+            }
+            let here = (base + row, col as u16);
+            let past = |k: Option<usize>| k.is_some_and(|k| k >= from);
+            if past(on_cursor) {
+                out.cursor = here;
+                if col == width
+                    && let Some(g) = last
+                {
+                    let mut again = String::new();
+                    g.look.write(&mut again);
+                    again.push_str(line.of(g));
+                    out.again = Some((again, g.cols() as u16));
+                }
+            }
+            if past(on_saved) {
+                out.saved = here;
+            }
+            if past(on_top) {
+                out.top = here.0;
+            }
+            if look != Look::default() {
+                out.draw.push_str("\x1b[0m");
+            }
+            out.rows += row + 1;
+            if shown > 0 || on_cursor.is_some() {
+                end = (out.draw.len(), out.rows);
+            }
+        });
+        out.draw.truncate(end.0);
+        out.rows = end.1;
+        out.full = shown_row.max(cursor.0) == bottom;
+        out
     }
 }
 
@@ -871,5 +1392,291 @@ mod tests {
         });
         assert_eq!(passed, 2 + MAX_OSC + 1);
         assert_eq!(ignored, vec![true]);
+    }
+
+    /// The screen's rows as they show, each without the blanks at its end.
+    fn shown(e: &Emulator) -> Vec<String> {
+        let cols = e.size().1;
+        e.screen()
+            .rows(0, cols)
+            .map(|r| r.trim_end().to_string())
+            .collect()
+    }
+
+    /// What the screen holds, its scrollback first, a row a line.
+    fn all_rows(e: &mut Emulator) -> Vec<String> {
+        e.text(SCROLLBACK).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_line_written_narrow_reads_whole_on_a_wider_screen_and_wraps_again_on_a_narrow_one() {
+        let long = "abcdefghij".repeat(7) + "abcdef";
+        let mut e = Emulator::new(6, 30);
+        e.feed(format!("{long}\r\n$ ").as_bytes());
+        let narrow = [&long[..30], &long[30..60], &long[60..], "$"];
+        assert_eq!(shown(&e)[..4], narrow);
+        e.resize(6, 100);
+        assert_eq!(shown(&e)[..3], [long.as_str(), "$", ""]);
+        assert_eq!(e.screen().cursor_position(), (1, 2));
+        e.resize(6, 30);
+        assert_eq!(
+            shown(&e)[..5],
+            [&long[..30], &long[30..60], &long[60..], "$", ""]
+        );
+        assert_eq!(e.screen().cursor_position(), (3, 2));
+        // What the program writes next goes where it would have.
+        e.feed(b"ls");
+        assert_eq!(shown(&e)[3], "$ ls");
+    }
+
+    #[test]
+    fn lines_the_program_ended_stay_apart_even_one_as_wide_as_the_screen() {
+        let mut e = Emulator::new(5, 20);
+        let full = "a".repeat(20);
+        e.feed(format!("{full}\r\nbbb\r\nccc").as_bytes());
+        e.resize(5, 40);
+        assert_eq!(shown(&e)[..4], [full.as_str(), "bbb", "ccc", ""]);
+        e.resize(5, 10);
+        assert_eq!(
+            shown(&e)[..5],
+            [
+                "a".repeat(10),
+                "a".repeat(10),
+                "bbb".into(),
+                "ccc".into(),
+                String::new()
+            ]
+        );
+    }
+
+    #[test]
+    fn colours_and_wide_characters_go_with_the_text() {
+        let mut e = Emulator::new(5, 10);
+        // Red to the end of the first row, where the wide 漢 just fits; green 字 wraps.
+        e.feed("\x1b[31mabcdefgh\x1b[42m漢\x1b[0;1m字\x1b[0m".as_bytes());
+        assert_eq!(shown(&e)[..2], ["abcdefgh漢", "字"]);
+        e.resize(5, 20);
+        assert_eq!(shown(&e)[..2], ["abcdefgh漢字", ""]);
+        let s = e.screen();
+        assert_eq!(s.cell(0, 7).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(s.cell(0, 8).unwrap().bgcolor(), vt100::Color::Idx(2));
+        assert!(s.cell(0, 8).unwrap().is_wide());
+        assert!(s.cell(0, 10).unwrap().bold());
+        assert_eq!(s.cell(0, 10).unwrap().fgcolor(), vt100::Color::Default);
+        // Nine wide, 漢 has one column left on the first row: it goes to the second.
+        e.resize(5, 9);
+        assert_eq!(shown(&e)[..2], ["abcdefgh", "漢字"]);
+        assert_eq!(
+            e.screen().cell(1, 0).unwrap().bgcolor(),
+            vt100::Color::Idx(2)
+        );
+        // Colours of every kind, the cursor's own included.
+        let mut e = Emulator::new(3, 10);
+        e.feed(b"\x1b[38;2;1;2;3;48;5;200;3;4;7mxyz\x1b[0m \x1b[2;38;5;9mrest");
+        e.resize(3, 4);
+        e.feed(b"!");
+        let s = e.screen();
+        let x = s.cell(0, 0).unwrap();
+        assert_eq!(x.fgcolor(), vt100::Color::Rgb(1, 2, 3));
+        assert_eq!(x.bgcolor(), vt100::Color::Idx(200));
+        assert!(x.italic() && x.underline() && x.inverse());
+        let bang = s.cell(2, 0).unwrap();
+        assert_eq!(
+            (bang.contents(), bang.fgcolor(), bang.dim()),
+            ("!", vt100::Color::Idx(9), true)
+        );
+    }
+
+    #[test]
+    fn the_scrollback_is_laid_out_again_too() {
+        let mut e = Emulator::new(3, 10);
+        let lines: Vec<String> = (0..6).map(|i| format!("{i}{}", "x".repeat(14))).collect();
+        for l in &lines {
+            e.feed(format!("{l}\r\n").as_bytes());
+        }
+        e.resize(3, 20);
+        assert_eq!(all_rows(&mut e), lines);
+        assert_eq!(
+            e.history(SCROLLBACK).len(),
+            4 + 3,
+            "a row a line, then the empty one"
+        );
+        e.resize(3, 8);
+        let halves: Vec<String> = lines
+            .iter()
+            .flat_map(|l| [l[..8].to_string(), l[8..].to_string()])
+            .collect();
+        assert_eq!(all_rows(&mut e), halves);
+        e.resize(3, 15);
+        assert_eq!(all_rows(&mut e), lines, "and back, whole");
+    }
+
+    #[test]
+    fn a_screen_full_to_the_bottom_keeps_its_last_row_there() {
+        let mut e = Emulator::new(4, 10);
+        let lines: Vec<String> = (0..5).map(|i| format!("{i}{}", "y".repeat(14))).collect();
+        for l in &lines {
+            e.feed(format!("{l}\r\n").as_bytes());
+        }
+        e.feed(b"$ ");
+        // Each line was two rows; one each, the screen shows more of them.
+        e.resize(4, 20);
+        assert_eq!(shown(&e), [&lines[2], &lines[3], &lines[4], "$"]);
+        assert_eq!(e.screen().cursor_position(), (3, 2));
+        e.resize(4, 10);
+        assert_eq!(
+            shown(&e),
+            [&lines[3][10..], &lines[4][..10], &lines[4][10..], "$"]
+        );
+        assert_eq!(e.screen().cursor_position(), (3, 2));
+    }
+
+    #[test]
+    fn a_cleared_screen_keeps_its_prompt_at_the_top_and_what_went_before_above_it() {
+        let mut e = Emulator::new(5, 10);
+        for i in 0..8 {
+            e.feed(format!("old {i}\r\n").as_bytes());
+        }
+        let line = "0123456789abcde";
+        e.feed(format!("\x1b[H\x1b[2J{line}\r\n$ ").as_bytes());
+        e.resize(5, 20);
+        assert_eq!(shown(&e), [line, "$", "", "", ""]);
+        assert_eq!(e.screen().cursor_position(), (1, 2));
+        e.resize(5, 6);
+        assert_eq!(shown(&e), ["012345", "6789ab", "cde", "$", ""]);
+        assert_eq!(e.screen().cursor_position(), (3, 2));
+        e.resize(5, 10);
+        assert_eq!(shown(&e), ["0123456789", "abcde", "$", "", ""]);
+        assert_eq!(
+            all_rows(&mut e),
+            [
+                "old 0",
+                "old 1",
+                "old 2",
+                "old 3",
+                "0123456789",
+                "abcde",
+                "$"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cursor_stays_on_the_character_it_was_on() {
+        let mut e = Emulator::new(5, 10);
+        // A command being edited: the cursor back on its f.
+        e.feed(b"$ echo abcdefghijkl\x1b[2;3H");
+        assert_eq!(e.screen().cell(1, 2).unwrap().contents(), "f");
+        e.resize(5, 30);
+        assert_eq!(e.screen().cursor_position(), (0, 12));
+        e.resize(5, 7);
+        assert_eq!(e.screen().cursor_position(), (1, 5));
+        assert_eq!(e.screen().cell(1, 5).unwrap().contents(), "f");
+        // At the end of a full row, it waits to wrap with the next character.
+        let mut e = Emulator::new(5, 10);
+        e.feed(b"abcdefghij");
+        e.resize(5, 5);
+        e.feed(b"X");
+        assert_eq!(shown(&e)[..3], ["abcde", "fghij", "X"]);
+        e.resize(5, 20);
+        assert_eq!(shown(&e)[..2], ["abcdefghijX", ""]);
+        // Past what a row shows, it stays where it was on it.
+        let mut e = Emulator::new(5, 10);
+        e.feed(b"ab\x1b[1;8H");
+        e.resize(5, 4);
+        assert_eq!(e.screen().cursor_position(), (1, 3));
+        e.feed(b"Z");
+        assert_eq!(e.screen().cell(1, 3).unwrap().contents(), "Z");
+    }
+
+    #[test]
+    fn the_screen_behind_a_full_screen_program_is_laid_out_again_for_when_it_ends() {
+        let mut e = Emulator::new(5, 10);
+        e.feed(b"0123456789abcde\r\n$ \x1b[?1049h\x1b[Hediting");
+        e.resize(5, 20);
+        assert!(e.screen().alternate_screen());
+        assert_eq!(shown(&e)[0], "editing");
+        e.feed(b"\x1b[?1049l");
+        assert_eq!(shown(&e)[..3], ["0123456789abcde", "$", ""]);
+        assert_eq!(e.screen().cursor_position(), (1, 2));
+    }
+
+    #[test]
+    fn a_saved_cursor_and_the_attributes_being_drawn_with_are_kept() {
+        let mut e = Emulator::new(5, 10);
+        e.feed(b"0123456789abc\x1b[2;2H\x1b[4m\x1b7\x1b[1;1H\x1b[0;35m");
+        e.resize(5, 20);
+        e.feed(b"P\x1b8Q");
+        let s = e.screen();
+        assert_eq!(s.cell(0, 0).unwrap().contents(), "P");
+        assert_eq!(s.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(5));
+        // Saved on the b, the second row's second column; now the first row's twelfth.
+        assert_eq!(s.cell(0, 11).unwrap().contents(), "Q");
+        assert!(s.cell(0, 11).unwrap().underline());
+    }
+
+    #[test]
+    fn a_read_cut_off_in_a_sequence_or_a_character_waits_for_the_rest() {
+        for (bytes, at) in [
+            (&b"abc"[..], None),
+            (b"abc\x1b", Some(3)),
+            (b"\x1b[31", Some(0)),
+            (b"x\x1b[31m", None),
+            (b"\x1b[1;2\x18", None),
+            (b"\x1b(", Some(0)),
+            (b"\x1b(B", None),
+            (b"\x1b]0;title", Some(0)),
+            (b"\x1b]0;title\x07", None),
+            (b"\x1b]0;t\x1b\\", None),
+            (b"\x1b]0;t\x1b", Some(5)),
+            (b"\x1bP1$r", Some(0)),
+            (b"\x1bP1$rx\x9c", None),
+            (b"\x1b_apc\x07", Some(0)),
+            (b"x\xc3", Some(1)),
+            (b"x\xc3\xa9", None),
+            (b"\xe2\x94", Some(0)),
+            (b"\xe2\x94\x80", None),
+            (b"\xf0\x9f\x98", Some(0)),
+            (b"\xf0\x9f\x98\x80", None),
+            (b"\x1b[31m\xc3", Some(5)),
+        ] {
+            assert_eq!(unfinished(bytes), at, "{bytes:?}");
+        }
+        // Read in pieces with the screen made wider and narrower between them, the text
+        // and its colour come out as they went in, and what is passed on is whole.
+        let mut e = Emulator::new(5, 20);
+        let mut passed = Vec::new();
+        for (piece, cols) in [
+            (&b"one \x1b[3"[..], 30),
+            (b"1mred\x1b[0m \xc3", 25),
+            (b"\xa9t\xc3", 20),
+            (b"\xa9", 20),
+        ] {
+            e.feed(piece);
+            passed.extend_from_slice(e.fed());
+            e.resize(5, cols);
+        }
+        assert_eq!(shown(&e)[0], "one red été");
+        assert_eq!(
+            e.screen().cell(0, 4).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
+        assert_eq!(passed, "one \x1b[31mred\x1b[0m été".as_bytes());
+    }
+
+    #[test]
+    fn a_carried_screen_keeps_the_lines_that_ran_on_so_they_lay_out_again() {
+        let mut e = Emulator::new(3, 10);
+        let lines: Vec<String> = (0..4).map(|i| format!("{i}{}", "z".repeat(14))).collect();
+        for l in &lines {
+            e.feed(format!("{l}\r\n").as_bytes());
+        }
+        e.feed(b"$ ");
+        let mut back = Emulator::restored(&e.carry());
+        assert_eq!(all_rows(&mut back), all_rows(&mut e));
+        back.resize(3, 20);
+        let mut want = lines.clone();
+        want.push("$".into());
+        assert_eq!(all_rows(&mut back), want);
     }
 }

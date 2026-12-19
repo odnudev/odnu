@@ -1483,7 +1483,11 @@ impl Core {
         let effects = t.emu.feed(data);
         t.last_output_ms = now;
         t.unsaved = true;
-        let _ = t.output.send(Out::Data(Arc::from(data)));
+        // What the screen took, which a sequence cut off at the end of the read waits
+        // out: so a snapshot sent between reads is followed by what comes after it.
+        if !t.emu.fed().is_empty() {
+            let _ = t.output.send(Out::Data(Arc::from(t.emu.fed())));
+        }
         let mut changes: Vec<&str> = Vec::new();
         if !t.active {
             t.active = true;
@@ -1680,7 +1684,7 @@ fn respawn(shared: &Shared, id: u64, epoch: u64) {
     t.restarts += 1;
     let marker = format!("\r\n\x1b[2m── restarted ({}) ──\x1b[0m\r\n", t.restarts);
     t.emu.feed(marker.as_bytes());
-    let _ = t.output.send(Out::Data(Arc::from(marker.as_bytes())));
+    let _ = t.output.send(Out::Data(Arc::from(t.emu.fed())));
     let turn = t.status.turn;
     t.status = Table::default();
     t.status.turn = turn;

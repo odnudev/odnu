@@ -187,6 +187,19 @@ publishes. What they check:
   (also of a split inside a split), finding and dragging a border or a lower pane's
   title, and saving and loading panes, including a layout saved before borders moved
   and one that makes no sense.
+- **One terminal on two screens:** a shell in a TUI's pane of 22x69, made 30 columns
+  wide by another connection (as a phone's would), prints a line of 60 characters in
+  two rows of 30. A key typed in the TUI takes the shell back to 22x69, and the line
+  is one row, in the TUI too. Unit tests cover laying text out again at a new width:
+  a line the program wrote runs on to as many rows as it needs and back, one it ended
+  stays apart (even one as wide as the screen), colours and wide characters go with
+  their text, the scrollback is laid out too, a screen full to its bottom row keeps
+  its last row there, a cleared screen keeps its prompt at the top, the cursor stays
+  on its character (also waiting at the end of a full row, and past what a row
+  shows), the saved cursor and the attributes being drawn with stay, the screen
+  behind a full-screen program is laid out for when it ends, and a carried screen
+  keeps the lines that ran on. A read cut off inside an escape sequence or a
+  character waits for the rest, so a new width between two reads lands outside it.
 - **A program's copies:** a program that copies "nope" (OSC 52) on its own, with no
   key from the TUI, has it left out, and the footer says so. After a line typed to it,
   its copy of "hello" reaches the TUI's terminal whole, and the footer says 5

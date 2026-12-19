@@ -1985,6 +1985,7 @@ impl Ui {
         if bytes.is_empty() {
             return;
         }
+        self.take_size(&id).await;
         let data = b64().encode(&*bytes);
         bytes.clear();
         let Some(t) = self.current() else { return };
@@ -2003,6 +2004,36 @@ impl Ui {
         // looking, once the notice has been up long enough to be seen.
         if notice {
             let _ = self.call("terminal.ack", json!({"id": id})).await;
+        }
+    }
+
+    /// The terminal typed into takes the size of the pane it is typed in, when another
+    /// screen showing it (a phone's, say) has made it that screen's size: the screen in
+    /// use decides, and the server lays the text out again for it.
+    async fn take_size(&mut self, id: &str) {
+        let size = self.pane_size();
+        let fits = |v: &View| {
+            let (rows, cols) = v.parser.screen().size();
+            (rows.get(), cols.get()) == size
+        };
+        if self.current().is_some_and(|t| t.wrapped)
+            || self
+                .views
+                .get(&self.panes.focus)
+                .is_none_or(|v| v.id != id || fits(v))
+        {
+            return;
+        }
+        let asked = json!({"id": id, "rows": size.0, "cols": size.1});
+        if let Ok(r) = self.call("terminal.resize", asked).await
+            && let Some(v) = self.views.get_mut(&self.panes.focus)
+            && v.id == id
+        {
+            // The snapshot that follows draws it at that size; until it comes, the view
+            // is that size, so the next key doesn't ask again.
+            let rows = r["rows"].as_u64().unwrap_or(u64::from(size.0));
+            let cols = r["cols"].as_u64().unwrap_or(u64::from(size.1));
+            v.parser.set_size(nz(rows), nz(cols));
         }
     }
 
