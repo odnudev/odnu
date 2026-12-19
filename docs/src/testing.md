@@ -88,6 +88,11 @@ publishes. What they check:
   said, and so is a change to the flags that leaves them unreadable. Keeping the
   flagged turn keeps what waited only behind it. Unit tests cover reading the flags,
   checking a change against real snapshots, and the note.
+- **A project's checks:** a turn the checks pass waits while they run
+  (`checking`), then gets a note saying so and is kept; they ran in the copy beside the
+  repository, not in the agent's checkout. A turn they fail waits with Odnu's ⚑ and
+  the end of what they printed; one that runs past its time is ended and flags the
+  turn; one whose files the turn didn't change doesn't run.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,

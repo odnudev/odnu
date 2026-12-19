@@ -294,6 +294,15 @@ typed and what it prints instead, and are marked `inferred`:
   gets a note by `odnu` with the verdict `look`, listing each, before any keep: it
   waits until `turns.review` keeps or undoes it. Not for the reviewer agent's own
   turns.
+- **A project's checks.** `[[check]]` tables in the same file (`name`, `run` as
+  words, `files` globs, `timeout` in seconds, 900 when left out) name commands the
+  server runs after such a turn, each that names no files or a file the turn changed:
+  in the worktree `odnu-checks` beside the repository, brought to the turn's end
+  snapshot first, one turn at a time, with the login environment. Meanwhile the turn
+  has `checking: true`, and nothing keeps it. The answer is a note by `odnu`: with no
+  verdict when every check passed, else `look`, with how each failed one ended
+  (`exit N`, or `didn't finish in N s`, when it was ended) and the last 15 lines it
+  printed. A check under way when the server stops isn't run again.
 - **A rewind** (`turns.rewind`) undoes the turn and every later finished turn in its
   checkout, any terminal's, that is `unreviewed` or `kept`, newest first, each as
   `turns.review` undoes one, `force` included. It stops at the first that isn't
@@ -408,6 +417,7 @@ TurnInfo:
 | `inferred` | `true` when the turn's start and end were inferred from typing and quiet, because its program reports nothing (above); absent otherwise |
 | `notes[]` | `by, verdict?, text, at_ms`: what reviews found, oldest first (`turns.note`); absent when there are none |
 | `reviewing` | `true` while the review command or the reviewer agent is asked about it or reviewing it (`turns.ask`, `turns.reviewer`); absent otherwise |
+| `checking` | `true` while the project's checks run on what it left; absent otherwise |
 | `termaxa` | what Termaxa did with the agent's commands and writes, as TermaxaInfo (below); absent unless Termaxa judged some (feature `turns.termaxa`) |
 
 RanInfo:

@@ -201,6 +201,9 @@ struct Turn {
     notes: Vec<NoteInfo>,
     /// A review command is reviewing it now. Not saved.
     reviewing: bool,
+    /// The project's checks run on what it left now: nothing keeps it meanwhile. Not
+    /// saved: a check under way when the server stops isn't run again.
+    checking: bool,
     /// Its agent's log is read again once it has caught up (LOG_SETTLE); a review
     /// waits for that, to see every call. Not saved.
     rereading: bool,
@@ -238,6 +241,7 @@ impl Turn {
             inferred: false,
             notes: Vec::new(),
             reviewing: false,
+            checking: false,
             rereading: false,
             termaxa: None,
         }
@@ -278,6 +282,7 @@ impl Turn {
             inferred: self.inferred,
             notes: self.notes.clone(),
             reviewing: self.reviewing,
+            checking: self.checking,
             termaxa: self.termaxa.clone(),
             auto_kept: self.auto_kept,
             after: None,
@@ -323,6 +328,8 @@ pub enum Job {
         note: NoteInfo,
         /// A review command's answer: the turn is no longer being reviewed.
         reviewed: bool,
+        /// The project's checks' answer: they no longer run on the turn.
+        checked: bool,
         /// The terminal it came from: one from the reviewer agent answers its task.
         from: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Reply>,
@@ -1240,6 +1247,8 @@ pub struct Core {
     /// Turns for the review thread, one review at a time: terminal, turn, and
     /// whether someone asked.
     reviews: std::sync::mpsc::Sender<(u64, u32, bool)>,
+    /// Turns for the check thread, whose project's checks run on what they left.
+    checks: std::sync::mpsc::Sender<CheckJob>,
     /// Turns waiting for the reviewer agent, in order; asked ones go first.
     review_queue: VecDeque<(u64, u32)>,
     /// What each reviewer agent was given and hasn't answered yet, by reviewer.
@@ -2779,7 +2788,7 @@ async fn dispatch(
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
             let job = if let Some(note) = note {
-                Job::Note { term, turn, note, reviewed: false, from, reply: tx }
+                Job::Note { term, turn, note, reviewed: false, checked: false, from, reply: tx }
             } else if req.method == "turns.diff" {
                 Job::Diff { term, turn, path: q.path.clone(), reply: tx }
             } else {
@@ -4299,6 +4308,7 @@ impl TurnRecord {
             inferred: self.inferred,
             notes: self.notes.clone(),
             reviewing: false,
+            checking: false,
             rereading: false,
             termaxa: self.termaxa.clone(),
         }
@@ -5027,6 +5037,7 @@ fn ledger_worker(
                     Option<String>,
                     Vec<ledger::FileChange>,
                     Vec<String>,
+                    Vec<crate::flags::Check>,
                 );
                 let result = repo.as_ref().map(|r| -> Result<Ended> {
                     let s = ledger::snapshot(r, &scratch)?;
@@ -5041,17 +5052,21 @@ fn ledger_worker(
                         Some(b) => ledger::diff_files(r, b, &s.tree)?,
                         None => Vec::new(),
                     };
-                    // What the project's flags (`.odnu.toml`) say of what it changed.
-                    let flagged = match &base {
+                    // What the project's flags (`.odnu.toml`) say of what it changed, and
+                    // the checks it calls for.
+                    let (flagged, checks) = match &base {
                         Some(b) if !files.is_empty() => {
                             let project =
                                 worktree::project_root(&r.root).unwrap_or_else(|| r.root.clone());
                             let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-                            crate::flags::check(r, &project, b, &s.tree, &paths)
+                            (
+                                crate::flags::check(r, &project, b, &s.tree, &paths),
+                                crate::flags::checks_for(r, &project, b, &s.tree),
+                            )
                         }
-                        _ => Vec::new(),
+                        _ => (Vec::new(), Vec::new()),
                     };
-                    Ok((s, base, files, flagged))
+                    Ok((s, base, files, flagged, checks))
                 });
                 let snapped = now_ms();
                 let who = match (&repo, window) {
@@ -5082,6 +5097,7 @@ fn ledger_worker(
                     && !core.config.review.command.is_empty()
                     && reviewer.is_none();
                 let reviews = core.reviews.clone();
+                let checks_tx = core.checks.clone();
                 let overlaps =
                     overlapping(&core, term, turn, repo.as_ref().map(|r| r.root.as_path()));
                 let Some(t) = core.terms.get_mut(&term) else {
@@ -5108,9 +5124,11 @@ fn ledger_worker(
                 let reread_later = tr.log.is_some() || !others.is_empty();
                 tr.snapped_ms = Some(snapped);
                 let mut flagged = Vec::new();
+                let mut checks = Vec::new();
                 match (repo.clone(), result) {
-                    (Some(r), Some(Ok((s, base, files, hits)))) => {
+                    (Some(r), Some(Ok((s, base, files, hits, called)))) => {
                         flagged = hits;
+                        checks = called;
                         tr.repo = Some(r.root.clone());
                         tr.head = Some(s.tree.clone());
                         if tr.base.is_none() && base.is_some() {
@@ -5182,6 +5200,26 @@ fn ledger_worker(
                         text: crate::flags::note(&flagged),
                         at_ms: now_ms(),
                     });
+                }
+                // The project's checks run on what it left, in a copy, and hold it
+                // until they answer.
+                if !is_reviewer
+                    && tr.review == Review::Unreviewed
+                    && !checks.is_empty()
+                    && let (Some(r), Some(head), Some(project)) =
+                        (repo.as_ref(), tr.head.clone(), project.clone())
+                {
+                    let job = CheckJob {
+                        term,
+                        turn,
+                        project,
+                        from: r.root.clone(),
+                        tree: head,
+                        base: tr.base.clone(),
+                        what: format!("{name} t{term} turn {turn}"),
+                        checks: std::mem::take(&mut checks),
+                    };
+                    tr.checking = checks_tx.send(job).is_ok();
                 }
                 let started_ms = tr.started_ms;
                 let root = tr.repo.clone();
@@ -5340,6 +5378,7 @@ fn ledger_worker(
                 turn,
                 note,
                 reviewed,
+                checked,
                 from,
                 reply,
             } => {
@@ -5354,6 +5393,9 @@ fn ledger_worker(
                             let tr = &mut t.turns[turn as usize - 1];
                             if reviewed {
                                 tr.reviewing = false;
+                            }
+                            if checked {
+                                tr.checking = false;
                             }
                             // A ⚑ or ✗ on a turn Odnu kept puts it back: nobody chose it.
                             let flags = matches!(note.verdict.as_deref(), Some("look" | "problem"));
@@ -5617,6 +5659,68 @@ fn find_turn(core: &Core, q: &TurnsParams) -> Result<(u64, u32), (i64, String)> 
 
 /// Reviews, one at a time: the turn as the review command reads it, run in its
 /// repository, and its answer handed to the ledger thread as a note.
+/// A turn the project's checks run on: what it left (`tree`, in the checkout `from`),
+/// and the checks it called for.
+struct CheckJob {
+    term: u64,
+    turn: u32,
+    project: PathBuf,
+    from: PathBuf,
+    tree: String,
+    base: Option<String>,
+    what: String,
+    checks: Vec<crate::flags::Check>,
+}
+
+/// Runs each turn's checks, one turn at a time, in the project's copy (`REPO.worktrees/
+/// odnu-checks`), which gets the files as the turn left them first: the agent's own checkout
+/// is never touched. The answer is a note by `odnu` on the turn, a ⚑ when one failed.
+fn check_worker(shared: &Shared, jobs: std::sync::mpsc::Receiver<CheckJob>) {
+    while let Ok(job) = jobs.recv() {
+        let copy = worktree::ensure(&job.project, crate::flags::CHECKS).and_then(|made| {
+            worktree::refresh(
+                &made.root,
+                &job.from,
+                &job.tree,
+                job.base.as_deref(),
+                &job.what,
+            )
+            .map(|()| made.root)
+        });
+        let (verdict, text) = match copy {
+            Ok(dir) => {
+                let env = lock(shared).login_env.clone();
+                let ran: Vec<crate::flags::Ran> = job
+                    .checks
+                    .iter()
+                    .map(|c| crate::flags::run(c, &dir, &env))
+                    .collect();
+                crate::flags::checked(&ran)
+            }
+            Err(why) => (
+                Some("look"),
+                format!("Checks not run: no copy to run them in: {why}"),
+            ),
+        };
+        let jobs = lock(shared).jobs.clone();
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let _ = jobs.send(Job::Note {
+            term: job.term,
+            turn: job.turn,
+            note: NoteInfo {
+                by: "odnu".into(),
+                verdict: verdict.map(String::from),
+                text,
+                at_ms: now_ms(),
+            },
+            reviewed: false,
+            checked: true,
+            from: None,
+            reply,
+        });
+    }
+}
+
 fn review_worker(shared: &Shared, turns: std::sync::mpsc::Receiver<(u64, u32, bool)>) {
     let rereading = |term: u64, i: usize| {
         lock(shared)
@@ -5676,6 +5780,7 @@ fn review_worker(shared: &Shared, turns: std::sync::mpsc::Receiver<(u64, u32, bo
             turn,
             note,
             reviewed: true,
+            checked: false,
             from: None,
             reply,
         });
@@ -5848,6 +5953,7 @@ fn odnu_note(core: &Core, term: u64, turn: u32, verdict: Option<&str>, text: Str
             at_ms: now_ms(),
         },
         reviewed: false,
+        checked: false,
         from: None,
         reply,
     });
@@ -6401,8 +6507,8 @@ fn settle(core: &mut Core, root: &Path, by_you: bool) -> Settled {
             continue;
         }
         let verdict = verdict_of(tr);
-        let fine = verdict == Some("ok") && !tr.reviewing;
-        let unasked = !by_you && !coming && verdict.is_none() && !tr.reviewing;
+        let fine = verdict == Some("ok") && !tr.reviewing && !tr.checking;
+        let unasked = !by_you && !coming && verdict.is_none() && !tr.reviewing && !tr.checking;
         if !(fine || unasked) {
             out.waits = Some((term, n));
             break;
@@ -7456,6 +7562,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     let (events, _) = broadcast::channel(4096);
     let (jobs, jobs_rx) = std::sync::mpsc::channel::<Job>();
     let (reviews, reviews_rx) = std::sync::mpsc::channel::<(u64, u32, bool)>();
+    let (checks, checks_rx) = std::sync::mpsc::channel::<CheckJob>();
     let shared: Shared = Arc::new(Mutex::new(Core {
         terms: BTreeMap::new(),
         next_id: 1,
@@ -7477,6 +7584,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         rt: tokio::runtime::Handle::current(),
         jobs,
         reviews,
+        checks,
         review_queue: VecDeque::new(),
         review_tasks: BTreeMap::new(),
         review_again: HashMap::new(),
@@ -7491,6 +7599,12 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         std::thread::Builder::new()
             .name("review".into())
             .spawn(move || review_worker(&shared, reviews_rx))?;
+    }
+    {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("checks".into())
+            .spawn(move || check_worker(&shared, checks_rx))?;
     }
     let worker = shared.clone();
     let scratch = dir.to_path_buf();

@@ -1,10 +1,15 @@
-//! Flags: what a turn mustn't change without you looking. A project lists them in
+//! Flags and checks: what a turn mustn't change without you looking, and what must
+//! still pass after it. A project lists flags in
 //! `.odnu.toml` at its root, as `[[flag]]` tables: the files each one watches, and for
 //! some, the lines in them a turn takes out or puts in. When a turn ends, Odnu checks
 //! what it changed against them, with no agent involved, and a turn that changed
 //! something listed gets a ⚑ note from Odnu: it waits for you, whatever a review says
 //! of it after. A turn that changes `.odnu.toml` is flagged too, and so is every turn
 //! while the file can't be read: a check that can't run says so.
+//!
+//! `[[check]]` tables name commands Odnu runs after a turn, in a copy of what the turn
+//! left (`REPO.worktrees/odnu-checks`, kept warm between turns), never in the checkout an
+//! agent works in. A failing one flags the turn the same way.
 
 use crate::ledger::{self, Repo};
 use regex_lite::Regex;
@@ -25,7 +30,37 @@ const MAX_QUOTED: usize = 120;
 struct ProjectFile {
     #[serde(default)]
     flag: Vec<Rule>,
+    #[serde(default)]
+    check: Vec<Check>,
 }
+
+/// A check: a command Odnu runs after a turn, in a copy of what the turn left.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    /// What it checks, in a word or two: "tests".
+    pub name: String,
+    /// What runs, as words: no shell unless it names one.
+    pub run: Vec<String>,
+    /// Only after a turn that changed one of these (globs from the root); after any
+    /// turn that changed files when there are none.
+    #[serde(default)]
+    files: Vec<String>,
+    /// How long it may run, in seconds.
+    #[serde(default = "default_timeout")]
+    pub timeout: u64,
+}
+
+fn default_timeout() -> u64 {
+    900
+}
+
+/// The worktree checks run in, beside the repository's own: `REPO.worktrees/odnu-checks`.
+pub const CHECKS: &str = "odnu-checks";
+
+/// The most a note says of what a check printed, in lines and in characters.
+const TAIL_LINES: usize = 15;
+const TAIL_CHARS: usize = 1500;
 
 /// One flag: what it says, the files it watches, and in them, the lines.
 #[derive(Debug, Deserialize)]
@@ -51,6 +86,9 @@ type Compiled = (Rule, Vec<Regex>, Vec<Regex>);
 /// can't be read.
 fn rules(text: &str) -> Result<Vec<Compiled>, String> {
     let file: ProjectFile = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    if let Some(c) = file.check.iter().find(|c| c.run.is_empty()) {
+        return Err(format!("the check \"{}\" names nothing to run", c.name));
+    }
     let compile = |patterns: &[String], why: &str| {
         patterns
             .iter()
@@ -145,6 +183,146 @@ pub fn check(
         }
     }
     hits
+}
+
+/// The checks a turn's change from `base` to `head` calls for, from the project at
+/// `project`: each with no files named, or with a file the turn changed. None when the
+/// project has no file, or it can't be read (its flags say so).
+pub fn checks_for(repo: &Repo, project: &Path, base: &str, head: &str) -> Vec<Check> {
+    let Ok(text) = std::fs::read_to_string(project.join(FILE)) else {
+        return Vec::new();
+    };
+    let Ok(file) = toml::from_str::<ProjectFile>(&text) else {
+        return Vec::new();
+    };
+    file.check
+        .into_iter()
+        .filter(|c| !c.run.is_empty())
+        .filter(|c| {
+            c.files.is_empty()
+                || ledger::changed_matching(repo, base, head, &c.files)
+                    .map_or(true, |paths| !paths.is_empty())
+        })
+        .collect()
+}
+
+/// How a check went: whether it passed, in how long, and the last of what it printed.
+#[derive(Debug)]
+pub struct Ran {
+    pub name: String,
+    pub passed: bool,
+    /// How it ended, when it didn't pass: "exit 1", "didn't finish in 900 s".
+    pub how: String,
+    pub secs: u64,
+    pub tail: String,
+}
+
+/// Runs `check` in `dir`, with only `env`, for at most its timeout: what was printed
+/// goes to a file, of which the end is kept.
+pub fn run(check: &Check, dir: &Path, env: &[(String, String)]) -> Ran {
+    use std::os::unix::process::CommandExt;
+    let started = std::time::Instant::now();
+    let ran = |passed: bool, how: String, tail: String| Ran {
+        name: check.name.clone(),
+        passed,
+        how,
+        secs: started.elapsed().as_secs(),
+        tail,
+    };
+    let out_path = std::env::temp_dir().join(format!(
+        "odnu-check-{}-{}.log",
+        std::process::id(),
+        crate::proto::now_ms()
+    ));
+    let out = match std::fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => return ran(false, format!("not run: {e}"), String::new()),
+    };
+    let err = match out.try_clone() {
+        Ok(f) => f,
+        Err(e) => return ran(false, format!("not run: {e}"), String::new()),
+    };
+    let child = std::process::Command::new(&check.run[0])
+        .args(&check.run[1..])
+        .current_dir(dir)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return ran(
+                false,
+                format!("not run: {}: {e}", check.run[0]),
+                String::new(),
+            );
+        }
+    };
+    let limit = std::time::Duration::from_secs(check.timeout);
+    let how = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break None,
+            Ok(Some(status)) => {
+                break Some(match status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "killed".to_string(),
+                });
+            }
+            Ok(None) if started.elapsed() > limit => {
+                // It, and all it started.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                break Some(format!("didn't finish in {} s", check.timeout));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => break Some(format!("not waited for: {e}")),
+        }
+    };
+    let printed = std::fs::read(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let text = String::from_utf8_lossy(&printed);
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let tail = match tail.chars().count() > TAIL_CHARS {
+        true => {
+            let skip = tail.chars().count() - TAIL_CHARS;
+            format!("…{}", tail.chars().skip(skip).collect::<String>())
+        }
+        false => tail,
+    };
+    match how {
+        None => ran(true, String::new(), tail),
+        Some(how) => ran(false, how, tail),
+    }
+}
+
+/// The note on a turn whose checks ran: a ⚑ when one didn't pass, with how it ended and
+/// the last of what it printed; else that they passed, with no verdict, so a review still
+/// decides.
+pub fn checked(results: &[Ran]) -> (Option<&'static str>, String) {
+    let failed: Vec<&Ran> = results.iter().filter(|r| !r.passed).collect();
+    if failed.is_empty() {
+        let each: Vec<String> = results
+            .iter()
+            .map(|r| format!("{} ({} s)", r.name, r.secs))
+            .collect();
+        return (None, format!("Checks passed: {}.", each.join(", ")));
+    }
+    let mut text = String::from(
+        "Check failed, in a copy of what this turn left: it waits for you, whatever a review says of it.",
+    );
+    for r in failed {
+        text.push_str(&format!("\n- {}: {} ({} s)", r.name, r.how, r.secs));
+        for line in r.tail.lines() {
+            text.push_str(&format!("\n    {line}"));
+        }
+    }
+    (Some("look"), text)
 }
 
 /// The note a flagged turn gets: each flag on a line of its own.
@@ -304,6 +482,39 @@ files = ["antt-project.json"]
             let read = rules(block).unwrap_or_else(|e| panic!("{e}\n{block}"));
             assert!(read.len() >= 3, "{block}");
         }
+    }
+
+    #[test]
+    fn checks_are_read_and_say_how_they_went() {
+        assert!(
+            rules("[[check]]\nname = \"tests\"\nrun = []\n")
+                .unwrap_err()
+                .contains("names nothing to run")
+        );
+        let file: ProjectFile =
+            toml::from_str("[[check]]\nname = \"tests\"\nrun = [\"cargo\", \"test\"]\n").unwrap();
+        assert_eq!(file.check[0].timeout, 900);
+        let ran = |name: &str, passed: bool, how: &str, tail: &str| Ran {
+            name: name.into(),
+            passed,
+            how: how.into(),
+            secs: 3,
+            tail: tail.into(),
+        };
+        assert_eq!(
+            checked(&[ran("tests", true, "", "ok"), ran("lint", true, "", "")]),
+            (None, "Checks passed: tests (3 s), lint (3 s).".to_string())
+        );
+        let (verdict, text) = checked(&[
+            ran("tests", false, "exit 1", "a\nb"),
+            ran("lint", true, "", ""),
+        ]);
+        assert_eq!(verdict, Some("look"));
+        assert!(
+            text.ends_with("\n- tests: exit 1 (3 s)\n    a\n    b"),
+            "{text}"
+        );
+        assert!(!text.contains("lint"));
     }
 
     #[test]

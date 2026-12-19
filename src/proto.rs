@@ -589,6 +589,9 @@ pub struct TurnInfo {
     /// The review command is reviewing it now (`turns.ask`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviewing: bool,
+    /// The project's checks run on what it left now: nothing keeps it meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checking: bool,
     /// What Termaxa did with the agent's commands and writes in the turn, from its own
     /// record: for Claude Code, once the turn has ended and Termaxa judged any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
