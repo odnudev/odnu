@@ -12,14 +12,15 @@
 - **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
   Apple silicon runners; the Intel Mac build is built but not run, and nobody has
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
-  process the agent's name, which herdr goes by on Linux. Windows is not supported
-  natively; the Docker image runs it there. What `odnu server autostart` sets up is
+  process the agent's name, which the Herdr TUI goes by on Linux. Windows is not
+  supported natively; the Docker image runs it there. What `odnu server autostart` sets up is
   tested without a real systemd, launchd or Windows: none of it has yet started a
   server at a real login. Clicking a notification opens its terminal on WSL only, and
   that hasn't been tried on a real Windows yet.
-- **herdr:** Claude Code has been tried with herdr 0.9.5 only, in Docker, and the
-  stand-in with 0.9.5 and the Dec 5, 2026 preview; all on Linux, with herdr's interface
-  in a tmux window rather than a terminal app.
+- **Herdr:** Claude Code has been tried with the Herdr TUI 0.9.5 only, in Docker, and
+  the stand-in with 0.9.5 and the TUI's Dec 5, 2026 preview; all on Linux, with the TUI
+  in a tmux window rather than a terminal app. Herdr's core, `hc` 0.1.23, has been tried
+  with the stand-in only, by hand, on Linux and without Herdr's app.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

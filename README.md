@@ -54,31 +54,34 @@ The [quick start](https://odnu.dev/docs/quick-start.html) has the rest of the ke
 
 ## Where you already work
 
-Keep tmux or herdr. `odnu wrap -- claude` in any pane records that agent's turns,
+Keep tmux or Herdr. `odnu wrap -- claude` in any pane records that agent's turns,
 status and attention in the same review queue, and leaves its screen untouched. See
-[Alongside herdr, tmux, or any terminal](https://odnu.dev/docs/wrap.html).
+[Alongside Herdr, tmux, or any terminal](https://odnu.dev/docs/wrap.html).
 
 ## How it compares
 
 | | Undo one agent turn | Review across agents | When the tool itself restarts | Agent status | Where it runs |
 |---|---|---|---|---|---|
-| **Odnu** | Each agent's turns, shell edits included | One queue, with verdict notes | Agents keep running: each terminal has a holder process | Reported over OSC 7501, inferred when an agent reports nothing | Its own TUI in your terminal, or `odnu wrap` inside tmux and herdr |
-| [herdr](https://herdr.dev) | — | — | Supported agents are relaunched and their sessions resumed; live handoff is experimental | Read from the screen, or reported by an integration | In your terminal |
+| **Odnu** | Each agent's turns, shell edits included | One queue, with verdict notes | Agents keep running: each terminal has a holder process | Reported over OSC 7501, inferred when an agent reports nothing | Its own TUI in your terminal, or `odnu wrap` inside tmux and Herdr |
+| [Herdr](https://herdr.dev), its app and core | — | — | Agents run in herdr-core, apart from the app, and keep running when the app quits or crashes and through `hc update` | Reported over OSC 7501; a program that reports nothing has none | Its app on macOS, Linux and Windows, its phone apps, or `hc` in your terminal |
+| [Herdr TUI](https://herdr.dev/tui/) | — | — | Supported agents are relaunched and their sessions resumed; live handoff is experimental | Read from the screen, or reported by an integration | In your terminal |
 | [tmux](https://github.com/tmux/tmux) | — | — | Sessions last while its server runs; `kill-server` destroys them | — | In your terminal |
 | [cmux](https://github.com/manaflow-ai/cmux) | — | — | Layout and scrollback come back; running processes don't | Reported over OSC 7501 | Its own macOS app |
 | [Claude Squad](https://github.com/smtg-ai/claude-squad) | — | A diff per session | Sessions run in tmux | — | In your terminal, on tmux |
 | [Claude Code checkpoints](https://code.claude.com/docs/en/checkpointing) | Claude's own file edits; a file only shell commands changed isn't tracked | — | n/a | n/a | Inside Claude Code |
 
 A dash means the tool's own docs don't describe it, as of December 2026. The sources:
-herdr's docs on [session state](https://herdr.dev/tui/docs/session-state/) and
+Herdr's [home page](https://herdr.dev) and [herdr-core's README](https://github.com/herdrdev/herdr-core),
+the Herdr TUI's docs on [session state](https://herdr.dev/tui/docs/session-state/) and
 [agents](https://herdr.dev/tui/docs/agents/), the
 [tmux manual](https://man7.org/linux/man-pages/man1/tmux.1.html), cmux's and Claude
 Squad's READMEs, Claude Code's
 [checkpointing docs](https://code.claude.com/docs/en/checkpointing), and
 [areweosc7501yet.com](https://areweosc7501yet.com/) for OSC 7501. Each of them does
-things Odnu doesn't: herdr's plugins and remote sessions, cmux's built-in browser,
-Claude Squad's commit and push, and Claude Code's rewinding of the conversation as well
-as the code. Odnu is meant to sit beside herdr and tmux, not to replace them.
+things Odnu doesn't: Herdr's desktop and phone apps, the Herdr TUI's plugins, cmux's
+built-in browser, Claude Squad's commit and push, and Claude Code's rewinding of the
+conversation as well as the code. Odnu is meant to sit beside Herdr and tmux, not to
+replace them.
 
 ## Documentation
 

@@ -10,7 +10,7 @@
   - [What each turn ran](what-each-turn-ran.md)
   - [A second opinion](second-opinion.md)
   - [A reviewer agent](reviewer-agent.md)
-- [Alongside herdr, tmux, or any terminal](wrap.md)
+- [Alongside Herdr, tmux, or any terminal](wrap.md)
 - [Termaxa, if you want it](termaxa.md)
 - [Driving it from agents and scripts](agents-and-scripts.md)
   - [An agent skill](agent-skill.md)
