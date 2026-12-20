@@ -872,6 +872,40 @@ async fn run(mut cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Replay { id, out } => {
+            let client = open().await?;
+            let term = info(client.call("terminal.get", json!({"id": id})).await?)?;
+            let list = client.call("turns.list", json!({"id": id})).await?;
+            let turns: Vec<proto::TurnInfo> = serde_json::from_value(list)?;
+            let mut with = Vec::new();
+            for t in turns {
+                let changed = t.ended_ms.is_some() && t.head.is_some() && !t.files.is_empty();
+                let diff = match changed {
+                    true => client
+                        .call("turns.diff", json!({"id": id, "turn": t.turn}))
+                        .await
+                        .ok()
+                        .map(|r| {
+                            (
+                                r["diff"].as_str().unwrap_or("").to_string(),
+                                r["truncated"].as_bool() == Some(true),
+                            )
+                        }),
+                    false => None,
+                };
+                with.push((t, diff));
+            }
+            let html = crate::replay::page(&term, &with, proto::now_ms());
+            match out.as_deref() {
+                Some("-") => out!("{html}"),
+                _ => {
+                    let path = out.unwrap_or_else(|| crate::replay::file_name(&term));
+                    std::fs::write(&path, html).map_err(|e| anyhow!("writing {path}: {e}"))?;
+                    outln!("{path}");
+                }
+            }
+            Ok(0)
+        }
         Cmd::Ran { id, turn, json } => {
             let client = open().await?;
             let list = client

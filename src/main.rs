@@ -30,6 +30,7 @@ mod paths;
 #[cfg(any(target_os = "macos", test))]
 mod procs;
 mod proto;
+mod replay;
 mod review;
 mod server;
 mod status;
@@ -270,6 +271,14 @@ pub enum Cmd {
         #[arg(long)]
         path: Option<String>,
     },
+    /// Write a terminal's turns as one HTML page, to read a run back turn by turn or
+    /// publish it: what each was asked, how it ended, what it ran, the notes and flags on
+    /// it, and its diff. To `odnu-replay-NAME-ID.html` here, or `--out` (`-`: stdout).
+    Replay {
+        id: String,
+        #[arg(long, short)]
+        out: Option<String>,
+    },
     /// Show what a turn ran: the agent's tool calls, from its session log (default:
     /// the latest finished turn).
     Ran {
@@ -422,6 +431,7 @@ impl Cmd {
             | Cmd::Label { id, .. }
             | Cmd::Status { id, .. }
             | Cmd::Diff { id, .. }
+            | Cmd::Replay { id, .. }
             | Cmd::Ran { id, .. }
             | Cmd::Undo { id, .. }
             | Cmd::Rewind { id, .. }
