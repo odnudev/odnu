@@ -1,0 +1,9 @@
+-- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.
+from std.List use List
+from std.Nat use ℕ
+from std.Path use ◌≡◌
+from wildcard.Matcher use wildcard_match
+from wildcard.Spec use matches
+
+pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t
+correct p t = ?

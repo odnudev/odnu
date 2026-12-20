@@ -1,0 +1,76 @@
+-- Matcher.antt: Termaxa's `wildcard_match` (src/policy.rs, as fixed in v0.25.1), its loop
+-- written out on lists. A turn that changes it waits for you (.odnu.toml).
+--
+--     let p: Vec<char> = pattern.chars().collect();
+--     let t: Vec<char> = text.chars().collect();
+--     let (mut pi, mut ti) = (0usize, 0usize);
+--     let (mut star, mut mark) = (usize::MAX, 0usize);
+--     while ti < t.len() {
+--         if pi < p.len() && p[pi] == '*' {
+--             star = pi; mark = ti; pi += 1;
+--         } else if pi < p.len() && p[pi] == t[ti] {
+--             pi += 1; ti += 1;
+--         } else if star != usize::MAX {
+--             pi = star + 1; mark += 1; ti = mark;
+--         } else {
+--             return false;
+--         }
+--     }
+--     while pi < p.len() && p[pi] == '*' { pi += 1; }
+--     pi == p.len()
+--
+-- Below, `p` and `t` are what is left of each, `p[pi..]` and `t[ti..]`, and `back` is the
+-- place that the third branch goes back to: `some (p[star + 1..], t[mark..])`, or
+-- `none` while `star == usize::MAX`. That this is the Rust code is checked on Termaxa's
+-- own tests (Examples.antt), not proved.
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Nat use suc, zero, ℕ
+from std.Option use Option, none, some
+from wildcard.Spec use eq, star
+
+-- The second `while`: whether only `*`s are left of the pattern.
+unfoldable pub only_stars : List ℕ → Bool
+only_stars [] = true
+only_stars (c ∷ p) = eq c star && only_stars p
+
+-- The third branch, or `return false` when no `*` has been met; `k` is the loop.
+unfoldable pub back_to : (List ℕ → List ℕ → Option (List ℕ × List ℕ) → Bool)
+    → Option (List ℕ × List ℕ) → Bool
+back_to k none = false
+back_to k (some (sp, [])) = false
+back_to k (some (sp, e ∷ st)) = k sp st (some (sp, st))
+
+-- The loop, for at most `n` more rounds. It never runs out from the start: see `rounds`.
+unfoldable pub run : ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ) → Bool
+run zero p t back = false
+run (suc n) p [] back = only_stars p
+run (suc n) [] (d ∷ t) back = back_to (run n) back
+run (suc n) (c ∷ p) (d ∷ t) back =
+  cond (eq c star) (run n p (d ∷ t) (some (p, d ∷ t)))
+    (cond (eq c d) (run n p t back) (back_to (run n) back))
+
+-- Plain arithmetic for `rounds`, written here so that it computes as it reads.
+unfoldable pub size : List ℕ → ℕ
+size [] = zero
+size (c ∷ l) = suc (size l)
+
+unfoldable pub add : ℕ → ℕ → ℕ
+add zero m = m
+add (suc n) m = suc (add n m)
+
+unfoldable pub mul : ℕ → ℕ → ℕ
+mul zero m = zero
+mul (suc n) m = add m (mul n m)
+
+-- Enough rounds for any pattern and text: `mark` moves on at most `t.len()` times, and
+-- between two of its moves `pi` moves on at most `p.len()` times; one more round finds
+-- the text at its end.
+unfoldable pub rounds : List ℕ → List ℕ → ℕ
+rounds p t = suc (mul (suc (size t)) (suc (size p)))
+
+unfoldable pub wildcard_match : List ℕ → List ℕ → Bool
+wildcard_match p t = run (rounds p t) p t none
+
+-- For a proof that has to compute with the loop.
+pub unfolding Loop = (wildcard_match, run, back_to, only_stars, rounds, size, add, mul)

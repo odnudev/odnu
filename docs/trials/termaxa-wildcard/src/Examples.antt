@@ -1,0 +1,182 @@
+-- Examples.antt: Termaxa's own tests of `wildcard_match` (src/policy.rs, `wildcard_basics`),
+-- line for line: the loop written out in Matcher.antt and the statement in Spec.antt each
+-- give Termaxa's answer. Then the order of the tests before v0.25.1, which the statement
+-- tells apart. This file is ours: a turn that changes it waits for you (.odnu.toml).
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Nat use suc, zero, ℕ
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from wildcard.Matcher use Loop, back_to, only_stars, rounds, wildcard_match
+from wildcard.Spec use Means, eq, matches, star
+
+-- 'git push*' matches 'git push'
+pub loop_01 : wildcard_match [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h' ] ≡ true
+unfolding Loop Means
+loop_01 = refl
+
+pub spec_01 : matches [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h' ] ≡ true
+unfolding Means
+spec_01 = refl
+
+-- 'git push*' matches 'git push origin main'
+pub loop_02 : wildcard_match [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b' ', b'o', b'r', b'i', b'g', b'i', b'n', b' ', b'm', b'a', b'i', b'n' ] ≡ true
+unfolding Loop Means
+loop_02 = refl
+
+pub spec_02 : matches [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b' ', b'o', b'r', b'i', b'g', b'i', b'n', b' ', b'm', b'a', b'i', b'n' ] ≡ true
+unfolding Means
+spec_02 = refl
+
+-- 'git push*' does not match 'git pull'
+pub loop_03 : wildcard_match [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b'l', b'l' ] ≡ false
+unfolding Loop Means
+loop_03 = refl
+
+pub spec_03 : matches [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b'l', b'l' ] ≡ false
+unfolding Means
+spec_03 = refl
+
+-- '*--force*' matches 'git push --force origin'
+pub loop_04 : wildcard_match [ b'*', b'-', b'-', b'f', b'o', b'r', b'c', b'e', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b' ', b'-', b'-', b'f', b'o', b'r', b'c', b'e', b' ', b'o', b'r', b'i', b'g', b'i', b'n' ] ≡ true
+unfolding Loop Means
+loop_04 = refl
+
+pub spec_04 : matches [ b'*', b'-', b'-', b'f', b'o', b'r', b'c', b'e', b'*' ]
+    [ b'g', b'i', b't', b' ', b'p', b'u', b's', b'h', b' ', b'-', b'-', b'f', b'o', b'r', b'c', b'e', b' ', b'o', b'r', b'i', b'g', b'i', b'n' ] ≡ true
+unfolding Means
+spec_04 = refl
+
+-- 'git status' matches 'git status'
+pub loop_05 : wildcard_match [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ]
+    [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ] ≡ true
+unfolding Loop Means
+loop_05 = refl
+
+pub spec_05 : matches [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ]
+    [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ] ≡ true
+unfolding Means
+spec_05 = refl
+
+-- 'git status' does not match 'git status -s'
+pub loop_06 : wildcard_match [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ]
+    [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's', b' ', b'-', b's' ] ≡ false
+unfolding Loop Means
+loop_06 = refl
+
+pub spec_06 : matches [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's' ]
+    [ b'g', b'i', b't', b' ', b's', b't', b'a', b't', b'u', b's', b' ', b'-', b's' ] ≡ false
+unfolding Means
+spec_06 = refl
+
+-- '*' matches 'anything at all'
+pub loop_07 : wildcard_match [ b'*' ]
+    [ b'a', b'n', b'y', b't', b'h', b'i', b'n', b'g', b' ', b'a', b't', b' ', b'a', b'l', b'l' ] ≡ true
+unfolding Loop Means
+loop_07 = refl
+
+pub spec_07 : matches [ b'*' ]
+    [ b'a', b'n', b'y', b't', b'h', b'i', b'n', b'g', b' ', b'a', b't', b' ', b'a', b'l', b'l' ] ≡ true
+unfolding Means
+spec_07 = refl
+
+-- '*> /etc/*' matches 'echo x > /etc/*.d/*'
+pub loop_08 : wildcard_match [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'.', b'd', b'/', b'*' ] ≡ true
+unfolding Loop Means
+loop_08 = refl
+
+pub spec_08 : matches [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'.', b'd', b'/', b'*' ] ≡ true
+unfolding Means
+spec_08 = refl
+
+-- '*> /etc/*' matches 'echo x > /etc/*hosts'
+pub loop_09 : wildcard_match [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'h', b'o', b's', b't', b's' ] ≡ true
+unfolding Loop Means
+loop_09 = refl
+
+pub spec_09 : matches [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'h', b'o', b's', b't', b's' ] ≡ true
+unfolding Means
+spec_09 = refl
+
+-- '*> /etc/*' matches 'echo x > /etc/*'
+pub loop_10 : wildcard_match [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ] ≡ true
+unfolding Loop Means
+loop_10 = refl
+
+pub spec_10 : matches [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ] ≡ true
+unfolding Means
+spec_10 = refl
+
+-- '*> ~/.ssh/*' matches 'echo k > ~/.ssh/*_keys'
+pub loop_11 : wildcard_match [ b'*', b'>', b' ', b'~', b'/', b'.', b's', b's', b'h', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'k', b' ', b'>', b' ', b'~', b'/', b'.', b's', b's', b'h', b'/', b'*', b'_', b'k', b'e', b'y', b's' ] ≡ true
+unfolding Loop Means
+loop_11 = refl
+
+pub spec_11 : matches [ b'*', b'>', b' ', b'~', b'/', b'.', b's', b's', b'h', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'k', b' ', b'>', b' ', b'~', b'/', b'.', b's', b's', b'h', b'/', b'*', b'_', b'k', b'e', b'y', b's' ] ≡ true
+unfolding Means
+spec_11 = refl
+
+-- 'a*b' matches 'a*xb'
+pub loop_12 : wildcard_match [ b'a', b'*', b'b' ]
+    [ b'a', b'*', b'x', b'b' ] ≡ true
+unfolding Loop Means
+loop_12 = refl
+
+pub spec_12 : matches [ b'a', b'*', b'b' ]
+    [ b'a', b'*', b'x', b'b' ] ≡ true
+unfolding Means
+spec_12 = refl
+
+-- '*> /etc/*' does not match 'echo x > /tmp/*.d/*'
+pub loop_13 : wildcard_match [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b't', b'm', b'p', b'/', b'*', b'.', b'd', b'/', b'*' ] ≡ false
+unfolding Loop Means
+loop_13 = refl
+
+pub spec_13 : matches [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b't', b'm', b'p', b'/', b'*', b'.', b'd', b'/', b'*' ] ≡ false
+unfolding Means
+spec_13 = refl
+
+-- 'a*b' does not match 'a*x'
+pub loop_14 : wildcard_match [ b'a', b'*', b'b' ]
+    [ b'a', b'*', b'x' ] ≡ false
+unfolding Loop Means
+loop_14 = refl
+
+pub spec_14 : matches [ b'a', b'*', b'b' ]
+    [ b'a', b'*', b'x' ] ≡ false
+unfolding Means
+spec_14 = refl
+
+-- Before v0.25.1 the loop compared the characters before it looked for a `*`, so a `*` of
+-- the text was taken for the pattern's own, and the pattern's last `*` was used up on it.
+pub run_before : ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ) → Bool
+run_before zero p t back = false
+run_before (suc n) p [] back = only_stars p
+run_before (suc n) [] (d ∷ t) back = back_to (run_before n) back
+run_before (suc n) (c ∷ p) (d ∷ t) back =
+  cond (eq c d) (run_before n p t back)
+    (cond (eq c star) (run_before n p (d ∷ t) (some (p, d ∷ t))) (back_to (run_before n) back))
+
+-- The line from the v0.25.1 note: the statement says it matches, and the old order said not.
+pub before_v0_25_1 : run_before (rounds [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'.', b'd', b'/', b'*' ]) [ b'*', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*' ]
+    [ b'e', b'c', b'h', b'o', b' ', b'x', b' ', b'>', b' ', b'/', b'e', b't', b'c', b'/', b'*', b'.', b'd', b'/', b'*' ] none ≡ false
+unfolding Loop Means run_before
+before_v0_25_1 = refl

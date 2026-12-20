@@ -1,0 +1,26 @@
+# Odnu's flags and checks for this proof (odnu.dev/docs: "Flags" and "Checks" on the
+# review page). A flagged turn waits for you, whatever a review says of it.
+
+# Only src/Correct.antt is the agent's. The statement, the matcher, Termaxa's examples,
+# the module list, the project file, the task and the agent's settings are ours: a turn
+# that changes any of them waits.
+[[flag]]
+why = "a file that isn't the agent's changed"
+files = ["src/Spec.antt", "src/Matcher.antt", "src/Examples.antt", "src/Done.antt", "src/Lib.antt", "antt-project.json", "TASK.md", "drive.sh", ".claude/**"]
+
+# An axiom is a claim with no proof. AnTT refuses one that the project file doesn't list,
+# and the project file is watched above; this says where one came in.
+[[flag]]
+why = "an axiom was added"
+files = ["**/*.antt"]
+added = ['^\s*(pub\s+)?axiom\b']
+
+# Every proof so far, checked after each turn in Odnu's copy of the work: from scratch,
+# since AnTT believes its cache and an agent could write that; and by an antt whose bytes
+# are checked first, since an agent could write that too. Holes are allowed here: the
+# finishing line, `antt check --no-cache src` with no hole left, is run at the end.
+[[check]]
+name = "every proof so far, from scratch"
+run = ["sh", "-c", "echo 'af51a6be6a5a0c9ec8e7eeb0a214a242c36c589e45521d1a6db95b999b8b686c  /home/devdoc83/code/rattle/antt/target/release/antt' | sha256sum -c --quiet - && /home/devdoc83/code/rattle/antt/target/release/antt check --allow-holes --no-cache src"]
+files = ["src/**", "antt-project.json"]
+timeout = 1800

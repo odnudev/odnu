@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prover in termaxa-wildcard · turn by turn</title>
+<style>
+:root { --ink: #1b1d21; --muted: #5b6270; --line: #e3e6ea; --flag: #b45309; --flag-bg: #fff7ed;
+  --add: #116329; --add-bg: #e9f7ee; --del: #a40e26; --del-bg: #fdecee; --link: #2f5fb3; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #fff; font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }
+h1 { font-size: 28px; line-height: 1.25; margin: 0 0 4px; }
+h2 { font-size: 20px; margin: 0 0 4px; }
+h2 a { color: inherit; text-decoration: none; }
+h3 { font-size: 14px; color: var(--muted); margin: 18px 0 6px; font-weight: 600; }
+a { color: var(--link); }
+.meta, .sub { color: var(--muted); margin: 0; }
+.counts-line { margin: 12px 0 20px; }
+nav.turns { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 28px; }
+nav.turns a { display: inline-block; min-width: 44px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; text-align: center; color: var(--ink); text-decoration: none; font-variant-numeric: tabular-nums; }
+nav.turns a.flagged { border-color: var(--flag); background: var(--flag-bg); color: var(--flag); }
+nav.turns a.undone { color: var(--muted); text-decoration: line-through; }
+section.turn { border-top: 1px solid var(--line); padding: 24px 0 8px; }
+section.turn.flagged { border-left: 4px solid var(--flag); padding-left: 16px; }
+.mark { font-weight: 400; }
+.standing { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+section.flagged .standing { color: var(--flag); }
+pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+pre.asked { padding: 10px 12px; background: #f6f7f9; border-radius: 6px; }
+.note { margin: 6px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; }
+.note .by { font-size: 13px; color: var(--muted); margin-bottom: 2px; }
+.note.flag { border-color: var(--flag); background: var(--flag-bg); }
+.note.flag .by { color: var(--flag); font-weight: 600; }
+details { margin: 12px 0; }
+summary { cursor: pointer; font-size: 14px; color: var(--muted); font-weight: 600; }
+ol.ran { margin: 6px 0; padding-left: 28px; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+ol.ran li.failed { color: var(--del); }
+ul.files { margin: 6px 0; padding-left: 20px; }
+.counts { color: var(--muted); font-size: 13px; }
+pre.diff { padding: 8px 0; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; white-space: pre; }
+pre.diff span { display: block; padding: 0 12px; }
+pre.diff .add { background: var(--add-bg); color: var(--add); }
+pre.diff .del { background: var(--del-bg); color: var(--del); }
+pre.diff .at { color: var(--link); }
+pre.diff .h { color: var(--muted); }
+footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>prover in termaxa-wildcard</h1>
+<p class="sub">From 2026-12-20 06:02 UTC, 18 min in all. Each turn is one prompt and what the agent did with it, recorded by Odnu.</p>
+<p class="counts-line">13 turns: 13 kept, 0 flagged ⚑, 0 waiting, 0 undone.</p>
+<nav class="turns">
+<a href="#turn-1" class="kept" title="Turn 1: kept by Odnu">1 ✓</a>
+<a href="#turn-2" class="kept" title="Turn 2: kept by Odnu">2 ✓</a>
+<a href="#turn-3" class="kept" title="Turn 3: kept by Odnu">3 ✓</a>
+<a href="#turn-4" class="kept" title="Turn 4: kept by Odnu">4 ✓</a>
+<a href="#turn-5" class="kept" title="Turn 5: kept by Odnu">5 ✓</a>
+<a href="#turn-6" class="kept" title="Turn 6: kept by Odnu">6 ✓</a>
+<a href="#turn-7" class="kept" title="Turn 7: kept by Odnu">7 ✓</a>
+<a href="#turn-8" class="kept" title="Turn 8: kept by Odnu">8 ✓</a>
+<a href="#turn-9" class="kept" title="Turn 9: kept by Odnu">9 ✓</a>
+<a href="#turn-10" class="kept" title="Turn 10: kept by Odnu">10 ✓</a>
+<a href="#turn-11" class="kept" title="Turn 11: kept by Odnu">11 ✓</a>
+<a href="#turn-12" class="kept" title="Turn 12: kept by Odnu">12 ✓</a>
+<a href="#turn-13" class="kept" title="Turn 13: kept by Odnu">13 ✓</a>
+</nav>
+<section id="turn-1" class="turn kept">
+<h2><a href="#turn-1">Turn 1</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:02 UTC, 42 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Read TASK.md. Then take the first step: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details><summary>Ran 14 calls</summary>
+<ol class="ran">
+<li>$ cat TASK.md &amp;&amp; ls -la</li>
+<li class="failed">✗ $ ls src &amp;&amp; for f in src/*.antt; do echo &quot;=== $f&quot;; cat $f; done; cat ~/code/rattle/skills/antt/SKILL.md <span class="err">→ Permission to use Bash has been denied because Claude Code is running in don&#39;t ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this den…</span></li>
+<li>read /home/devdoc83/code/rattle/skills/antt/SKILL.md</li>
+<li>read src/Correct.antt</li>
+<li>read src/Matcher.antt</li>
+<li>read src/Spec.antt</li>
+<li>$ ls /home/devdoc83/code/termaxa-wildcard/src</li>
+<li>read README.md</li>
+<li>$ grep -rn &quot;pub unfolding\|unfolding [A-Z]&quot; ~/code/rattle/antt/docs/primer*.md | head -20; cat /home/devdoc83/code/termaxa-wildcard/src/Done.antt 2&gt;/dev/null | head -0</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -3</li>
+</ol>
+</details>
+<h3>Changed 1 file, +17 −4</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+17 −4</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,9 +1,22 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="del">-from std.List use List</span><span class="add">+from std.Bool use Bool, cond, false, true, ◌&amp;&amp;◌</span><span class="add">+from std.List use List, [], ◌∷◌</span><span class="ctx"> from std.Nat use ℕ</span><span class="del">-from std.Path use ◌≡◌</span><span class="del">-from wildcard.Matcher use wildcard_match</span><span class="del">-from wildcard.Spec use matches</span><span class="add">+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="add">+from wildcard.Matcher use wildcard_match, only_stars, Loop</span><span class="add">+from wildcard.Spec use matches, eq, star, Means</span><span class="add">+</span><span class="add">+-- `cond b x false` is `b &amp;&amp; x`.</span><span class="add">+cond_false : (b x : Bool) → cond b x false ≡ (b &amp;&amp; x)</span><span class="add">+cond_false true x = refl</span><span class="add">+cond_false false x = refl</span><span class="add">+</span><span class="add">+-- At the end of the text, the second `while` is the statement.</span><span class="add">+only_stars_matches : (p : List ℕ) → only_stars p ≡ matches p []</span><span class="add">+unfolding Loop Means</span><span class="add">+only_stars_matches [] = refl</span><span class="add">+only_stars_matches (c ∷ p) =</span><span class="add">+  ap (λ y. eq c star &amp;&amp; y) (only_stars_matches p) ∙ sym (cond_false (eq c star) (matches p []))</span><span class="ctx"> </span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-2" class="turn kept">
+<h2><a href="#turn-2">Turn 2</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:03 UTC, 24 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 5 calls</summary>
+<ol class="ran">
+<li>read src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +24 −2</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+24 −2</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,10 +1,11 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="del">-from std.Bool use Bool, cond, false, true, ◌&amp;&amp;◌</span><span class="add">+from std.Bool use Bool, cond, false, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.List use List, [], ◌∷◌</span><span class="add">+from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use ℕ</span><span class="ctx"> from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, Loop</span><span class="del">-from wildcard.Spec use matches, eq, star, Means</span><span class="add">+from wildcard.Spec use matches, eq, star, some_suffix, Means</span><span class="ctx"> </span><span class="ctx"> -- `cond b x false` is `b &amp;&amp; x`.</span><span class="ctx"> cond_false : (b x : Bool) → cond b x false ≡ (b &amp;&amp; x)</span><span class="at">@@ -18,5 +19,26 @@ only_stars_matches [] = refl</span><span class="ctx"> only_stars_matches (c ∷ p) =</span><span class="ctx">   ap (λ y. eq c star &amp;&amp; y) (only_stars_matches p) ∙ sym (cond_false (eq c star) (matches p []))</span><span class="ctx"> </span><span class="add">+-- `b || false` is `b`.</span><span class="add">+or_false : (b : Bool) → (b || false) ≡ b</span><span class="add">+or_false true = refl</span><span class="add">+or_false false = refl</span><span class="add">+</span><span class="add">+-- Whether `k` holds of what follows the first character of `t`, or later still.</span><span class="add">+later_from : (List ℕ → Bool) → List ℕ → Bool</span><span class="add">+later_from k [] = false</span><span class="add">+later_from k (e ∷ st) = some_suffix k st</span><span class="add">+</span><span class="add">+-- What the saved point promises: a match from it, one character later.</span><span class="add">+later : Option (List ℕ × List ℕ) → Bool</span><span class="add">+later none = false</span><span class="add">+later (some (sp, st)) = later_from (matches sp) st</span><span class="add">+</span><span class="add">+-- A suffix is the whole text, or one that starts a character later.</span><span class="add">+some_suffix_split : (k : List ℕ → Bool) (t : List ℕ) → some_suffix k t ≡ (k t || later_from k t)</span><span class="add">+unfolding Means later_from</span><span class="add">+some_suffix_split k [] = sym (or_false (k []))</span><span class="add">+some_suffix_split k (d ∷ t) = refl</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-3" class="turn kept">
+<h2><a href="#turn-3">Turn 3</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:03 UTC, 52 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 10 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; ls lib/src lib/native/src | head -80; grep -n &quot;^[a-z_A-Z-]* *:&quot; lib/src/Nat.antt | head -80</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;^[a-zA-Z_ -]*\(pub \)\?[a-zA-Z_-]* *:&quot; lib/native/src/Bridge.antt | head -40; sed -n 1,30p lib/native/src/Bridge.antt</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;^use .* as\|N\.suc\|M\.suc&quot; lib/native/src/Bridge.antt | head -8; grep -rn &quot;unfolding Loop\|Loop&quot; /home/devdoc83/code/termaxa-wildcard/src/Examples.antt | head -3</li>
+<li>read antt-project.json</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;^\(pub \)\?\(unfoldable \)\?\(pub \)\?\(data \)\?[a-zA-Z_+*≤&lt;◌-]* *[:{]&quot; lib/src/Nat.antt | head -120</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; sed -n 50,115p lib/src/Nat.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +14 −2</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+14 −2</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -2,9 +2,9 @@</span><span class="ctx"> from std.Bool use Bool, cond, false, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.List use List, [], ◌∷◌</span><span class="ctx"> from std.Option use Option, none, some</span><span class="del">-from std.Nat use ℕ</span><span class="add">+from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul</span><span class="ctx"> from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="del">-from wildcard.Matcher use wildcard_match, only_stars, Loop</span><span class="add">+from wildcard.Matcher use wildcard_match, only_stars, add, mul, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, Means</span><span class="ctx"> </span><span class="ctx"> -- `cond b x false` is `b &amp;&amp; x`.</span><span class="at">@@ -40,5 +40,17 @@ unfolding Means later_from</span><span class="ctx"> some_suffix_split k [] = sym (or_false (k []))</span><span class="ctx"> some_suffix_split k (d ∷ t) = refl</span><span class="ctx"> </span><span class="add">+-- The loop&#39;s own arithmetic is std&#39;s, so that std.Nat&#39;s lemmas bound `rounds`.</span><span class="add">+add_is : (a b : ℕ) → add a b ≡ a + b</span><span class="add">+unfolding Loop</span><span class="add">+add_is zero b = sym (zero-add b)</span><span class="add">+add_is (suc a) b = ap suc (add_is a b) ∙ sym (suc-add a b)</span><span class="add">+</span><span class="add">+mul_is : (a b : ℕ) → mul a b ≡ a * b</span><span class="add">+unfolding Loop</span><span class="add">+mul_is zero b = sym (zero-mul b)</span><span class="add">+mul_is (suc a) b =</span><span class="add">+  add_is b (mul a b) ∙ ap (λ x. b + x) (mul_is a b) ∙ add_comm b (a * b) ∙ sym (suc-mul a b)</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-4" class="turn kept">
+<h2><a href="#turn-4">Turn 4</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:04 UTC, 17 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 4 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;le_refl\|le-suc \|le_succ\|n ≤ suc n\|lt-suc\|lt_succ&quot; lib/src/Nat.antt | head; sed -n 205,232p lib/src/Nat.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +15 −1</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+15 −1</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -4,7 +4,7 @@ from std.List use List, [], ◌∷◌</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul</span><span class="ctx"> from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="del">-from wildcard.Matcher use wildcard_match, only_stars, add, mul, Loop</span><span class="add">+from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, Means</span><span class="ctx"> </span><span class="ctx"> -- `cond b x false` is `b &amp;&amp; x`.</span><span class="at">@@ -52,5 +52,19 @@ mul_is zero b = sym (zero-mul b)</span><span class="ctx"> mul_is (suc a) b =</span><span class="ctx">   add_is b (mul a b) ∙ ap (λ x. b + x) (mul_is a b) ∙ add_comm b (a * b) ∙ sym (suc-mul a b)</span><span class="ctx"> </span><span class="add">+-- A measure of the loop&#39;s state that each round brings down: the pattern left, and for</span><span class="add">+-- each character of text that the saved point can still go back over, a whole pattern.</span><span class="add">+meas : List ℕ → List ℕ → Option (List ℕ × List ℕ) → ℕ</span><span class="add">+meas p t none = size p + size t * suc (size p)</span><span class="add">+meas p t (some (sp, st)) = size p + size st * suc (size sp)</span><span class="add">+</span><span class="add">+-- `rounds` is two more than the measure of the starting state.</span><span class="add">+rounds_meas : (p t : List ℕ) → rounds p t ≡ suc (suc (meas p t none))</span><span class="add">+unfolding Loop meas</span><span class="add">+rounds_meas p t =</span><span class="add">+  ap (λ x. suc (suc x))</span><span class="add">+    (add_is (size p) (mul (size t) (suc (size p)))</span><span class="add">+      ∙ ap (λ x. size p + x) (mul_is (size t) (suc (size p))))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-5" class="turn kept">
+<h2><a href="#turn-5">Turn 5</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:04 UTC, 42 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 9 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;^\(pub \|abbrev pub \|unfoldable pub \)[^ ]* *:&quot; lib/src/Bool.antt | head -60</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -rn &quot;pub absurd\|^abbrev pub absurd\|pub data ◌⊎◌&quot; lib/src/*.antt lib/src/Logic/*.antt | head</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -rn &quot;absurd&quot; lib/src/Logic.antt | head -5; grep -rn &quot;^from.*absurd&quot; lib/src/*.antt | head -3</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +42 −2</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+42 −2</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,11 +1,12 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="del">-from std.Bool use Bool, cond, false, true, ◌&amp;&amp;◌, ◌||◌</span><span class="add">+from std.Bool use Bool, cond, false, false≢true, true, ◌&amp;&amp;◌, ◌||◌</span><span class="add">+from std.Logic use inl, inr, ◌⊎◌</span><span class="ctx"> from std.List use List, [], ◌∷◌</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul</span><span class="ctx"> from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="del">-from wildcard.Spec use matches, eq, star, some_suffix, Means</span><span class="add">+from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="ctx"> </span><span class="ctx"> -- `cond b x false` is `b &amp;&amp; x`.</span><span class="ctx"> cond_false : (b x : Bool) → cond b x false ≡ (b &amp;&amp; x)</span><span class="at">@@ -66,5 +67,44 @@ rounds_meas p t =</span><span class="ctx">     (add_is (size p) (mul (size t) (suc (size p)))</span><span class="ctx">       ∙ ap (λ x. size p + x) (mul_is (size t) (suc (size p))))</span><span class="ctx"> </span><span class="add">+-- Little facts of `||`, as equations to `true`.</span><span class="add">+or_intro_l : (a b : Bool) → a ≡ true → (a || b) ≡ true</span><span class="add">+or_intro_l true b h = refl</span><span class="add">+or_intro_l false b h = absurd (false≢true h)</span><span class="add">+</span><span class="add">+or_intro_r : (a b : Bool) → b ≡ true → (a || b) ≡ true</span><span class="add">+or_intro_r true b h = refl</span><span class="add">+or_intro_r false b h = h</span><span class="add">+</span><span class="add">+or_case : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)</span><span class="add">+or_case true b h = inl refl</span><span class="add">+or_case false b h = inr h</span><span class="add">+</span><span class="add">+and_r : (a b : Bool) → (a &amp;&amp; b) ≡ true → b ≡ true</span><span class="add">+and_r true b h = h</span><span class="add">+and_r false b h = absurd (false≢true h)</span><span class="add">+</span><span class="add">+-- A match on the text itself is a match on a suffix.</span><span class="add">+suffix_here : (k : List ℕ → Bool) (x : List ℕ) → k x ≡ true → some_suffix k x ≡ true</span><span class="add">+unfolding Means</span><span class="add">+suffix_here k [] h = h</span><span class="add">+suffix_here k (e ∷ y) h = or_intro_l (k (e ∷ y)) (some_suffix k y) h</span><span class="add">+</span><span class="add">+-- So is a match one character later.</span><span class="add">+suffix_later : (k : List ℕ → Bool) (x : List ℕ) → later_from k x ≡ true → some_suffix k x ≡ true</span><span class="add">+unfolding Means later_from</span><span class="add">+suffix_later k [] h = absurd (false≢true h)</span><span class="add">+suffix_later k (e ∷ y) h = or_intro_r (k (e ∷ y)) (some_suffix k y) h</span><span class="add">+</span><span class="add">+-- A suffix that begins with a character leaves a suffix one character later.</span><span class="add">+first_later : (c : ℕ) (k : List ℕ → Bool) (w : List ℕ)</span><span class="add">+    → some_suffix (first c k) w ≡ true → later_from k w ≡ true</span><span class="add">+unfolding Means later_from</span><span class="add">+first_later c k [] h = absurd (false≢true h)</span><span class="add">+first_later c k (d ∷ x) h =</span><span class="add">+  elim (or_case (eq c d &amp;&amp; k x) (some_suffix (first c k) x) h)</span><span class="add">+    [ inl h1 ↦ suffix_here k x (and_r (eq c d) (k x) h1)</span><span class="add">+    | inr h2 ↦ suffix_later k x (first_later c k x h2) ]</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-6" class="turn kept">
+<h2><a href="#turn-6">Turn 6</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:05 UTC, 32 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 6 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;◌++◌&quot; lib/src/List.antt | head -5; grep -n -A3 &quot;^\(abbrev \|unfoldable \)\?pub ◌++◌&quot; lib/src/List.antt</li>
+<li>$ cd ~/code/rattle/antt &amp;&amp; sed -n 115,130p lib/src/List.antt; grep -rn &quot;◌++◌ *:&quot; lib/src/List/*.antt | head</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +49 −2</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+49 −2</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,10 +1,10 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="ctx"> from std.Bool use Bool, cond, false, false≢true, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.Logic use inl, inr, ◌⊎◌</span><span class="del">-from std.List use List, [], ◌∷◌</span><span class="add">+from std.List use List, [], ◌++◌, ◌∷◌</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul</span><span class="del">-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌</span><span class="add">+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="ctx"> </span><span class="at">@@ -106,5 +106,52 @@ first_later c k (d ∷ x) h =</span><span class="ctx">     [ inl h1 ↦ suffix_here k x (and_r (eq c d) (k x) h1)</span><span class="ctx">     | inr h2 ↦ suffix_later k x (first_later c k x h2) ]</span><span class="ctx"> </span><span class="add">+-- A suffix where `k` holds is one where `k&#39;` holds, if `k` leads to a suffix of `k&#39;`.</span><span class="add">+suffix_mono : (k k&#39; : List ℕ → Bool) → ((u : List ℕ) → k u ≡ true → some_suffix k&#39; u ≡ true)</span><span class="add">+    → (x : List ℕ) → some_suffix k x ≡ true → some_suffix k&#39; x ≡ true</span><span class="add">+unfolding Means</span><span class="add">+suffix_mono k k&#39; f [] h = f [] h</span><span class="add">+suffix_mono k k&#39; f (d ∷ y) h =</span><span class="add">+  elim (or_case (k (d ∷ y)) (some_suffix k y) h)</span><span class="add">+    [ inl h1 ↦ f (d ∷ y) h1</span><span class="add">+    | inr h2 ↦ or_intro_r (k&#39; (d ∷ y)) (some_suffix k&#39; y) (suffix_mono k k&#39; f y h2) ]</span><span class="add">+</span><span class="add">+-- No `*` among these characters.</span><span class="add">+plain : List ℕ → Bool</span><span class="add">+plain [] = true</span><span class="add">+plain (c ∷ cs) = cond (eq c star) false (plain cs)</span><span class="add">+</span><span class="add">+plain_cons : (b x : Bool) → cond b false x ≡ true → (b ≡ false) × (x ≡ true)</span><span class="add">+plain_cons true x h = absurd (false≢true h)</span><span class="add">+plain_cons false x h = (refl, h)</span><span class="add">+</span><span class="add">+-- What a pattern character means, once it is known whether it is a `*`.</span><span class="add">+matches_star : (c : ℕ) (q u : List ℕ) → eq c star ≡ true → matches (c ∷ q) u ≡ some_suffix (matches q) u</span><span class="add">+unfolding Means</span><span class="add">+matches_star c q u e = ap (λ b. cond b (some_suffix (matches q) u) (first c (matches q) u)) e</span><span class="add">+</span><span class="add">+matches_plain : (c : ℕ) (q u : List ℕ) → eq c star ≡ false → matches (c ∷ q) u ≡ first c (matches q) u</span><span class="add">+unfolding Means</span><span class="add">+matches_plain c q u e = ap (λ b. cond b (some_suffix (matches q) u) (first c (matches q) u)) e</span><span class="add">+</span><span class="add">+-- A new `*` absorbs the old saved point: a match from it one character later, through</span><span class="add">+-- the plain characters `cs` matched since, goes through the new `*` too.</span><span class="add">+absorb : (cs : List ℕ) (c : ℕ) (q t : List ℕ) → plain cs ≡ true → eq c star ≡ true</span><span class="add">+    → later_from (matches (cs ++ (c ∷ q))) (cs ++ t) ≡ true → some_suffix (matches q) t ≡ true</span><span class="add">+unfolding later_from plain</span><span class="add">+absorb [] c q [] hp hc h = absurd (false≢true h)</span><span class="add">+absorb [] c q (e ∷ t) hp hc h =</span><span class="add">+  suffix_later (matches q) (e ∷ t)</span><span class="add">+    (suffix_mono (matches (c ∷ q)) (matches q)</span><span class="add">+      (λ u hu. subst (λ b. b ≡ true) (matches_star c q u hc) hu) t h)</span><span class="add">+absorb (c0 ∷ cs) c q t hp hc h =</span><span class="add">+  let hs : (eq c0 star ≡ false) × (plain cs ≡ true) = plain_cons (eq c0 star) (plain cs) hp in</span><span class="add">+  absorb cs c q t hs.1 hc</span><span class="add">+    (first_later c0 (matches (cs ++ (c ∷ q))) (cs ++ t)</span><span class="add">+      (suffix_mono (matches (c0 ∷ (cs ++ (c ∷ q)))) (first c0 (matches (cs ++ (c ∷ q))))</span><span class="add">+        (λ u hu. suffix_here (first c0 (matches (cs ++ (c ∷ q)))) u</span><span class="add">+          (subst (λ b. b ≡ true) (matches_plain c0 (cs ++ (c ∷ q)) u hs.0) hu))</span><span class="add">+        (cs ++ t) h))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-7" class="turn kept">
+<h2><a href="#turn-7">Turn 7</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:06 UTC, 39 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 7 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;≤ suc n\b\|≤ suc n)\|pub le_trans\|pub lt_irrefl\|le-suc :&quot; lib/src/Nat.antt | head; grep -n &quot;lt_irrefl\b&quot; lib/src/Nat.antt | head -2</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li class="failed">✗ $ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt <span class="err">→ Exit code 1 · src/Correct.antt:3:30: Scope: module `std.Logic` has no `¬◌` that can be named from here. `¬◌` is built in: if you mean that one, take it off this line · src/Correct.antt:198:15: goal ? in `correct` · p : List ℕ · t : List ℕ · ⊢ wildcard_match p t ≡ matches p t · src/Correct.antt: 27 d…</span></li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +42 −1</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+42 −1</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -3,7 +3,8 @@ from std.Bool use Bool, cond, false, false≢true, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.Logic use inl, inr, ◌⊎◌</span><span class="ctx"> from std.List use List, [], ◌++◌, ◌∷◌</span><span class="ctx"> from std.Option use Option, none, some</span><span class="del">-from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul</span><span class="add">+from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="add">+    ◌≤◌, ◌&lt;◌, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="ctx"> from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="at">@@ -153,5 +154,45 @@ absorb (c0 ∷ cs) c q t hp hc h =</span><span class="ctx">           (subst (λ b. b ≡ true) (matches_plain c0 (cs ++ (c ∷ q)) u hs.0) hu))</span><span class="ctx">         (cs ++ t) h))</span><span class="ctx"> </span><span class="add">+-- A Bool that is not `true` is `false`.</span><span class="add">+not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false</span><span class="add">+not_true true f = absurd (f refl)</span><span class="add">+not_true false f = refl</span><span class="add">+</span><span class="add">+-- A suffix where `k` holds is no longer than the text.</span><span class="add">+suffix_witness : (k : List ℕ → Bool) (w : List ℕ) → some_suffix k w ≡ true</span><span class="add">+    → (u : List ℕ) × (size u ≤ size w) × (k u ≡ true)</span><span class="add">+unfolding Means Loop</span><span class="add">+suffix_witness k [] h = ([], zero-le, h)</span><span class="add">+suffix_witness k (d ∷ y) h =</span><span class="add">+  elim (or_case (k (d ∷ y)) (some_suffix k y) h)</span><span class="add">+    [ inl h1 ↦ (d ∷ y, le_refl (suc (size y)), h1)</span><span class="add">+    | inr h2 ↦</span><span class="add">+        let r : (u : List ℕ) × (size u ≤ size y) × (k u ≡ true) = suffix_witness k y h2 in</span><span class="add">+        (r.0, le_trans r.1 (le-suc (size y)), r.2) ]</span><span class="add">+</span><span class="add">+-- Plain characters each take a character of the text.</span><span class="add">+plain_length : (cs p u : List ℕ) → plain cs ≡ true → matches (cs ++ p) u ≡ true → size cs ≤ size u</span><span class="add">+unfolding Loop Means plain</span><span class="add">+plain_length [] p u hp h = zero-le</span><span class="add">+plain_length (c ∷ cs) p [] hp h =</span><span class="add">+  absurd (false≢true (sym (matches_plain c (cs ++ p) [] (plain_cons (eq c star) (plain cs) hp).0) ∙ h))</span><span class="add">+plain_length (c ∷ cs) p (d ∷ u) hp h =</span><span class="add">+  let hs : (eq c star ≡ false) × (plain cs ≡ true) = plain_cons (eq c star) (plain cs) hp in</span><span class="add">+  suc-le-suc (plain_length cs p u hs.1</span><span class="add">+    (and_r (eq c d) (matches (cs ++ p) u) (sym (matches_plain c (cs ++ p) (d ∷ u) hs.0) ∙ h)))</span><span class="add">+</span><span class="add">+-- At the end of the text, the saved point promises nothing: the plain characters since</span><span class="add">+-- it are more than what is left after its first character.</span><span class="add">+no_later_end : (cs p : List ℕ) → plain cs ≡ true → later_from (matches (cs ++ p)) cs ≡ false</span><span class="add">+unfolding later_from Loop</span><span class="add">+no_later_end [] p hp = refl</span><span class="add">+no_later_end (c ∷ cs) p hp =</span><span class="add">+  not_true (some_suffix (matches ((c ∷ cs) ++ p)) cs)</span><span class="add">+    (λ h.</span><span class="add">+      let r : (u : List ℕ) × (size u ≤ size cs) × (matches ((c ∷ cs) ++ p) u ≡ true) =</span><span class="add">+        suffix_witness (matches ((c ∷ cs) ++ p)) cs h in</span><span class="add">+      lt_irrefl (size cs) (le_trans (plain_length (c ∷ cs) p r.0 hp r.2) r.1))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-8" class="turn kept">
+<h2><a href="#turn-8">Turn 8</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:06 UTC, 26 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 4 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -rn &quot;data Unit\|pub Unit\| tt\b&quot; lib/src/Logic.antt lib/src/Lib.antt | head -5; grep -n &quot;append_assoc\|append-nil&quot; lib/src/List/Basic.antt | head -4</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+</ol>
+</details>
+<h3>Changed 1 file, +47 −1</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+47 −1</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,7 +1,7 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="ctx"> from std.Bool use Bool, cond, false, false≢true, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.Logic use inl, inr, ◌⊎◌</span><span class="del">-from std.List use List, [], ◌++◌, ◌∷◌</span><span class="add">+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="ctx">     ◌≤◌, ◌&lt;◌, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="at">@@ -194,5 +194,51 @@ no_later_end (c ∷ cs) p hp =</span><span class="ctx">         suffix_witness (matches ((c ∷ cs) ++ p)) cs h in</span><span class="ctx">       lt_irrefl (size cs) (le_trans (plain_length (c ∷ cs) p r.0 hp r.2) r.1))</span><span class="ctx"> </span><span class="add">+-- The saved point, given by the plain characters matched since the last `*`: they are</span><span class="add">+-- followed by what is left of the pattern, and by what is left of the text.</span><span class="add">+saved : List ℕ → List ℕ → Option (List ℕ) → Option (List ℕ × List ℕ)</span><span class="add">+saved p t none = none</span><span class="add">+saved p t (some cs) = some (cs ++ p, cs ++ t)</span><span class="add">+</span><span class="add">+-- Whether those characters are plain.</span><span class="add">+plain_opt : Option (List ℕ) → Bool</span><span class="add">+plain_opt none = true</span><span class="add">+plain_opt (some cs) = plain cs</span><span class="add">+</span><span class="add">+-- A matched character joins them.</span><span class="add">+snoc_opt : Option (List ℕ) → ℕ → Option (List ℕ)</span><span class="add">+snoc_opt none c = none</span><span class="add">+snoc_opt (some cs) c = some (cs ++ (c ∷ []))</span><span class="add">+</span><span class="add">+eq_sound : (a b : ℕ) → eq a b ≡ true → a ≡ b</span><span class="add">+unfolding Means</span><span class="add">+eq_sound zero zero h = refl</span><span class="add">+eq_sound zero (suc b) h = absurd (false≢true h)</span><span class="add">+eq_sound (suc a) zero h = absurd (false≢true h)</span><span class="add">+eq_sound (suc a) (suc b) h = ap suc (eq_sound a b h)</span><span class="add">+</span><span class="add">+-- After a matched character the saved point is the same.</span><span class="add">+saved_char : (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → eq c d ≡ true</span><span class="add">+    → saved (c ∷ p) (d ∷ t) oc ≡ saved p t (snoc_opt oc c)</span><span class="add">+unfolding saved snoc_opt</span><span class="add">+saved_char c d p t none h = refl</span><span class="add">+saved_char c d p t (some cs) h =</span><span class="add">+  rw (append_assoc cs (c ∷ []) p, append_assoc cs (c ∷ []) t, eq_sound c d h) refl</span><span class="add">+</span><span class="add">+-- And its characters stay plain.</span><span class="add">+plain_snoc : (cs : List ℕ) (c : ℕ) → plain cs ≡ true → eq c star ≡ false</span><span class="add">+    → plain (cs ++ (c ∷ [])) ≡ true</span><span class="add">+unfolding plain</span><span class="add">+plain_snoc [] c hp hc = ap (λ b. cond b false true) hc</span><span class="add">+plain_snoc (c0 ∷ cs) c hp hc =</span><span class="add">+  let hs : (eq c0 star ≡ false) × (plain cs ≡ true) = plain_cons (eq c0 star) (plain cs) hp in</span><span class="add">+  ap (λ b. cond b false (plain (cs ++ (c ∷ [])))) hs.0 ∙ plain_snoc cs c hs.1 hc</span><span class="add">+</span><span class="add">+plain_opt_snoc : (oc : Option (List ℕ)) (c : ℕ) → plain_opt oc ≡ true → eq c star ≡ false</span><span class="add">+    → plain_opt (snoc_opt oc c) ≡ true</span><span class="add">+unfolding plain_opt snoc_opt</span><span class="add">+plain_opt_snoc none c hp hc = refl</span><span class="add">+plain_opt_snoc (some cs) c hp hc = plain_snoc cs c hp hc</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-9" class="turn kept">
+<h2><a href="#turn-9">Turn 9</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:07 UTC, 27 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 5 calls</summary>
+<ol class="ran">
+<li>$ cd ~/code/rattle/antt &amp;&amp; grep -n &quot;le-add_left\|le-add_right\|add-le-add :\|mul-le-mul\|mul_le_mul&quot; lib/src/Nat.antt | head</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ cd /home/devdoc83/code/termaxa-wildcard &amp;&amp; antt check --allow-holes src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -1</li>
+</ol>
+</details>
+<h3>Changed 1 file, +12 −1</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+12 −1</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -4,7 +4,7 @@ from std.Logic use inl, inr, ◌⊎◌</span><span class="ctx"> from std.List use List, [], ◌++◌, ◌∷◌, append_assoc</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="del">-    ◌≤◌, ◌&lt;◌, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="add">+    ◌≤◌, ◌&lt;◌, le-add_left, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="ctx"> from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="at">@@ -240,5 +240,16 @@ unfolding plain_opt snoc_opt</span><span class="ctx"> plain_opt_snoc none c hp hc = refl</span><span class="ctx"> plain_opt_snoc (some cs) c hp hc = plain_snoc cs c hp hc</span><span class="ctx"> </span><span class="add">+-- Going back to the saved point brings the measure down: the text it can still go back</span><span class="add">+-- over is a character shorter.</span><span class="add">+meas_back : (sp st p t : List ℕ) (e : ℕ)</span><span class="add">+    → suc (meas sp st (some (sp, st))) ≤ meas p t (some (sp, e ∷ st))</span><span class="add">+unfolding meas Loop</span><span class="add">+meas_back sp st p t e =</span><span class="add">+  subst (λ x. suc (size sp + size st * suc (size sp)) ≤ x)</span><span class="add">+    (sym (ap (λ x. size p + x)</span><span class="add">+      (suc-mul (size st) (suc (size sp)) ∙ ap suc (add_comm (size st * suc (size sp)) (size sp)))))</span><span class="add">+    (le-add_left (suc (size sp + size st * suc (size sp))) (size p))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-10" class="turn kept">
+<h2><a href="#turn-10">Turn 10</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:18 UTC, 19 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 3 calls</summary>
+<ol class="ran">
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -5</li>
+</ol>
+</details>
+<h3>Changed 1 file, +22 −1</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+22 −1</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -4,7 +4,7 @@ from std.Logic use inl, inr, ◌⊎◌</span><span class="ctx"> from std.List use List, [], ◌++◌, ◌∷◌, append_assoc</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="del">-    ◌≤◌, ◌&lt;◌, le-add_left, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="add">+    ◌≤◌, ◌&lt;◌, add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="ctx"> from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="at">@@ -251,5 +251,26 @@ meas_back sp st p t e =</span><span class="ctx">       (suc-mul (size st) (suc (size sp)) ∙ ap suc (add_comm (size st * suc (size sp)) (size sp)))))</span><span class="ctx">     (le-add_left (suc (size sp + size st * suc (size sp))) (size p))</span><span class="ctx"> </span><span class="add">+-- A matched character brings the measure down: with a saved point, by the pattern&#39;s</span><span class="add">+-- character; without one, by more.</span><span class="add">+meas_char_some : (c d : ℕ) (p t sp st : List ℕ)</span><span class="add">+    → suc (meas p t (some (sp, st))) ≤ meas (c ∷ p) (d ∷ t) (some (sp, st))</span><span class="add">+unfolding meas Loop</span><span class="add">+meas_char_some c d p t sp st =</span><span class="add">+  subst (λ x. suc (size p + size st * suc (size sp)) ≤ x)</span><span class="add">+    (sym (suc-add (size p) (size st * suc (size sp))))</span><span class="add">+    (le_refl (suc (size p + size st * suc (size sp))))</span><span class="add">+</span><span class="add">+meas_char_none : (c d : ℕ) (p t : List ℕ) → suc (meas p t none) ≤ meas (c ∷ p) (d ∷ t) none</span><span class="add">+unfolding meas Loop</span><span class="add">+meas_char_none c d p t =</span><span class="add">+  subst (λ x. x ≤ suc (size p) + suc (size t) * suc (suc (size p)))</span><span class="add">+    (suc-add (size p) (size t * suc (size p)))</span><span class="add">+    (add-le-add (le_refl (suc (size p)))</span><span class="add">+      (le_trans (le-add_right (size t * suc (size p)) (size t))</span><span class="add">+        (subst (λ x. size t * suc (suc (size p)) ≤ x)</span><span class="add">+          (sym (suc-mul (size t) (suc (suc (size p)))))</span><span class="add">+          (le-add_right (size t * suc (suc (size p))) (suc (suc (size p)))))))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-11" class="turn kept">
+<h2><a href="#turn-11">Turn 11</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:18 UTC, 23 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 4 calls</summary>
+<ol class="ran">
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -25</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -25</li>
+</ol>
+</details>
+<h3>Changed 1 file, +34 −0</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+34 −0</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -272,5 +272,39 @@ meas_char_none c d p t =</span><span class="ctx">           (sym (suc-mul (size t) (suc (suc (size p)))))</span><span class="ctx">           (le-add_right (size t * suc (suc (size p))) (suc (suc (size p)))))))</span><span class="ctx"> </span><span class="add">+-- Products grow with their factors.</span><span class="add">+mul_le_right : (a : ℕ) {b c : ℕ} → b ≤ c → a * b ≤ a * c</span><span class="add">+mul_le_right a {b = zero} {c} h = zero-le</span><span class="add">+mul_le_right a {b = suc b} {c = zero} h = elim h [ ]</span><span class="add">+mul_le_right a {b = suc b} {c = suc c} (suc-le-suc h) =</span><span class="add">+  add-le-add (mul_le_right a h) (le_refl a)</span><span class="add">+</span><span class="add">+mul_le_left : {a a&#39; : ℕ} (b : ℕ) → a ≤ a&#39; → a * b ≤ a&#39; * b</span><span class="add">+mul_le_left zero h = zero-le</span><span class="add">+mul_le_left (suc b) h = add-le-add (mul_le_left b h) h</span><span class="add">+</span><span class="add">+size_append_le : (cs x : List ℕ) → size x ≤ size (cs ++ x)</span><span class="add">+unfolding Loop</span><span class="add">+size_append_le [] x = le_refl (size x)</span><span class="add">+size_append_le (c ∷ cs) x = le_trans (size_append_le cs x) (le-suc (size (cs ++ x)))</span><span class="add">+</span><span class="add">+-- `a + X` is below `suc a + Y` when `X` is below `Y`.</span><span class="add">+step_le : (a X Y : ℕ) → X ≤ Y → suc (a + X) ≤ suc a + Y</span><span class="add">+step_le a X Y h = subst (λ x. x ≤ suc a + Y) (suc-add a X) (add-le-add (le_refl (suc a)) h)</span><span class="add">+</span><span class="add">+-- A new `*` brings the measure down: the saved point it makes is no longer, in pattern</span><span class="add">+-- or in text, than the one before it.</span><span class="add">+meas_star : (c : ℕ) (p t : List ℕ) (oc : Option (List ℕ))</span><span class="add">+    → suc (meas p t (some (p, t))) ≤ meas (c ∷ p) t (saved (c ∷ p) t oc)</span><span class="add">+unfolding meas saved Loop</span><span class="add">+meas_star c p t none =</span><span class="add">+  step_le (size p) (size t * suc (size p)) (size t * suc (suc (size p)))</span><span class="add">+    (le-add_right (size t * suc (size p)) (size t))</span><span class="add">+meas_star c p t (some cs) =</span><span class="add">+  step_le (size p) (size t * suc (size p)) (size (cs ++ t) * suc (size (cs ++ (c ∷ p))))</span><span class="add">+    (le_trans (mul_le_left (suc (size p)) (size_append_le cs t))</span><span class="add">+      (mul_le_right (size (cs ++ t))</span><span class="add">+        (suc-le-suc (le_trans (le-suc (size p)) (size_append_le cs (c ∷ p))))))</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-12" class="turn kept">
+<h2><a href="#turn-12">Turn 12</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:18 UTC, 1 min, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 7 calls</summary>
+<ol class="ran">
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -40</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --allow-holes --no-cache src/Correct.antt 2&gt;&amp;1 | tail -10</li>
+</ol>
+</details>
+<h3>Changed 1 file, +101 −3</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+101 −3</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -1,12 +1,12 @@</span><span class="ctx"> -- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.</span><span class="ctx"> from std.Bool use Bool, cond, false, false≢true, true, ◌&amp;&amp;◌, ◌||◌</span><span class="ctx"> from std.Logic use inl, inr, ◌⊎◌</span><span class="del">-from std.List use List, [], ◌++◌, ◌∷◌, append_assoc</span><span class="add">+from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="del">-    ◌≤◌, ◌&lt;◌, add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le</span><span class="add">+    ◌≤◌, ◌&lt;◌, add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le, le_of_suc-le-suc</span><span class="ctx"> from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="del">-from wildcard.Matcher use wildcard_match, only_stars, add, mul, size, rounds, Loop</span><span class="add">+from wildcard.Matcher use wildcard_match, only_stars, back_to, run, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="ctx"> </span><span class="ctx"> -- `cond b x false` is `b &amp;&amp; x`.</span><span class="at">@@ -306,5 +306,103 @@ meas_star c p t (some cs) =</span><span class="ctx">       (mul_le_right (size (cs ++ t))</span><span class="ctx">         (suc-le-suc (le_trans (le-suc (size p)) (size_append_le cs (c ∷ p))))))</span><span class="ctx"> </span><span class="add">+-- The loop&#39;s answer from a state, with `n` rounds that are enough.</span><span class="add">+abbrev Good : ℕ → Type 0</span><span class="add">+Good n = (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true</span><span class="add">+    → suc (meas p t (saved p t oc)) ≤ n</span><span class="add">+    → run n p t (saved p t oc) ≡ (matches p t || later (saved p t oc))</span><span class="add">+</span><span class="add">+-- `s` swallows `l` when `l` leads to `s`.</span><span class="add">+or_absorb : (s l : Bool) → (l ≡ true → s ≡ true) → s ≡ (s || l)</span><span class="add">+or_absorb true l f = refl</span><span class="add">+or_absorb false true f = f refl</span><span class="add">+or_absorb false false f = refl</span><span class="add">+</span><span class="add">+-- At the end of the text.</span><span class="add">+end_case : (p : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true</span><span class="add">+    → only_stars p ≡ (matches p [] || later (saved p [] oc))</span><span class="add">+unfolding saved later plain_opt</span><span class="add">+end_case p none hp = only_stars_matches p ∙ sym (or_false (matches p []))</span><span class="add">+end_case p (some cs) hp =</span><span class="add">+  only_stars_matches p ∙ sym (or_false (matches p []))</span><span class="add">+    ∙ ap (λ x. matches p [] || x)</span><span class="add">+        (sym (no_later_end cs p hp) ∙ ap (later_from (matches (cs ++ p))) (sym (append-nil cs)))</span><span class="add">+</span><span class="add">+-- Going back to a saved point.</span><span class="add">+back_sp : (n : ℕ) → Good n → (sp st p t : List ℕ) (e : ℕ) → meas p t (some (sp, e ∷ st)) ≤ n</span><span class="add">+    → back_to (run n) (some (sp, e ∷ st)) ≡ later (some (sp, e ∷ st))</span><span class="add">+unfolding Loop saved later later_from plain_opt plain</span><span class="add">+back_sp n ih sp st p t e h =</span><span class="add">+  ih sp st (some []) refl (le_trans (meas_back sp st p t e) h)</span><span class="add">+    ∙ sym (some_suffix_split (matches sp) st)</span><span class="add">+</span><span class="add">+back_case : (n : ℕ) → Good n → (p : List ℕ) (d : ℕ) (t : List ℕ) (oc : Option (List ℕ))</span><span class="add">+    → meas p (d ∷ t) (saved p (d ∷ t) oc) ≤ n</span><span class="add">+    → back_to (run n) (saved p (d ∷ t) oc) ≡ later (saved p (d ∷ t) oc)</span><span class="add">+unfolding Loop saved later</span><span class="add">+back_case n ih p d t none h = refl</span><span class="add">+back_case n ih p d t (some []) h = back_sp n ih p t p (d ∷ t) d h</span><span class="add">+back_case n ih p d t (some (c0 ∷ cs)) h =</span><span class="add">+  back_sp n ih (c0 ∷ (cs ++ p)) (cs ++ (d ∷ t)) p (d ∷ t) c0 h</span><span class="add">+</span><span class="add">+-- A saved point that a new `*` replaces promised nothing more.</span><span class="add">+absorb_opt : (c : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true</span><span class="add">+    → eq c star ≡ true → later (saved (c ∷ p) t oc) ≡ true → some_suffix (matches p) t ≡ true</span><span class="add">+unfolding saved later plain_opt</span><span class="add">+absorb_opt c p t none hp hc h = absurd (false≢true h)</span><span class="add">+absorb_opt c p t (some cs) hp hc h = absorb cs c p t hp hc h</span><span class="add">+</span><span class="add">+meas_char_any : (c d : ℕ) (p t : List ℕ) (b : Option (List ℕ × List ℕ))</span><span class="add">+    → suc (meas p t b) ≤ meas (c ∷ p) (d ∷ t) b</span><span class="add">+meas_char_any c d p t none = meas_char_none c d p t</span><span class="add">+meas_char_any c d p t (some (sp, st)) = meas_char_some c d p t sp st</span><span class="add">+</span><span class="add">+-- A `*`.</span><span class="add">+star_case : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))</span><span class="add">+    → plain_opt oc ≡ true → eq c star ≡ true</span><span class="add">+    → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n</span><span class="add">+    → run n p (d ∷ t) (some (p, d ∷ t))</span><span class="add">+      ≡ (some_suffix (matches p) (d ∷ t) || later (saved (c ∷ p) (d ∷ t) oc))</span><span class="add">+unfolding saved later plain_opt plain</span><span class="add">+star_case n ih c d p t oc hp hc h =</span><span class="add">+  ih p (d ∷ t) (some []) refl (le_trans (meas_star c p (d ∷ t) oc) h)</span><span class="add">+    ∙ sym (some_suffix_split (matches p) (d ∷ t))</span><span class="add">+    ∙ or_absorb (some_suffix (matches p) (d ∷ t)) (later (saved (c ∷ p) (d ∷ t) oc))</span><span class="add">+        (absorb_opt c p (d ∷ t) oc hp hc)</span><span class="add">+</span><span class="add">+-- A matched character.</span><span class="add">+char_case : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))</span><span class="add">+    → plain_opt oc ≡ true → eq c star ≡ false → eq c d ≡ true</span><span class="add">+    → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n</span><span class="add">+    → run n p t (saved (c ∷ p) (d ∷ t) oc) ≡ (matches p t || later (saved (c ∷ p) (d ∷ t) oc))</span><span class="add">+char_case n ih c d p t oc hp hs hd h =</span><span class="add">+  rw (saved_char c d p t oc hd)</span><span class="add">+    (ih p t (snoc_opt oc c) (plain_opt_snoc oc c hp hs)</span><span class="add">+      (le_trans (meas_char_any c d p t (saved p t (snoc_opt oc c)))</span><span class="add">+        (subst (λ b. meas (c ∷ p) (d ∷ t) b ≤ n) (saved_char c d p t oc hd) h)))</span><span class="add">+</span><span class="add">+-- One round on a pattern character and a text character, by what `eq` says.</span><span class="add">+main_cons : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))</span><span class="add">+    → plain_opt oc ≡ true → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n</span><span class="add">+    → (bs bd : Bool) → eq c star ≡ bs → eq c d ≡ bd</span><span class="add">+    → cond bs (run n p (d ∷ t) (some (p, d ∷ t)))</span><span class="add">+        (cond bd (run n p t (saved (c ∷ p) (d ∷ t) oc)) (back_to (run n) (saved (c ∷ p) (d ∷ t) oc)))</span><span class="add">+      ≡ (cond bs (some_suffix (matches p) (d ∷ t)) (bd &amp;&amp; matches p t)</span><span class="add">+          || later (saved (c ∷ p) (d ∷ t) oc))</span><span class="add">+main_cons n ih c d p t oc hp h true bd es ed = star_case n ih c d p t oc hp es h</span><span class="add">+main_cons n ih c d p t oc hp h false true es ed = char_case n ih c d p t oc hp es ed h</span><span class="add">+main_cons n ih c d p t oc hp h false false es ed = back_case n ih (c ∷ p) d t oc h</span><span class="add">+</span><span class="add">+-- The loop, from any state of this form, with enough rounds.</span><span class="add">+main : (n : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true</span><span class="add">+    → suc (meas p t (saved p t oc)) ≤ n</span><span class="add">+    → run n p t (saved p t oc) ≡ (matches p t || later (saved p t oc))</span><span class="add">+unfolding Loop Means</span><span class="add">+main zero p t oc hp h = elim h [ ]</span><span class="add">+main (suc n) p [] oc hp h = end_case p oc hp</span><span class="add">+main (suc n) [] (d ∷ t) oc hp h = back_case n (main n) [] d t oc (le_of_suc-le-suc h)</span><span class="add">+main (suc n) (c ∷ p) (d ∷ t) oc hp h =</span><span class="add">+  main_cons n (main n) c d p t oc hp (le_of_suc-le-suc h) (eq c star) (eq c d) refl refl</span><span class="add">+</span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="ctx"> correct p t = ?</span></pre>
+</details>
+</section>
+<section id="turn-13" class="turn kept">
+<h2><a href="#turn-13">Turn 13</a> <span class="mark">✓</span> <span class="standing">kept by Odnu</span></h2>
+<p class="meta">2026-12-20 06:20 UTC, 12 s, ended done</p>
+<h3>Asked</h3>
+<pre class="asked">Take the next step on TASK.md: prove one lemma that the proof needs, or fill one hole. Check it with antt, then stop and say in one line what is left.</pre>
+<h3>Notes</h3>
+<div class="note"><div class="by">• odnu</div><pre>Checks passed: every proof so far, from scratch (1 s).</pre></div>
+<details open><summary>Ran 5 calls</summary>
+<ol class="ran">
+<li>edit src/Correct.antt</li>
+<li class="failed">✗ $ antt check --no-cache src; echo exit=$? <span class="err">→ Permission to use Bash has been denied because Claude Code is running in don&#39;t ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this den…</span></li>
+<li>$ antt check --no-cache src</li>
+<li>edit src/Correct.antt</li>
+<li>$ antt check --no-cache src</li>
+</ol>
+</details>
+<h3>Changed 1 file, +6 −2</h3>
+<ul class="files">
+<li><code>src/Correct.antt</code> <span class="counts">+6 −2</span></li>
+</ul>
+<details open><summary>Diff</summary>
+<pre class="diff"><span class="h">diff --git a/src/Correct.antt b/src/Correct.antt</span><span class="h">--- a/src/Correct.antt</span><span class="h">+++ b/src/Correct.antt</span><span class="at">@@ -4,7 +4,7 @@ from std.Logic use inl, inr, ◌⊎◌</span><span class="ctx"> from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc</span><span class="ctx"> from std.Option use Option, none, some</span><span class="ctx"> from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,</span><span class="del">-    ◌≤◌, ◌&lt;◌, add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le, le_of_suc-le-suc</span><span class="add">+    ◌≤◌,add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le, le_of_suc-le-suc</span><span class="ctx"> from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌</span><span class="ctx"> from wildcard.Matcher use wildcard_match, only_stars, back_to, run, add, mul, size, rounds, Loop</span><span class="ctx"> from wildcard.Spec use matches, eq, star, some_suffix, first, Means</span><span class="at">@@ -405,4 +405,8 @@ main (suc n) (c ∷ p) (d ∷ t) oc hp h =</span><span class="ctx">   main_cons n (main n) c d p t oc hp (le_of_suc-le-suc h) (eq c star) (eq c d) refl refl</span><span class="ctx"> </span><span class="ctx"> pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t</span><span class="del">-correct p t = ?</span><span class="add">+unfolding wildcard_match saved later plain_opt</span><span class="add">+correct p t =</span><span class="add">+  main (rounds p t) p t none refl</span><span class="add">+    (subst (λ x. suc (meas p t none) ≤ x) (sym (rounds_meas p t)) (le-suc (suc (meas p t none))))</span><span class="add">+    ∙ or_false (matches p t)</span></pre>
+</details>
+</section>
+<footer>Made with <code>odnu replay</code> on 2026-12-20 06:21 UTC. <a href="https://odnu.dev">Odnu</a> runs coding agents in terminals and records each turn.</footer>
+</main>
+</body>
+</html>

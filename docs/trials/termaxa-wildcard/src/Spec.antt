@@ -1,0 +1,40 @@
+-- Spec.antt: what a pattern means, written to be read rather than to be fast.
+-- This file is the statement. A turn that changes it waits for you (.odnu.toml).
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Nat use suc, zero, ℕ
+
+-- A character is its number, as Rust's `char` is a Unicode scalar value: `b'*'`, the
+-- pattern's star, is 42.
+unfoldable pub star : ℕ
+star = 42
+
+unfoldable pub eq : ℕ → ℕ → Bool
+eq zero zero = true
+eq zero (suc m) = false
+eq (suc n) zero = false
+eq (suc n) (suc m) = eq n m
+
+unfoldable pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (d ∷ t) = false
+
+-- Whether `k` holds of `t`, or of what follows one of its characters.
+unfoldable pub some_suffix : (List ℕ → Bool) → List ℕ → Bool
+some_suffix k [] = k []
+some_suffix k (d ∷ t) = k (d ∷ t) || some_suffix k t
+
+-- Whether `t` begins with the character `c`, and `k` holds of what follows it.
+unfoldable pub first : ℕ → (List ℕ → Bool) → List ℕ → Bool
+first c k [] = false
+first c k (d ∷ t) = eq c d && k t
+
+-- Whether the text `t` matches the pattern `p`: every `*` of `p` stands for any run of
+-- characters, the empty one too, and every other character for itself. A `*` in `t` is
+-- a character like any other: only the pattern's stand for runs.
+unfoldable pub matches : List ℕ → List ℕ → Bool
+matches [] t = is_empty t
+matches (c ∷ p) t = cond (eq c star) (some_suffix (matches p) t) (first c (matches p) t)
+
+-- For a proof that has to compute with the statement.
+pub unfolding Means = (matches, some_suffix, first, is_empty, eq, star)

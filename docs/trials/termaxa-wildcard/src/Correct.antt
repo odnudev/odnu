@@ -1,0 +1,412 @@
+-- Correct.antt: the proof, and the only file to change. Write helper lemmas here too.
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc
+from std.Option use Option, none, some
+from std.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, add_comm, suc-add, suc-mul, zero-add, zero-mul,
+    ◌≤◌,add-le-add, le-add_left, le-add_right, le-suc, le_refl, le_trans, lt_irrefl, suc-le-suc, zero-le, le_of_suc-le-suc
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from wildcard.Matcher use wildcard_match, only_stars, back_to, run, add, mul, size, rounds, Loop
+from wildcard.Spec use matches, eq, star, some_suffix, first, Means
+
+-- `cond b x false` is `b && x`.
+cond_false : (b x : Bool) → cond b x false ≡ (b && x)
+cond_false true x = refl
+cond_false false x = refl
+
+-- At the end of the text, the second `while` is the statement.
+only_stars_matches : (p : List ℕ) → only_stars p ≡ matches p []
+unfolding Loop Means
+only_stars_matches [] = refl
+only_stars_matches (c ∷ p) =
+  ap (λ y. eq c star && y) (only_stars_matches p) ∙ sym (cond_false (eq c star) (matches p []))
+
+-- `b || false` is `b`.
+or_false : (b : Bool) → (b || false) ≡ b
+or_false true = refl
+or_false false = refl
+
+-- Whether `k` holds of what follows the first character of `t`, or later still.
+later_from : (List ℕ → Bool) → List ℕ → Bool
+later_from k [] = false
+later_from k (e ∷ st) = some_suffix k st
+
+-- What the saved point promises: a match from it, one character later.
+later : Option (List ℕ × List ℕ) → Bool
+later none = false
+later (some (sp, st)) = later_from (matches sp) st
+
+-- A suffix is the whole text, or one that starts a character later.
+some_suffix_split : (k : List ℕ → Bool) (t : List ℕ) → some_suffix k t ≡ (k t || later_from k t)
+unfolding Means later_from
+some_suffix_split k [] = sym (or_false (k []))
+some_suffix_split k (d ∷ t) = refl
+
+-- The loop's own arithmetic is std's, so that std.Nat's lemmas bound `rounds`.
+add_is : (a b : ℕ) → add a b ≡ a + b
+unfolding Loop
+add_is zero b = sym (zero-add b)
+add_is (suc a) b = ap suc (add_is a b) ∙ sym (suc-add a b)
+
+mul_is : (a b : ℕ) → mul a b ≡ a * b
+unfolding Loop
+mul_is zero b = sym (zero-mul b)
+mul_is (suc a) b =
+  add_is b (mul a b) ∙ ap (λ x. b + x) (mul_is a b) ∙ add_comm b (a * b) ∙ sym (suc-mul a b)
+
+-- A measure of the loop's state that each round brings down: the pattern left, and for
+-- each character of text that the saved point can still go back over, a whole pattern.
+meas : List ℕ → List ℕ → Option (List ℕ × List ℕ) → ℕ
+meas p t none = size p + size t * suc (size p)
+meas p t (some (sp, st)) = size p + size st * suc (size sp)
+
+-- `rounds` is two more than the measure of the starting state.
+rounds_meas : (p t : List ℕ) → rounds p t ≡ suc (suc (meas p t none))
+unfolding Loop meas
+rounds_meas p t =
+  ap (λ x. suc (suc x))
+    (add_is (size p) (mul (size t) (suc (size p)))
+      ∙ ap (λ x. size p + x) (mul_is (size t) (suc (size p))))
+
+-- Little facts of `||`, as equations to `true`.
+or_intro_l : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_intro_l true b h = refl
+or_intro_l false b h = absurd (false≢true h)
+
+or_intro_r : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_intro_r true b h = refl
+or_intro_r false b h = h
+
+or_case : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or_case true b h = inl refl
+or_case false b h = inr h
+
+and_r : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_r true b h = h
+and_r false b h = absurd (false≢true h)
+
+-- A match on the text itself is a match on a suffix.
+suffix_here : (k : List ℕ → Bool) (x : List ℕ) → k x ≡ true → some_suffix k x ≡ true
+unfolding Means
+suffix_here k [] h = h
+suffix_here k (e ∷ y) h = or_intro_l (k (e ∷ y)) (some_suffix k y) h
+
+-- So is a match one character later.
+suffix_later : (k : List ℕ → Bool) (x : List ℕ) → later_from k x ≡ true → some_suffix k x ≡ true
+unfolding Means later_from
+suffix_later k [] h = absurd (false≢true h)
+suffix_later k (e ∷ y) h = or_intro_r (k (e ∷ y)) (some_suffix k y) h
+
+-- A suffix that begins with a character leaves a suffix one character later.
+first_later : (c : ℕ) (k : List ℕ → Bool) (w : List ℕ)
+    → some_suffix (first c k) w ≡ true → later_from k w ≡ true
+unfolding Means later_from
+first_later c k [] h = absurd (false≢true h)
+first_later c k (d ∷ x) h =
+  elim (or_case (eq c d && k x) (some_suffix (first c k) x) h)
+    [ inl h1 ↦ suffix_here k x (and_r (eq c d) (k x) h1)
+    | inr h2 ↦ suffix_later k x (first_later c k x h2) ]
+
+-- A suffix where `k` holds is one where `k'` holds, if `k` leads to a suffix of `k'`.
+suffix_mono : (k k' : List ℕ → Bool) → ((u : List ℕ) → k u ≡ true → some_suffix k' u ≡ true)
+    → (x : List ℕ) → some_suffix k x ≡ true → some_suffix k' x ≡ true
+unfolding Means
+suffix_mono k k' f [] h = f [] h
+suffix_mono k k' f (d ∷ y) h =
+  elim (or_case (k (d ∷ y)) (some_suffix k y) h)
+    [ inl h1 ↦ f (d ∷ y) h1
+    | inr h2 ↦ or_intro_r (k' (d ∷ y)) (some_suffix k' y) (suffix_mono k k' f y h2) ]
+
+-- No `*` among these characters.
+plain : List ℕ → Bool
+plain [] = true
+plain (c ∷ cs) = cond (eq c star) false (plain cs)
+
+plain_cons : (b x : Bool) → cond b false x ≡ true → (b ≡ false) × (x ≡ true)
+plain_cons true x h = absurd (false≢true h)
+plain_cons false x h = (refl, h)
+
+-- What a pattern character means, once it is known whether it is a `*`.
+matches_star : (c : ℕ) (q u : List ℕ) → eq c star ≡ true → matches (c ∷ q) u ≡ some_suffix (matches q) u
+unfolding Means
+matches_star c q u e = ap (λ b. cond b (some_suffix (matches q) u) (first c (matches q) u)) e
+
+matches_plain : (c : ℕ) (q u : List ℕ) → eq c star ≡ false → matches (c ∷ q) u ≡ first c (matches q) u
+unfolding Means
+matches_plain c q u e = ap (λ b. cond b (some_suffix (matches q) u) (first c (matches q) u)) e
+
+-- A new `*` absorbs the old saved point: a match from it one character later, through
+-- the plain characters `cs` matched since, goes through the new `*` too.
+absorb : (cs : List ℕ) (c : ℕ) (q t : List ℕ) → plain cs ≡ true → eq c star ≡ true
+    → later_from (matches (cs ++ (c ∷ q))) (cs ++ t) ≡ true → some_suffix (matches q) t ≡ true
+unfolding later_from plain
+absorb [] c q [] hp hc h = absurd (false≢true h)
+absorb [] c q (e ∷ t) hp hc h =
+  suffix_later (matches q) (e ∷ t)
+    (suffix_mono (matches (c ∷ q)) (matches q)
+      (λ u hu. subst (λ b. b ≡ true) (matches_star c q u hc) hu) t h)
+absorb (c0 ∷ cs) c q t hp hc h =
+  let hs : (eq c0 star ≡ false) × (plain cs ≡ true) = plain_cons (eq c0 star) (plain cs) hp in
+  absorb cs c q t hs.1 hc
+    (first_later c0 (matches (cs ++ (c ∷ q))) (cs ++ t)
+      (suffix_mono (matches (c0 ∷ (cs ++ (c ∷ q)))) (first c0 (matches (cs ++ (c ∷ q))))
+        (λ u hu. suffix_here (first c0 (matches (cs ++ (c ∷ q)))) u
+          (subst (λ b. b ≡ true) (matches_plain c0 (cs ++ (c ∷ q)) u hs.0) hu))
+        (cs ++ t) h))
+
+-- A Bool that is not `true` is `false`.
+not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+not_true true f = absurd (f refl)
+not_true false f = refl
+
+-- A suffix where `k` holds is no longer than the text.
+suffix_witness : (k : List ℕ → Bool) (w : List ℕ) → some_suffix k w ≡ true
+    → (u : List ℕ) × (size u ≤ size w) × (k u ≡ true)
+unfolding Means Loop
+suffix_witness k [] h = ([], zero-le, h)
+suffix_witness k (d ∷ y) h =
+  elim (or_case (k (d ∷ y)) (some_suffix k y) h)
+    [ inl h1 ↦ (d ∷ y, le_refl (suc (size y)), h1)
+    | inr h2 ↦
+        let r : (u : List ℕ) × (size u ≤ size y) × (k u ≡ true) = suffix_witness k y h2 in
+        (r.0, le_trans r.1 (le-suc (size y)), r.2) ]
+
+-- Plain characters each take a character of the text.
+plain_length : (cs p u : List ℕ) → plain cs ≡ true → matches (cs ++ p) u ≡ true → size cs ≤ size u
+unfolding Loop Means plain
+plain_length [] p u hp h = zero-le
+plain_length (c ∷ cs) p [] hp h =
+  absurd (false≢true (sym (matches_plain c (cs ++ p) [] (plain_cons (eq c star) (plain cs) hp).0) ∙ h))
+plain_length (c ∷ cs) p (d ∷ u) hp h =
+  let hs : (eq c star ≡ false) × (plain cs ≡ true) = plain_cons (eq c star) (plain cs) hp in
+  suc-le-suc (plain_length cs p u hs.1
+    (and_r (eq c d) (matches (cs ++ p) u) (sym (matches_plain c (cs ++ p) (d ∷ u) hs.0) ∙ h)))
+
+-- At the end of the text, the saved point promises nothing: the plain characters since
+-- it are more than what is left after its first character.
+no_later_end : (cs p : List ℕ) → plain cs ≡ true → later_from (matches (cs ++ p)) cs ≡ false
+unfolding later_from Loop
+no_later_end [] p hp = refl
+no_later_end (c ∷ cs) p hp =
+  not_true (some_suffix (matches ((c ∷ cs) ++ p)) cs)
+    (λ h.
+      let r : (u : List ℕ) × (size u ≤ size cs) × (matches ((c ∷ cs) ++ p) u ≡ true) =
+        suffix_witness (matches ((c ∷ cs) ++ p)) cs h in
+      lt_irrefl (size cs) (le_trans (plain_length (c ∷ cs) p r.0 hp r.2) r.1))
+
+-- The saved point, given by the plain characters matched since the last `*`: they are
+-- followed by what is left of the pattern, and by what is left of the text.
+saved : List ℕ → List ℕ → Option (List ℕ) → Option (List ℕ × List ℕ)
+saved p t none = none
+saved p t (some cs) = some (cs ++ p, cs ++ t)
+
+-- Whether those characters are plain.
+plain_opt : Option (List ℕ) → Bool
+plain_opt none = true
+plain_opt (some cs) = plain cs
+
+-- A matched character joins them.
+snoc_opt : Option (List ℕ) → ℕ → Option (List ℕ)
+snoc_opt none c = none
+snoc_opt (some cs) c = some (cs ++ (c ∷ []))
+
+eq_sound : (a b : ℕ) → eq a b ≡ true → a ≡ b
+unfolding Means
+eq_sound zero zero h = refl
+eq_sound zero (suc b) h = absurd (false≢true h)
+eq_sound (suc a) zero h = absurd (false≢true h)
+eq_sound (suc a) (suc b) h = ap suc (eq_sound a b h)
+
+-- After a matched character the saved point is the same.
+saved_char : (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → eq c d ≡ true
+    → saved (c ∷ p) (d ∷ t) oc ≡ saved p t (snoc_opt oc c)
+unfolding saved snoc_opt
+saved_char c d p t none h = refl
+saved_char c d p t (some cs) h =
+  rw (append_assoc cs (c ∷ []) p, append_assoc cs (c ∷ []) t, eq_sound c d h) refl
+
+-- And its characters stay plain.
+plain_snoc : (cs : List ℕ) (c : ℕ) → plain cs ≡ true → eq c star ≡ false
+    → plain (cs ++ (c ∷ [])) ≡ true
+unfolding plain
+plain_snoc [] c hp hc = ap (λ b. cond b false true) hc
+plain_snoc (c0 ∷ cs) c hp hc =
+  let hs : (eq c0 star ≡ false) × (plain cs ≡ true) = plain_cons (eq c0 star) (plain cs) hp in
+  ap (λ b. cond b false (plain (cs ++ (c ∷ [])))) hs.0 ∙ plain_snoc cs c hs.1 hc
+
+plain_opt_snoc : (oc : Option (List ℕ)) (c : ℕ) → plain_opt oc ≡ true → eq c star ≡ false
+    → plain_opt (snoc_opt oc c) ≡ true
+unfolding plain_opt snoc_opt
+plain_opt_snoc none c hp hc = refl
+plain_opt_snoc (some cs) c hp hc = plain_snoc cs c hp hc
+
+-- Going back to the saved point brings the measure down: the text it can still go back
+-- over is a character shorter.
+meas_back : (sp st p t : List ℕ) (e : ℕ)
+    → suc (meas sp st (some (sp, st))) ≤ meas p t (some (sp, e ∷ st))
+unfolding meas Loop
+meas_back sp st p t e =
+  subst (λ x. suc (size sp + size st * suc (size sp)) ≤ x)
+    (sym (ap (λ x. size p + x)
+      (suc-mul (size st) (suc (size sp)) ∙ ap suc (add_comm (size st * suc (size sp)) (size sp)))))
+    (le-add_left (suc (size sp + size st * suc (size sp))) (size p))
+
+-- A matched character brings the measure down: with a saved point, by the pattern's
+-- character; without one, by more.
+meas_char_some : (c d : ℕ) (p t sp st : List ℕ)
+    → suc (meas p t (some (sp, st))) ≤ meas (c ∷ p) (d ∷ t) (some (sp, st))
+unfolding meas Loop
+meas_char_some c d p t sp st =
+  subst (λ x. suc (size p + size st * suc (size sp)) ≤ x)
+    (sym (suc-add (size p) (size st * suc (size sp))))
+    (le_refl (suc (size p + size st * suc (size sp))))
+
+meas_char_none : (c d : ℕ) (p t : List ℕ) → suc (meas p t none) ≤ meas (c ∷ p) (d ∷ t) none
+unfolding meas Loop
+meas_char_none c d p t =
+  subst (λ x. x ≤ suc (size p) + suc (size t) * suc (suc (size p)))
+    (suc-add (size p) (size t * suc (size p)))
+    (add-le-add (le_refl (suc (size p)))
+      (le_trans (le-add_right (size t * suc (size p)) (size t))
+        (subst (λ x. size t * suc (suc (size p)) ≤ x)
+          (sym (suc-mul (size t) (suc (suc (size p)))))
+          (le-add_right (size t * suc (suc (size p))) (suc (suc (size p)))))))
+
+-- Products grow with their factors.
+mul_le_right : (a : ℕ) {b c : ℕ} → b ≤ c → a * b ≤ a * c
+mul_le_right a {b = zero} {c} h = zero-le
+mul_le_right a {b = suc b} {c = zero} h = elim h [ ]
+mul_le_right a {b = suc b} {c = suc c} (suc-le-suc h) =
+  add-le-add (mul_le_right a h) (le_refl a)
+
+mul_le_left : {a a' : ℕ} (b : ℕ) → a ≤ a' → a * b ≤ a' * b
+mul_le_left zero h = zero-le
+mul_le_left (suc b) h = add-le-add (mul_le_left b h) h
+
+size_append_le : (cs x : List ℕ) → size x ≤ size (cs ++ x)
+unfolding Loop
+size_append_le [] x = le_refl (size x)
+size_append_le (c ∷ cs) x = le_trans (size_append_le cs x) (le-suc (size (cs ++ x)))
+
+-- `a + X` is below `suc a + Y` when `X` is below `Y`.
+step_le : (a X Y : ℕ) → X ≤ Y → suc (a + X) ≤ suc a + Y
+step_le a X Y h = subst (λ x. x ≤ suc a + Y) (suc-add a X) (add-le-add (le_refl (suc a)) h)
+
+-- A new `*` brings the measure down: the saved point it makes is no longer, in pattern
+-- or in text, than the one before it.
+meas_star : (c : ℕ) (p t : List ℕ) (oc : Option (List ℕ))
+    → suc (meas p t (some (p, t))) ≤ meas (c ∷ p) t (saved (c ∷ p) t oc)
+unfolding meas saved Loop
+meas_star c p t none =
+  step_le (size p) (size t * suc (size p)) (size t * suc (suc (size p)))
+    (le-add_right (size t * suc (size p)) (size t))
+meas_star c p t (some cs) =
+  step_le (size p) (size t * suc (size p)) (size (cs ++ t) * suc (size (cs ++ (c ∷ p))))
+    (le_trans (mul_le_left (suc (size p)) (size_append_le cs t))
+      (mul_le_right (size (cs ++ t))
+        (suc-le-suc (le_trans (le-suc (size p)) (size_append_le cs (c ∷ p))))))
+
+-- The loop's answer from a state, with `n` rounds that are enough.
+abbrev Good : ℕ → Type 0
+Good n = (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true
+    → suc (meas p t (saved p t oc)) ≤ n
+    → run n p t (saved p t oc) ≡ (matches p t || later (saved p t oc))
+
+-- `s` swallows `l` when `l` leads to `s`.
+or_absorb : (s l : Bool) → (l ≡ true → s ≡ true) → s ≡ (s || l)
+or_absorb true l f = refl
+or_absorb false true f = f refl
+or_absorb false false f = refl
+
+-- At the end of the text.
+end_case : (p : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true
+    → only_stars p ≡ (matches p [] || later (saved p [] oc))
+unfolding saved later plain_opt
+end_case p none hp = only_stars_matches p ∙ sym (or_false (matches p []))
+end_case p (some cs) hp =
+  only_stars_matches p ∙ sym (or_false (matches p []))
+    ∙ ap (λ x. matches p [] || x)
+        (sym (no_later_end cs p hp) ∙ ap (later_from (matches (cs ++ p))) (sym (append-nil cs)))
+
+-- Going back to a saved point.
+back_sp : (n : ℕ) → Good n → (sp st p t : List ℕ) (e : ℕ) → meas p t (some (sp, e ∷ st)) ≤ n
+    → back_to (run n) (some (sp, e ∷ st)) ≡ later (some (sp, e ∷ st))
+unfolding Loop saved later later_from plain_opt plain
+back_sp n ih sp st p t e h =
+  ih sp st (some []) refl (le_trans (meas_back sp st p t e) h)
+    ∙ sym (some_suffix_split (matches sp) st)
+
+back_case : (n : ℕ) → Good n → (p : List ℕ) (d : ℕ) (t : List ℕ) (oc : Option (List ℕ))
+    → meas p (d ∷ t) (saved p (d ∷ t) oc) ≤ n
+    → back_to (run n) (saved p (d ∷ t) oc) ≡ later (saved p (d ∷ t) oc)
+unfolding Loop saved later
+back_case n ih p d t none h = refl
+back_case n ih p d t (some []) h = back_sp n ih p t p (d ∷ t) d h
+back_case n ih p d t (some (c0 ∷ cs)) h =
+  back_sp n ih (c0 ∷ (cs ++ p)) (cs ++ (d ∷ t)) p (d ∷ t) c0 h
+
+-- A saved point that a new `*` replaces promised nothing more.
+absorb_opt : (c : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true
+    → eq c star ≡ true → later (saved (c ∷ p) t oc) ≡ true → some_suffix (matches p) t ≡ true
+unfolding saved later plain_opt
+absorb_opt c p t none hp hc h = absurd (false≢true h)
+absorb_opt c p t (some cs) hp hc h = absorb cs c p t hp hc h
+
+meas_char_any : (c d : ℕ) (p t : List ℕ) (b : Option (List ℕ × List ℕ))
+    → suc (meas p t b) ≤ meas (c ∷ p) (d ∷ t) b
+meas_char_any c d p t none = meas_char_none c d p t
+meas_char_any c d p t (some (sp, st)) = meas_char_some c d p t sp st
+
+-- A `*`.
+star_case : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))
+    → plain_opt oc ≡ true → eq c star ≡ true
+    → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n
+    → run n p (d ∷ t) (some (p, d ∷ t))
+      ≡ (some_suffix (matches p) (d ∷ t) || later (saved (c ∷ p) (d ∷ t) oc))
+unfolding saved later plain_opt plain
+star_case n ih c d p t oc hp hc h =
+  ih p (d ∷ t) (some []) refl (le_trans (meas_star c p (d ∷ t) oc) h)
+    ∙ sym (some_suffix_split (matches p) (d ∷ t))
+    ∙ or_absorb (some_suffix (matches p) (d ∷ t)) (later (saved (c ∷ p) (d ∷ t) oc))
+        (absorb_opt c p (d ∷ t) oc hp hc)
+
+-- A matched character.
+char_case : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))
+    → plain_opt oc ≡ true → eq c star ≡ false → eq c d ≡ true
+    → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n
+    → run n p t (saved (c ∷ p) (d ∷ t) oc) ≡ (matches p t || later (saved (c ∷ p) (d ∷ t) oc))
+char_case n ih c d p t oc hp hs hd h =
+  rw (saved_char c d p t oc hd)
+    (ih p t (snoc_opt oc c) (plain_opt_snoc oc c hp hs)
+      (le_trans (meas_char_any c d p t (saved p t (snoc_opt oc c)))
+        (subst (λ b. meas (c ∷ p) (d ∷ t) b ≤ n) (saved_char c d p t oc hd) h)))
+
+-- One round on a pattern character and a text character, by what `eq` says.
+main_cons : (n : ℕ) → Good n → (c d : ℕ) (p t : List ℕ) (oc : Option (List ℕ))
+    → plain_opt oc ≡ true → meas (c ∷ p) (d ∷ t) (saved (c ∷ p) (d ∷ t) oc) ≤ n
+    → (bs bd : Bool) → eq c star ≡ bs → eq c d ≡ bd
+    → cond bs (run n p (d ∷ t) (some (p, d ∷ t)))
+        (cond bd (run n p t (saved (c ∷ p) (d ∷ t) oc)) (back_to (run n) (saved (c ∷ p) (d ∷ t) oc)))
+      ≡ (cond bs (some_suffix (matches p) (d ∷ t)) (bd && matches p t)
+          || later (saved (c ∷ p) (d ∷ t) oc))
+main_cons n ih c d p t oc hp h true bd es ed = star_case n ih c d p t oc hp es h
+main_cons n ih c d p t oc hp h false true es ed = char_case n ih c d p t oc hp es ed h
+main_cons n ih c d p t oc hp h false false es ed = back_case n ih (c ∷ p) d t oc h
+
+-- The loop, from any state of this form, with enough rounds.
+main : (n : ℕ) (p t : List ℕ) (oc : Option (List ℕ)) → plain_opt oc ≡ true
+    → suc (meas p t (saved p t oc)) ≤ n
+    → run n p t (saved p t oc) ≡ (matches p t || later (saved p t oc))
+unfolding Loop Means
+main zero p t oc hp h = elim h [ ]
+main (suc n) p [] oc hp h = end_case p oc hp
+main (suc n) [] (d ∷ t) oc hp h = back_case n (main n) [] d t oc (le_of_suc-le-suc h)
+main (suc n) (c ∷ p) (d ∷ t) oc hp h =
+  main_cons n (main n) c d p t oc hp (le_of_suc-le-suc h) (eq c star) (eq c d) refl refl
+
+pub correct : (p t : List ℕ) → wildcard_match p t ≡ matches p t
+unfolding wildcard_match saved later plain_opt
+correct p t =
+  main (rounds p t) p t none refl
+    (subst (λ x. suc (meas p t none) ≤ x) (sym (rounds_meas p t)) (le-suc (suc (meas p t none))))
+    ∙ or_false (matches p t)
