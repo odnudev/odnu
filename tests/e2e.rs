@@ -2916,11 +2916,14 @@ fn notes_of(s: &Server, id: &str) -> Vec<Vec<(String, String, String)>> {
 fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
     let s = Server::start("");
     let repo = s.repo("app");
+    // The reviewer answers once this is there, so turn 1's review lasts until turns
+    // 2 and 3 are in, however slow the machine.
+    let hold = s.dir.join("reviews-may-end");
     let rev = reviewer_agent(
         &s,
         "rev",
         &s.worktree(&repo, "rev"),
-        &[("FAKE_AGENT_STEP", "2")],
+        &[("FAKE_REVIEWER_HOLD", hold.to_str().unwrap())],
     );
     let alpha = first_field(&s.ok(&[
         "run",
@@ -2939,6 +2942,15 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
     for task in ["one", "two", "three"] {
         s.ok(&["send", &alpha, task, "--wait", "--timeout", "10"]);
     }
+    s.eventually(
+        "turn 3 waiting for its review",
+        Duration::from_secs(10),
+        || {
+            let turns = s.turns(&[&alpha]);
+            (turns.len() < 3 || turns[2]["review"] != "unreviewed").then(|| format!("{turns:?}"))
+        },
+    );
+    std::fs::write(&hold, "").unwrap();
     s.eventually("three reviews", Duration::from_secs(20), || {
         let notes = notes_of(&s, &alpha);
         (notes.iter().filter(|n| !n.is_empty()).count() < 3).then(|| format!("{notes:?}"))
@@ -3013,9 +3025,20 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
         String::from_utf8_lossy(&out.stderr)
             .contains("is the reviewer: its own turns aren't reviewed")
     );
+    // Asked again, the reviewer holds that review until the hold is back.
+    std::fs::remove_file(&hold).unwrap();
     assert_eq!(
         s.ok(&["ask", &alpha, "1"]),
         format!("{alpha} turn 1: asked rev {rev}\n")
+    );
+    // (Typed in once nobody has typed there for a moment.)
+    s.eventually(
+        "the reviewer on turn 1 again",
+        Duration::from_secs(10),
+        || {
+            let out = s.ok(&["reviewer"]);
+            (!out.contains(&format!("\nreviewing: {alpha} turn 1\n"))).then_some(out)
+        },
     );
     // A turn undone while it waits leaves the queue: turn 4 waits behind the review
     // of turn 1, and is undone.
@@ -3029,6 +3052,7 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
     s.ok(&["undo", &alpha, "4"]);
     let out = s.ok(&["reviewer"]);
     assert!(out.ends_with("waiting: nothing\n"), "{out}");
+    std::fs::write(&hold, "").unwrap();
     s.eventually(
         "the second review of turn 1",
         Duration::from_secs(10),
