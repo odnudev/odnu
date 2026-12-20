@@ -255,11 +255,12 @@ files = ["antt-project.json"]
             std::fs::remove_dir_all(&dir).unwrap();
             hits
         };
-        // The body changes, the contract doesn't.
+        // The body changes, the contract doesn't. (Not `sed -i`: macOS's sed takes the
+        // word after it as a suffix for a backup.)
         assert!(
             check_in(
                 "body",
-                "sed -i 's/data\\[i\\]/data[i + 0]/' src/vec.rt",
+                "sed 's/data\\[i\\]/data[i + 0]/' src/vec.rt > vec.new && mv vec.new src/vec.rt",
                 &["src/vec.rt"]
             )
             .is_empty()
@@ -267,7 +268,7 @@ files = ["antt-project.json"]
         assert_eq!(
             check_in(
                 "weaker",
-                "sed -i 's/ensures { result == get v i }/ensures { true }/' src/vec.rt",
+                "sed 's/ensures { result == get v i }/ensures { true }/' src/vec.rt > vec.new && mv vec.new src/vec.rt",
                 &["src/vec.rt"]
             ),
             ["a contract changed: src/vec.rt: - ensures { result == get v i }"]

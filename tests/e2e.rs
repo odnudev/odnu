@@ -1728,7 +1728,11 @@ files = ["antt-project.json"]
         (t["review"].as_str(), odnu_says(&t).as_str()),
         (Some("kept"), "")
     );
-    let t = turn(2, "sed -i 's/v.data\\[i\\]/v.data[i + 0]/' src/vec.rt");
+    // (Not `sed -i`: macOS's sed takes the word after it as a suffix for a backup.)
+    let t = turn(
+        2,
+        "sed 's/v.data\\[i\\]/v.data[i + 0]/' src/vec.rt > vec.new && mv vec.new src/vec.rt",
+    );
     assert_eq!(
         (t["review"].as_str(), odnu_says(&t).as_str()),
         (Some("kept"), ""),
@@ -1737,7 +1741,7 @@ files = ["antt-project.json"]
     // A weakened contract waits for you, and so does the turn after it.
     let t = turn(
         3,
-        "sed -i 's/ensures { result == get v i }/ensures { true }/' src/vec.rt",
+        "sed 's/ensures { result == get v i }/ensures { true }/' src/vec.rt > vec.new && mv vec.new src/vec.rt",
     );
     assert_eq!(t["review"], "unreviewed");
     assert_eq!(
