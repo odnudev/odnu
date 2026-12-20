@@ -132,7 +132,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, an example service, and in `api/` a small client for the protocol with programs built on it |
 | `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
-| `site/` | odnu.dev's home page, its icons and the logo, and `.well-known/security.txt`, served by GitHub Pages with `install.sh` and the docs beside it |
+| `site/` | odnu.dev's home page, its icons and the logo, `.well-known/security.txt`, and in `replays/` pages made by `odnu replay` that the blog links to, served by GitHub Pages with `install.sh` and the docs beside it |
 | `blog/` | The blog at odnu.dev/blog: a Markdown file for each post, its pictures and video, and how to write one |
 | `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports, and in `trials/termaxa-wildcard/` a proof run as it ran, with `setup.sh` to run it again |
 | `scripts/site/` | Builds odnu.dev (the page, the docs, the blog and its feed, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
