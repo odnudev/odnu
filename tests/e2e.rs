@@ -1782,6 +1782,146 @@ files = ["antt-project.json"]
     assert_eq!(turns[4]["review"], "unreviewed");
 }
 
+/// A project's checks (`[[check]]` in `.odnu.toml`) run after a turn, in a copy of what
+/// it left beside the repository, never in the agent's checkout: a turn waits while they
+/// run, is kept when they pass, and waits for you with Odnu's ⚑ when one fails or runs
+/// too long. One that names files runs only after a turn that changed one.
+#[test]
+fn a_projects_checks_run_after_a_turn_in_a_copy_and_flag_it_when_one_fails() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let repo = s.repo("app");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    // The tests wait for this, so the turn is seen held while they run.
+    let go = s.dir.join("checks-may-end");
+    std::fs::write(
+        repo.join(".odnu.toml"),
+        format!(
+            r#"[[check]]
+name = "tests"
+run = ["sh", "-c", "echo checked > ran-here; while [ ! -e '{}' ]; do sleep 0.1; done; if grep -q BROKEN app.txt; then echo 'test app: BROKEN found'; exit 1; fi"]
+files = ["app.txt"]
+
+[[check]]
+name = "docs"
+run = ["sh", "-c", "touch docs-ran; exit 1"]
+files = ["docs/**"]
+
+[[check]]
+name = "slow"
+run = ["sleep", "30"]
+files = ["slow/**"]
+timeout = 1
+"#,
+            go.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(repo.join("app.txt"), "fine\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "checks"]);
+    let agent = s.dir.join("agent.sh");
+    script(
+        &agent,
+        "#!/bin/sh\nstatus() { printf '\\033]7501;state=%s:app=worker\\033\\\\' \"$1\"; }\nstatus idle\nwhile IFS= read -r task; do\n  [ -z \"$task\" ] && continue\n  status working\n  sleep 0.5\n  sh -c \"$task\"\n  status done\ndone\n",
+    );
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "worker",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        agent.to_str().unwrap(),
+    ]));
+    let odnu_notes = |t: &Value| -> Vec<(String, String)> {
+        t["notes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|n| n["by"] == "odnu")
+            .map(|n| {
+                (
+                    n["verdict"].as_str().unwrap_or("").to_string(),
+                    n["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let answered = |n: usize| -> Value {
+        let mut last = Value::Null;
+        s.eventually("the checks' answer", Duration::from_secs(15), || {
+            last = s.turns(&[&id])[n - 1].clone();
+            (last["checking"] == true || odnu_notes(&last).is_empty()).then(|| last.to_string())
+        });
+        last
+    };
+    // A turn the checks pass: held while they run, then kept.
+    s.ok(&["send", &id, "echo better > app.txt"]);
+    let t = s.settled_turn(&id, 1);
+    assert_eq!(
+        (t["checking"].as_bool(), t["review"].as_str()),
+        (Some(true), Some("unreviewed")),
+        "{t}"
+    );
+    std::fs::write(&go, "").unwrap();
+    let t = answered(1);
+    let notes = odnu_notes(&t);
+    assert_eq!(notes.len(), 1, "{t}");
+    assert!(
+        notes[0].0.is_empty() && notes[0].1.starts_with("Checks passed: tests ("),
+        "{notes:?}"
+    );
+    s.eventually("kept", Duration::from_secs(5), || {
+        let t = &s.turns(&[&id])[0];
+        (t["review"] != "kept").then(|| t.to_string())
+    });
+    // They ran in the copy beside the repository, not in the agent's checkout.
+    let copy = s.dir.join("app.worktrees").join("odnu-checks");
+    assert_eq!(
+        std::fs::read_to_string(copy.join("ran-here")).unwrap(),
+        "checked\n"
+    );
+    assert!(!repo.join("ran-here").exists());
+    // A turn they fail waits for you, with the end of what they printed.
+    s.ok(&["send", &id, "echo BROKEN > app.txt"]);
+    s.settled_turn(&id, 2);
+    let t = answered(2);
+    let notes = odnu_notes(&t);
+    assert_eq!(notes[0].0, "look", "{notes:?}");
+    assert!(
+        notes[0].1.contains("\n- tests: exit 1 (")
+            && notes[0].1.contains("\n    test app: BROKEN found"),
+        "{notes:?}"
+    );
+    assert_eq!(t["review"], "unreviewed");
+    // One that runs too long is ended, and flags the turn; one whose files the turn
+    // didn't change doesn't run.
+    s.ok(&["send", &id, "mkdir -p slow && echo x > slow/a"]);
+    s.settled_turn(&id, 3);
+    let t = answered(3);
+    let notes = odnu_notes(&t);
+    assert!(
+        notes[0].1.contains("\n- slow: didn't finish in 1 s ("),
+        "{notes:?}"
+    );
+    assert!(
+        !notes[0].1.contains("tests") && !notes[0].1.contains("docs"),
+        "{notes:?}"
+    );
+    assert!(!copy.join("docs-ran").exists());
+}
+
 #[test]
 fn the_project_line_says_when_two_agents_change_one_file_and_when_a_branch_is_ready_to_merge() {
     let s = Server::start("[review]\nkeep = \"auto\"\n");

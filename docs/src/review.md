@@ -164,6 +164,33 @@ added = ['^\s*axiom\b']
 [Termaxa](termaxa.md) can refuse the commands that switch proofs off before they
 run; flags catch what's left in the diff.
 
+**Checks.** A flag reads the diff; a check runs something. List commands to run after
+each turn in the same file:
+
+```toml
+[[check]]
+name = "tests"
+run = ["npm", "test"]          # words, run as they are: no shell unless you name one
+files = ["src/**", "test/**"]  # only after a turn that changed one (all turns: leave out)
+timeout = 600                  # seconds; 900 when left out
+```
+
+They run in a copy of what the turn left, never in the checkout an agent works in:
+`REPO.worktrees/odnu-checks`, beside the repository, which Odnu brings to each turn's
+files first and keeps between turns, so what's ignored there (`node_modules`,
+`target`) stays and builds stay warm. They run one turn at a time, with the
+environment the server's terminals get. While they run, the turn waits (`checking` in
+`odnu turns --json`). When they pass, the turn gets a note saying so and goes on as
+before: kept, or waiting for its review. When one fails, or runs past its time and is
+ended, the turn gets Odnu's ⚑, with how it ended and the last lines it printed, and
+waits for you like a flagged one. A check under way when the server stops isn't run
+again.
+
+A check can do what an agent mustn't, since it works on a copy. Rattle's skill file
+tests a contract by breaking the code on purpose after a proof passes: if the proof
+still passes, the contract says too little. As a check, that's a script that breaks
+each function's body in turn and exits 1 if any still proves.
+
 ## Notes, and what keeps it safe
 
 **Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,
