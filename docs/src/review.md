@@ -100,6 +100,70 @@ undid, newest first: alpha turn 4, alpha turn 3
 backup of the files as they were: git restore --source=49085245f2… -- <path>
 ```
 
+## Flags: what a turn mustn't change without you
+
+An agent that can't make a check pass may change the check instead: delete the
+failing test, mark it skipped, loosen a contract, switch proofs off. A project's
+flags watch for that. List them in `.odnu.toml` at the project's root:
+
+```toml
+[[flag]]
+why = "a test was skipped"
+files = ["**/*.test.ts"]
+added = ['\.skip\(', '\bxit\(']      # lines a turn puts in (regexes)
+
+[[flag]]
+why = "an assertion changed"
+files = ["tests/**"]
+removed = ['\bassert']                 # lines a turn takes out, or changes
+
+[[flag]]
+why = "CI changed"                      # no lines: any change to these files
+files = [".github/workflows/**"]
+```
+
+When a turn ends, Odnu checks what it changed, with no agent involved. A turn that
+sets a flag off gets a note from Odnu with ⚑, saying which flag, which file and
+which line, and it waits for you, with every turn after it in the checkout, whatever
+a review says of it later: only you keep it (`odnu keep`, `y` in the queue) or undo
+it. A turn that changes `.odnu.toml` is flagged too, and while the file can't be read,
+every turn is, saying why: a check that can't run doesn't pass quietly.
+
+`files` are globs from the project's root, as git reads them: `*` stays within a
+folder and `**` crosses folders. A changed line counts as taken out and put in again.
+Flags see the lines a turn changed, one at a time: a contract that runs over several
+lines is watched through the lines the patterns name.
+
+**For proofs.** Code proved by a checker, such as
+[Rattle](https://github.com/anthropics/rattle)'s, has its own ways to a pass that
+isn't one. Its skill file tells an agent never to get a pass by weakening a contract,
+strengthening a requires, or adding `proved = False`, `unproved` or axioms. These
+flags watch for those; treat them as a start, to tune on your project:
+
+```toml
+[[flag]]
+why = "a contract changed"
+files = ["**/*.rt"]
+removed = ['^\s*(requires|ensures)\b']
+
+[[flag]]
+why = "proofs switched off"
+files = ["**"]
+added = ['proved\s*=\s*False', '\bunproved\b', '--allow-axioms']
+
+[[flag]]
+why = "the axioms allowed changed"
+files = ["**/antt-project.json"]
+
+[[flag]]
+why = "an axiom was added"
+files = ["**/*.antt"]
+added = ['^\s*axiom\b']
+```
+
+[Termaxa](termaxa.md) can refuse the commands that switch proofs off before they
+run; flags catch what's left in the diff.
+
 ## Notes, and what keeps it safe
 
 **Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,

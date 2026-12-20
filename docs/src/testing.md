@@ -80,6 +80,14 @@ publishes. What they check:
   more than words), what a Windows notification is given to open it with, and the
   script that registers `odnu:` for the Windows user before the notification links
   to it.
+- **A project's flags:** a stand-in agent that runs each task as a command, in a
+  project whose `.odnu.toml` watches a contract, proofs switched off, an axioms list
+  and itself. A change to a function's body is kept as it ends; a weakened contract
+  waits with Odnu's ⚑ naming the line, and so does the turn after it, and a ✓ from a
+  review doesn't keep it. Proofs switched off and an axiom added in one turn are both
+  said, and so is a change to the flags that leaves them unreadable. Keeping the
+  flagged turn keeps what waited only behind it. Unit tests cover reading the flags,
+  checking a change against real snapshots, and the note.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,

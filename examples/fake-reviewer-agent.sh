@@ -6,7 +6,8 @@
 # reviewer shouldn't; =check "reruns the checks" in its own folder (a copy, when it
 # was started with --worktree): its note says what it found there, and it leaves a
 # log and some build output behind. FAKE_REVIEWER_VERDICT=look answers ⚑ instead of ✓.
-# FAKE_REVIEWER_TASKS=FILE keeps each task it is given there.
+# FAKE_REVIEWER_TASKS=FILE keeps each task it is given there. FAKE_REVIEWER_HOLD=FILE
+# waits for FILE to be there before it answers, so a test can say when a review ends.
 # Try:  odnu run -- sh examples/fake-reviewer-agent.sh   then  odnu reviewer <its id>
 odnu=${ODNU_BIN:-odnu}
 # A task is one line, often past the 1024 bytes a macOS terminal holds of a line it
@@ -25,6 +26,7 @@ while printf '> ' && IFS= read -r task; do
   [ -n "${FAKE_REVIEWER_TASKS:-}" ] && printf '%s\n' "$task" >> "$FAKE_REVIEWER_TASKS"
   status working "Reviewing"
   sleep "${FAKE_AGENT_STEP:-0.6}"
+  while [ -n "${FAKE_REVIEWER_HOLD:-}" ] && [ ! -e "$FAKE_REVIEWER_HOLD" ]; do sleep 0.1; done
   printf '%s\n' "$task" | grep -o 'odnu show t[0-9]* [0-9]*' | while read -r _ _ id n; do
     changed=$("$odnu" show "$id" "$n" | sed -n 's|^+++ b/||p' | head -n 1)
     case "${FAKE_REVIEWER_MODE:-}" in

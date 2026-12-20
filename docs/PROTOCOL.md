@@ -281,8 +281,19 @@ typed and what it prints instead, and are marked `inferred`:
   (`turns`). With `keep = "you"`, turns are kept only by `turns.review` and
   `turns.keep_fine`.
 - **The bulk keep** (`turns.keep_fine`) keeps, in each checkout and in that order,
-  each waiting turn whose latest verdict is `ok` and that isn't being reviewed, and
-  stops at the first that isn't. These are kept as by `turns.review`: not `auto_kept`.
+  each waiting turn whose verdict is `ok` and that isn't being reviewed, and stops at
+  the first that isn't. These are kept as by `turns.review`: not `auto_kept`.
+- **A turn's verdict** is that of its note by `odnu` with `look` or `problem`, if it
+  has one, which no later note takes back; else its latest note's that has one.
+- **A project's flags.** When a turn ends with files changed, the server checks the
+  change against the `[[flag]]` tables in `.odnu.toml` at the root of its project
+  (the main checkout, for a worktree): `why`, `files` (globs from the root, as git
+  reads them), and `removed` and `added` (regexes for lines the change took out or
+  put in; a changed line is both; with neither, any change to a file counts). A
+  turn that sets one off, changes `.odnu.toml`, or ends while the file can't be read
+  gets a note by `odnu` with the verdict `look`, listing each, before any keep: it
+  waits until `turns.review` keeps or undoes it. Not for the reviewer agent's own
+  turns.
 - **A rewind** (`turns.rewind`) undoes the turn and every later finished turn in its
   checkout, any terminal's, that is `unreviewed` or `kept`, newest first, each as
   `turns.review` undoes one, `force` included. It stops at the first that isn't

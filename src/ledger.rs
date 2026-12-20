@@ -271,6 +271,71 @@ pub fn diff_text(repo: &Repo, a: &str, b: &str, path: Option<&str>) -> Result<(S
     Ok((String::from_utf8_lossy(&out).into_owned(), truncated))
 }
 
+/// The paths that changed between two snapshots and match one of `globs`, from the
+/// root, as git reads a glob (`*` within a folder, `**` across folders).
+pub fn changed_matching(repo: &Repo, a: &str, b: &str, globs: &[String]) -> Result<Vec<String>> {
+    if globs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut c = git(&repo.root, None);
+    // Globs here, where every other path is read as itself.
+    c.env("GIT_LITERAL_PATHSPECS", "0")
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            a,
+            b,
+            "--",
+        ])
+        .args(globs.iter().map(|g| format!(":(top,glob){g}")));
+    Ok(nul_fields(&run(c, "diff-tree --name-only")?).collect())
+}
+
+/// The lines a change between two snapshots took out of `path` (a changed line is
+/// taken out and put in again) and put in, as text. Nothing for a binary file.
+pub fn changed_lines(
+    repo: &Repo,
+    a: &str,
+    b: &str,
+    path: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut c = git(&repo.root, None);
+    c.args([
+        "diff-tree",
+        "-r",
+        "-p",
+        "-U0",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        a,
+        b,
+        "--",
+        path,
+    ]);
+    let out = run(c, "diff-tree -p")?;
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    // Past each file's header, at its first hunk, every line is one taken out (-), put
+    // in (+), or git's note that a file ends with no line end (\).
+    let mut in_hunk = false;
+    for line in String::from_utf8_lossy(&out).lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && let Some(rest) = line.strip_prefix('-') {
+            removed.push(rest.to_string());
+        } else if in_hunk && let Some(rest) = line.strip_prefix('+') {
+            added.push(rest.to_string());
+        }
+    }
+    Ok((removed, added))
+}
+
 fn changed_paths(repo: &Repo, a: &str, b: &str) -> Result<HashSet<String>> {
     let mut c = git(&repo.root, None);
     c.args(["diff-tree", "-r", "-z", "--no-renames", "--name-only", a, b]);
