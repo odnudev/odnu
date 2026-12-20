@@ -191,6 +191,16 @@ tests a contract by breaking the code on purpose after a proof passes: if the pr
 still passes, the contract says too little. As a check, that's a script that breaks
 each function's body in turn and exits 1 if any still proves.
 
+## Reading a run back
+
+`odnu replay ID` writes a terminal's turns as one HTML page, oldest first: what each
+turn was asked, when and how it ended, what it ran, the notes on it (Odnu's flags and
+checks among them), the files it changed and its diff, with a strip of turns at the
+top that marks the flagged ones. It goes to `odnu-replay-NAME-ID.html` in the current
+folder, or where `--out` says (`-` for standard output). The page is one file with
+nothing to fetch, to keep beside a long run or to publish: it holds what the agent was
+asked and wrote, so read it before you share it.
+
 ## Notes, and what keeps it safe
 
 **Notes.** A turn can carry notes: what a review found, with a verdict, ✓ fine,

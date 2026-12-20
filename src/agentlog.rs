@@ -1012,7 +1012,7 @@ fn written_since(dir: &Path, prefix: &str, since_ms: u64) -> Vec<PathBuf> {
 
 /// The year, month and day of a day counted from 1970-01-01 (Howard Hinnant's
 /// algorithm, the other way from `parse_time`).
-fn civil(day: u64) -> (i64, u32, u32) {
+pub(crate) fn civil(day: u64) -> (i64, u32, u32) {
     let z = day as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

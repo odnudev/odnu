@@ -1922,6 +1922,83 @@ timeout = 1
     assert!(!copy.join("docs-ran").exists());
 }
 
+/// `odnu replay` writes a terminal's turns as one HTML page: each turn's prompt, notes
+/// (a flag among them), files and diff, with an agent's words escaped.
+#[test]
+fn a_replay_page_shows_each_turn_with_its_notes_and_diff() {
+    let s = Server::start("[review]\nkeep = \"auto\"\n");
+    let repo = s.repo("proof");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    std::fs::write(
+        repo.join("lib.rt"),
+        "fn f(x: u8) -> u8\n    ensures { result == x }\n{ x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".odnu.toml"),
+        "[[flag]]\nwhy = \"a contract changed\"\nfiles = [\"*.rt\"]\nremoved = ['^\\s*ensures\\b']\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "start"]);
+    let agent = s.dir.join("prover.sh");
+    script(
+        &agent,
+        "#!/bin/sh\nstatus() { printf '\\033]7501;state=%s:app=prover\\033\\\\' \"$1\"; }\nstatus idle\nwhile IFS= read -r task; do\n  [ -z \"$task\" ] && continue\n  status working\n  sleep 0.5\n  sh -c \"$task\"\n  status done\ndone\n",
+    );
+    let id = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "prover",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--",
+        "sh",
+        agent.to_str().unwrap(),
+    ]));
+    s.ok(&["send", &id, "echo '<b>hi</b> & bye' > notes.md"]);
+    s.settled_turn(&id, 1);
+    s.ok(&[
+        "send",
+        &id,
+        "sed 's/result == x/true/' lib.rt > lib.new && mv lib.new lib.rt",
+    ]);
+    s.settled_turn(&id, 2);
+    let page = s.dir.join("replay.html");
+    let said = s.ok(&["replay", &id, "--out", page.to_str().unwrap()]);
+    assert_eq!(said.trim(), page.to_str().unwrap());
+    let html = std::fs::read_to_string(&page).unwrap();
+    for want in [
+        "<!DOCTYPE html>",
+        "<h1>prover in proof</h1>",
+        "2 turns: 1 kept, 1 flagged ⚑, 0 waiting, 0 undone.",
+        "<a href=\"#turn-2\" class=\"flagged\" title=\"Turn 2: flagged\">2 ⚑</a>",
+        "<pre class=\"asked\">echo &#39;&lt;b&gt;hi&lt;/b&gt; &amp; bye&#39; &gt; notes.md</pre>",
+        "<div class=\"note flag\"><div class=\"by\">⚑ odnu</div><pre>Flagged by .odnu.toml:",
+        "- a contract changed: lib.rt: - ensures { result == x }",
+        "<li><code>lib.rt</code> <span class=\"counts\">+1 −1</span></li>",
+        "<span class=\"del\">-    ensures { result == x }</span>",
+        "<span class=\"add\">+    ensures { true }</span>",
+    ] {
+        assert!(html.contains(want), "{want}\n\n{html}");
+    }
+    assert!(!html.contains("<b>hi</b>"));
+    // `-` writes it out instead.
+    assert!(
+        s.ok(&["replay", &id, "--out", "-"])
+            .starts_with("<!DOCTYPE html>")
+    );
+}
+
 #[test]
 fn the_project_line_says_when_two_agents_change_one_file_and_when_a_branch_is_ready_to_merge() {
     let s = Server::start("[review]\nkeep = \"auto\"\n");

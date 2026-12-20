@@ -93,6 +93,11 @@ publishes. What they check:
   repository, not in the agent's checkout. A turn they fail waits with Odnu's ⚑ and
   the end of what they printed; one that runs past its time is ended and flags the
   turn; one whose files the turn didn't change doesn't run.
+- **The replay page:** after two turns of a stand-in agent, one of them flagged,
+  `odnu replay` writes a page with both turns' prompts (an agent's markup escaped),
+  the flag's note, the files and the diff's lines, counts and a strip that marks the
+  flagged turn; `--out -` writes it out instead. Unit tests cover times, lengths,
+  escaping, and file names any system takes.
 - **Restarts:** policies back off, and an explicit kill stops them.
 - **Terminals that outlive the server:** through `odnu server stop` and a new
   server, terminals keep their ids, names, programs (the same processes) and screens,
