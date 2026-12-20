@@ -40,6 +40,25 @@ odnu wrap -- claude
   - When the pane closes, the agent gets the hangup a terminal would give it. If the
     wrapper itself is killed, Odnu records a hangup and closes the open turn.
 
+In Herdr's core, a template starts an agent by name with its task. Save this as
+`~/.config/herdr-core/templates/odnu-claude.md`, and every Claude Code you start with
+it is recorded by Odnu:
+
+```markdown
+---
+description: Claude Code, with its turns recorded by Odnu
+command: odnu wrap -- claude
+---
+```
+
+```sh
+hc run --bg --name fix --cwd ~/code/app odnu-claude "Fix the failing test"
+```
+
+Herdr sends the task once Claude Code's first status report comes through the
+wrapper, as it would without Odnu. For an agent that reports no status, add
+`ready: quiet`, and Herdr waits for its output to settle instead.
+
 Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
 prompt became one turn with the right files, and `odnu send`, resizing and closing
 the pane all came through (42 of 42 checks, [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-tmux-claude-code-2.1.332.md)).
@@ -59,3 +78,5 @@ turn, `odnu undo` put its files back, and `hc kill` ended it for both (6 of 6,
 [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-wsl-claude-code-2.1.353.md)).
 The same by hand with the stand-in, which also showed the status probe answered first
 (7 of 7, [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-core-0.1.23.md)).
+Started from a template like the one above, the stand-in got its task once its first
+report came through, and Odnu recorded the task as one turn.

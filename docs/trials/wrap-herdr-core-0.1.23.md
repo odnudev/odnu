@@ -76,6 +76,29 @@ variable set only in that shell doesn't reach `odnu wrap`. In one try,
 usual place, and `odnu` in that shell didn't see the agent. Left at their defaults,
 both sides found the same server.
 
+## Started by a template
+
+A template in `~/.config/herdr-core/templates/odnu-stand-in.md` ran the stand-in
+through `odnu wrap`; its body was empty, so the task alone was the opening message:
+
+```markdown
+---
+description: The Claude Code stand-in, its turns recorded by Odnu
+command: odnu wrap -- python3 /path/to/odnu/examples/fake-claude.py
+---
+```
+
+```sh
+hc templates
+hc run --bg --name fix --cwd proj odnu-stand-in "[write a.txt: from a template]"
+odnu turns --all
+```
+
+`hc templates` listed it. `hc run` answered `first_message: {sent: true}`: Herdr sent
+the task once the stand-in's first report came through the wrapper. Odnu recorded one
+turn, its input the task and its one file `a.txt`, and `hc get` showed the stand-in
+done after turn 1.
+
 Not tried here: Claude Code itself (tried since, on WSL:
 [report](wrap-wsl-claude-code-2.1.353.md)), Herdr's app and phone apps, resizing,
 `hc update` with an agent running, and macOS and Windows.
