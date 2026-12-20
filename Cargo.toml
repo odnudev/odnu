@@ -6,7 +6,7 @@ repository = "https://github.com/odnudev/odnu"
 homepage = "https://odnu.dev"
 documentation = "https://odnu.dev/docs/"
 readme = "README.md"
-keywords = ["agents", "ai", "terminal", "multiplexer", "claude-code"]
+keywords = ["coding-agents", "undo", "claude-code", "ai", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 # The trial harness and its reports, the demo, the site, its install script and the docs'
 # sources stay in the repository. The protocol (docs/PROTOCOL.md) goes with the crate.
