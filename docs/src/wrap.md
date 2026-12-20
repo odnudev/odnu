@@ -43,6 +43,8 @@ odnu wrap -- claude
 Tested in tmux with Claude Code 2.1.332, with prompts typed into the pane: every
 prompt became one turn with the right files, and `odnu send`, resizing and closing
 the pane all came through (42 of 42 checks, [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-tmux-claude-code-2.1.332.md)).
+And again on WSL with Claude Code 2.1.353 and tmux 3.4 (7 of 7,
+[report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-wsl-claude-code-2.1.353.md)).
 And in the Herdr TUI 0.9.5: it saw each wrapped pane as Claude Code and showed it idle
 after every turn, while Odnu recorded the same turns (50 of 50 checks,
 [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-claude-code-2.1.332.md)). With its interface
@@ -50,9 +52,10 @@ attached and the prompts typed through it, its sidebar showed each agent at rest
 every turn, and resizing its window reached both agents and Odnu (57 of 57,
 [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-interface-claude-code-2.1.332.md)).
 
-And in Herdr's core, `hc` 0.1.23, tried by hand with the Claude Code stand-in: the
-status probe was answered, the agent's reports reached `hc` (`hc send --wait` ended
-when the agent said done), Odnu recorded each task as one turn with the file it wrote,
-`odnu send` reached the agent and `odnu undo` put its files back, and `hc kill` ended
-it for both (7 of 7,
-[report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-core-0.1.23.md)).
+And in Herdr's core, `hc` 0.1.23, with Claude Code 2.1.353 on WSL: Odnu and `hc` both
+got Claude Code's status (`hc send --wait` ended when it said done), Odnu recorded each
+task as one turn with the file it wrote, `odnu send` reached it and both counted the
+turn, `odnu undo` put its files back, and `hc kill` ended it for both (6 of 6,
+[report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-wsl-claude-code-2.1.353.md)).
+The same by hand with the stand-in, which also showed the status probe answered first
+(7 of 7, [report](https://github.com/odnudev/odnu/blob/main/docs/trials/wrap-herdr-core-0.1.23.md)).

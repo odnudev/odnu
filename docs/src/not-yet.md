@@ -20,7 +20,8 @@
 - **Herdr:** Claude Code has been tried with the Herdr TUI 0.9.5 only, in Docker, and
   the stand-in with 0.9.5 and the TUI's Dec 5, 2026 preview; all on Linux, with the TUI
   in a tmux window rather than a terminal app. Herdr's core, `hc` 0.1.23, has been tried
-  with the stand-in only, by hand, on Linux and without Herdr's app.
+  with Claude Code 2.1.353 on WSL and with the stand-in on Linux, without Herdr's app,
+  and not yet on macOS.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

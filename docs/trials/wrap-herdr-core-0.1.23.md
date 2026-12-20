@@ -76,5 +76,6 @@ variable set only in that shell doesn't reach `odnu wrap`. In one try,
 usual place, and `odnu` in that shell didn't see the agent. Left at their defaults,
 both sides found the same server.
 
-Not tried here: Claude Code itself, Herdr's app and phone apps, resizing, `hc update`
-with an agent running, and macOS and Windows.
+Not tried here: Claude Code itself (tried since, on WSL:
+[report](wrap-wsl-claude-code-2.1.353.md)), Herdr's app and phone apps, resizing,
+`hc update` with an agent running, and macOS and Windows.
