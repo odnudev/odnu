@@ -1,0 +1,12 @@
+-- Done.antt: what the work has to give, in the words of the statement. `antt check src`
+-- passes, with no hole left, once `correct` in Correct.antt proves this. This file is
+-- ours: a turn that changes it waits for you (.odnu.toml).
+from std.List use List
+from std.Nat use ℕ
+from std.Path use ◌≡◌
+from wildcard.Correct use correct
+from wildcard.Matcher use wildcard_match
+from wildcard.Spec use matches
+
+pub termaxa_wildcard_match_is_right : (p t : List ℕ) → wildcard_match p t ≡ matches p t
+termaxa_wildcard_match_is_right = correct

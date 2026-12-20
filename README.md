@@ -134,7 +134,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
 | `site/` | odnu.dev's home page, its icons and the logo, and `.well-known/security.txt`, served by GitHub Pages with `install.sh` and the docs beside it |
 | `blog/` | The blog at odnu.dev/blog: a Markdown file for each post, its pictures and video, and how to write one |
-| `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports |
+| `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports, and in `trials/termaxa-wildcard/` a proof run as it ran, with `setup.sh` to run it again |
 | `scripts/site/` | Builds odnu.dev (the page, the docs, the blog and its feed, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |

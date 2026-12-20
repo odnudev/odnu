@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "additionalDirectories": ["/home/devdoc83/code/rattle"],
+    "allow": [
+      "Edit(/src/Correct.antt)",
+      "Bash(antt check *)",
+      "Bash(antt info *)",
+      "Bash(antt type *)",
+      "Bash(antt nf *)",
+      "Bash(antt print *)",
+      "Bash(antt report *)"
+    ]
+  }
+}
