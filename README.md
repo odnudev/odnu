@@ -105,6 +105,8 @@ replace them.
   [worktrees](https://odnu.dev/docs/worktrees.html),
   [a second opinion](https://odnu.dev/docs/second-opinion.html) and
   [a reviewer agent](https://odnu.dev/docs/reviewer-agent.html).
+- [Agents in Docker Sandboxes](https://odnu.dev/docs/sandboxes.html): status and
+  turns from an agent in its own virtual machine.
 - [Driving it from agents and scripts](https://odnu.dev/docs/agents-and-scripts.html),
   with [an agent skill](https://odnu.dev/docs/agent-skill.html),
   [building on the API](https://odnu.dev/docs/api.html),
