@@ -5,10 +5,23 @@
   </picture>
 </h1>
 
-**Undo for every agent turn.** Odnu is a runtime for coding agents. It runs Claude
-Code, Codex and Gemini CLI in terminals that keep running after you leave, and through
-a restart, upgrade or crash of Odnu itself. Each turn an agent takes becomes a diff you
-can keep or undo, shell edits included, in one review queue across all your agents.
+**Undo for every agent turn.** A coding agent does a few turns of good work, then one
+turn breaks something, and getting back to just before it is messy: agents don't commit
+after every turn, and Claude Code's checkpoints miss files that shell commands changed.
+Odnu is a runtime for coding agents that makes each turn a diff you can keep or undo.
+
+- **Undo one turn, not the session.** Each turn is a diff, shell edits included. Undo
+  puts back just that turn's files, and touches nothing if you've edited one since.
+- **One review queue for every agent.** Claude Code, Codex and Gemini CLI, each turn
+  with its prompt, its diff, what it ran and your verdict.
+- **Agents that keep running** after you close the window, and through a restart,
+  upgrade or crash of Odnu itself.
+- **Status from the agents themselves.** Claude Code and Codex report theirs over OSC
+  7501, and Odnu infers it for an agent that doesn't, so you see which one needs you.
+- **Keep tmux or Herdr.** `odnu wrap -- claude` records an agent's turns inside any
+  pane.
+- **Your repository untouched.** Snapshots are git trees under one ref of Odnu's own:
+  your branches, index, HEAD and `git status` stay as they were.
 
 https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
