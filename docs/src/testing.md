@@ -51,8 +51,8 @@ publishes. What they check:
   - The wrapper goes by the agent's name, so herdr can see the agent. Its command
     line stays Odnu's.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
-  reads, `;` inside the body, the field limit, and text that tries to reorder or
-  control the screen. A notice is attention until acked, a permission prompt
+  reads, `;` inside the body, the field limit, text that tries to reorder or control
+  the screen, and hidden characters, marked. A notice is attention until acked, a permission prompt
   outranks it and it comes back after, it outranks `done`, it is kept on its turn,
   and `wait --until attention` returns on it. In the TUI it flashes without being
   acked, on the terminal you're on as well as on others, and it is acked once you
@@ -285,7 +285,9 @@ publishes. What they check:
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,
   words that clean to nothing and a turn that isn't there refused; and the notes
   still there after a restart. A note arriving while the TUI's review queue is open
-  shows above the diff at once. Unit tests cover cleaning the words and the marks.
+  shows above the diff at once. Unit tests cover cleaning the words (a DCS or APC
+  body, which no terminal shows, left out, and hidden characters marked) and the
+  verdicts' marks.
 - **The review command:** a stand-in reviewer (`examples/fake-reviewer.sh`) asked
   with `odnu ask --wait`, its verdict read through Markdown and its note signed with
   its name; a turn that changed nothing, and no command set, refused. With

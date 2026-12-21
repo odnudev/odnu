@@ -3,6 +3,7 @@
 //! and answers to device queries (DA1, DA2, DSR). Pure: no I/O, so it is testable.
 
 use crate::status::{self, Parsed, Report};
+use crate::visible::{self, Seen};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::num::NonZeroU16;
@@ -177,8 +178,8 @@ impl OscGuard {
 }
 
 /// Text a program sent, made safe to show on one line: whitespace runs as one
-/// space, no control characters, nothing that reorders text, and at most `max`
-/// characters, a cut marked with `…`.
+/// space, no control characters, nothing that reorders text, hidden characters
+/// marked (see `visible::seen`), and at most `max` characters, a cut marked with `…`.
 pub(crate) fn shown(bytes: &[u8], max: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
@@ -188,14 +189,18 @@ pub(crate) fn shown(bytes: &[u8], max: usize) -> String {
             gap = !out.is_empty();
             continue;
         }
-        let reorders = matches!(
-            c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        );
-        if c.is_control() || reorders {
-            continue;
-        }
-        if count + usize::from(gap) + 1 > max {
+        let mut one = [0; 4];
+        let mark;
+        let piece: &str = match visible::seen(c) {
+            Seen::Dropped => continue,
+            Seen::Kept => c.encode_utf8(&mut one),
+            Seen::Hidden => {
+                mark = visible::mark(c);
+                &mark
+            }
+        };
+        let len = piece.chars().count();
+        if count + usize::from(gap) + len > max {
             out.push('…');
             return out;
         }
@@ -204,8 +209,8 @@ pub(crate) fn shown(bytes: &[u8], max: usize) -> String {
             count += 1;
             gap = false;
         }
-        out.push(c);
-        count += 1;
+        out.push_str(piece);
+        count += len;
     }
     out
 }
@@ -228,9 +233,11 @@ impl vt100::Callbacks for Hooks {
         if self.ignore_osc {
             return;
         }
+        // No controls, nothing that reorders text, and nothing hidden: a title is a
+        // label, too short for marks.
         let title: String = String::from_utf8_lossy(title)
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|&c| visible::seen(c) == Seen::Kept)
             .take(200)
             .collect();
         self.out.push(Effect::Title(title));
@@ -1276,6 +1283,27 @@ mod tests {
             "\x1b]777;notify;Ter\u{202e}maxa;re\u{9b}fused:  no \u{061c}(ls)   \x07".as_bytes(),
         );
         assert_eq!(fx, vec![notice("Termaxa", "refused: no (ls)")]);
+    }
+
+    /// Hidden characters used to pass `shown()` unseen, and a title used to keep
+    /// characters that reorder it.
+    #[test]
+    fn hidden_characters_are_marked_in_notices_and_left_out_of_titles() {
+        let mut e = Emulator::new(24, 80);
+        let fx = e.feed(
+            "\x1b]777;notify;Ter\u{200b}maxa;refused\u{e0049}\u{e0067}: no\u{e0100}\x07".as_bytes(),
+        );
+        assert_eq!(
+            fx,
+            vec![notice(
+                "Ter⟨U+200B⟩maxa",
+                "refused⟨U+E0049⟩⟨U+E0067⟩: no⟨U+E0100⟩"
+            )]
+        );
+        let fx = e.feed("\x1b]2;build \u{202e}gol\u{e0041}\u{2060} ok\x07".as_bytes());
+        assert_eq!(fx, vec![Effect::Title("build gol ok".into())]);
+        // A mark that won't fit is cut whole.
+        assert_eq!(super::shown("ab\u{e0049}".as_bytes(), 5), "ab…");
     }
 
     #[test]
