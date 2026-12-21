@@ -225,9 +225,23 @@ async fn run(mut cli: Cli) -> Result<i32> {
             no_ledger,
             infer_turns,
             worktree,
+            sandbox,
             argv,
         } => {
             let client = open().await?;
+            // An older server would leave the sandbox out and run the agent here.
+            if sandbox.is_some() {
+                let hello = client.call("hello", json!({"client": "odnu-cli"})).await?;
+                let knows = hello["features"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|x| x == "sandbox"));
+                if !knows {
+                    bail!(
+                        "the server is odnu {}, which can't run an agent in a sandbox: `odnu server stop` stops it, keeping every terminal, and the next odnu command starts this one's",
+                        hello["version"].as_str().unwrap_or("?")
+                    );
+                }
+            }
             let cwd = cwd.or_else(|| {
                 local
                     .then(|| {
@@ -248,13 +262,17 @@ async fn run(mut cli: Cli) -> Result<i32> {
             };
             // Not for a program started in the background: that is how scripts and
             // agents start them, and no one there is to answer.
-            let just_on = local && !bg && offer_termaxa(&client, &argv, cwd.as_deref()).await;
+            let just_on = local
+                && !bg
+                && sandbox.is_none()
+                && offer_termaxa(&client, &argv, cwd.as_deref()).await;
             let params = json!({
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
                 "name": name, "labels": pairs(&labels)?, "restart": restart,
                 "parent": local.then(parent).flatten(),
                 "rows": rows, "cols": cols, "ledger": !no_ledger,
                 "infer_turns": infer_turns.then_some(true), "worktree": worktree,
+                "sandbox": sandbox,
             });
             let reply = client.call("terminal.run", params).await?;
             let t = info(reply.clone())?;
@@ -1937,6 +1955,12 @@ pub(crate) fn started_where(t: &TerminalInfo, reply: &Value) -> Vec<String> {
                 t.name, t.id, w.path, w.branch
             ));
         }
+    }
+    if let Some(name) = reply["sandbox"].as_str() {
+        lines.push(format!(
+            "{} {} runs in the Docker Sandbox {name}, which `sbx rm {name}` removes once you're done with it.",
+            t.name, t.id
+        ));
     }
     let others: Vec<&str> = reply["shares_checkout_with"]
         .as_array()

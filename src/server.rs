@@ -2172,6 +2172,9 @@ struct RunParams {
     /// Start it in a git worktree of its own, beside its repository: this name, or
     /// the terminal's when empty.
     worktree: Option<String>,
+    /// Run the agent `argv` names in a Docker Sandbox, with `sbx`: this sandbox, or,
+    /// when empty, one named for the agent and the folder.
+    sandbox: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2882,7 +2885,18 @@ fn is_agent(argv: &[String]) -> bool {
 /// options and variables, without an npm scope, a version and a `.js`:
 /// `npx -y @google/gemini-cli@latest` is `gemini-cli`.
 fn program_name(argv: &[String]) -> Option<&str> {
-    program_at(argv).map(|(_, name)| name)
+    program_at(sbx_agent(argv).unwrap_or(argv)).map(|(_, name)| name)
+}
+
+/// The agent and its arguments in `sbx run --name NAME AGENT …`, which runs AGENT in
+/// a Docker Sandbox; none for any other command.
+fn sbx_agent(argv: &[String]) -> Option<&[String]> {
+    let (at, name) = program_at(argv)?;
+    let agent = argv.get(at + 4..).filter(|a| !a.is_empty())?;
+    (name == "sbx"
+        && argv.get(at + 1).is_some_and(|a| a == "run")
+        && argv.get(at + 2).is_some_and(|a| a == "--name"))
+    .then_some(agent)
 }
 
 /// The same, with where the program is in `argv`.
@@ -2911,10 +2925,13 @@ pub(crate) fn program_at(argv: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-/// A new terminal's name before it has one: the one asked for, else its program's.
+/// A new terminal's name before it has one: the one asked for, else its program's
+/// (the agent's, for one `sbx` runs in a sandbox).
 fn base_name(name: Option<&str>, argv: &[String]) -> String {
     name.map(str::to_string).unwrap_or_else(|| {
-        argv.first()
+        sbx_agent(argv)
+            .unwrap_or(argv)
+            .first()
             .and_then(|a| Path::new(a).file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "term".into())
@@ -3297,9 +3314,28 @@ async fn run(shared: &Shared, p: Value) -> Reply {
     .await
     .map_err(|e| (code::SPAWN, e.to_string()))?;
     let (made, checkout) = found.map_err(|e| (code::PARAMS, format!("worktree: {e}")))?;
+    // An agent in a Docker Sandbox: `sbx` runs it, in the folder it would have run in.
+    let mut boxed = None;
+    if let Some(asked) = q.sandbox.take() {
+        let at = match &made {
+            Some(m) => m.cwd.clone(),
+            None => q
+                .cwd
+                .as_deref()
+                .map(paths::expand)
+                .unwrap_or_else(paths::home),
+        };
+        let env = program_env_of(&lock(shared), q.env.as_ref());
+        let (argv, name) = sandboxed(&q.argv, asked.trim(), &at, &env, &paths::state_dir())
+            .map_err(|e| (code::PARAMS, format!("sandbox: {e}")))?;
+        q.labels.insert("sandbox".into(), name.clone());
+        q.argv = argv;
+        boxed = Some(name);
+    }
     // Claude Code, while Termaxa is to watch: its hooks go in, or the reply says why not.
+    // Not inside a sandbox, where Termaxa isn't.
     let mut watched = None;
-    if termaxa::is_claude(&q.argv) {
+    if boxed.is_none() && termaxa::is_claude(&q.argv) {
         let (watch, env) = {
             let core = lock(shared);
             (
@@ -3332,7 +3368,142 @@ async fn run(shared: &Shared, p: Value) -> Reply {
     if let Some(t) = watched {
         reply["termaxa"] = t;
     }
+    if let Some(name) = boxed {
+        reply["sandbox"] = json!(name);
+    }
     Ok(reply)
+}
+
+/// Where Claude Code keeps its session logs in a Docker Sandbox: it runs there as the
+/// user `agent`, whose home is `/home/agent` in Docker's templates.
+const SANDBOX_PROJECTS: &str = "/home/agent/.claude/projects";
+
+/// `argv` run in a Docker Sandbox by `sbx`, in the folder `sbx` starts in, and the
+/// sandbox's name: `asked`, or one made from the agent and the folder `at`. For Claude
+/// Code, the sandbox shares its `projects` folder with a folder of Odnu's, so what each
+/// turn ran can be read here; its sign-in and settings stay inside.
+fn sandboxed(
+    argv: &[String],
+    asked: &str,
+    at: &Path,
+    env: &[(String, String)],
+    state: &Path,
+) -> Result<(Vec<String>, String), String> {
+    let Some((first, rest)) = argv.split_first() else {
+        return Err("name the agent to run in it, such as: odnu run --sandbox -- claude".into());
+    };
+    // The agent as sbx knows it, which it installs in the sandbox: its name, not a path
+    // or a launcher here.
+    let Some((_, agent)) = program_at(std::slice::from_ref(first)) else {
+        return Err(format!(
+            "{first} isn't an agent: name the one to run in the sandbox, such as claude or codex"
+        ));
+    };
+    let agent = agent.to_string();
+    if termaxa::which("sbx", env).is_none() {
+        return Err(
+            "sbx, Docker's command for sandboxes, isn't installed: https://docs.docker.com/sandboxes-cli/install/"
+                .into(),
+        );
+    }
+    let name = match asked {
+        "" => sandbox_name(&agent, at),
+        n if valid_sandbox_name(n) => n.to_string(),
+        n => {
+            return Err(format!(
+                "{n:?} can't name a sandbox: 2 to 63 letters, digits, hyphens and dots, first and last a letter or digit"
+            ));
+        }
+    };
+    let mut out: Vec<String> = vec![
+        "sbx".into(),
+        "run".into(),
+        "--name".into(),
+        name.clone(),
+        agent.clone(),
+        ".".into(),
+    ];
+    if termaxa::is_claude(std::slice::from_ref(&agent)) {
+        let logs = sandbox_logs_dir(state, &name);
+        let shown = logs.display().to_string();
+        if shown.contains(':') {
+            return Err(format!(
+                "{shown} holds a ':', which sbx takes for the end of a path"
+            ));
+        }
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&logs)
+                .map_err(|e| format!("{shown}: {e}"))?;
+        }
+        out.push(format!("{shown}:{SANDBOX_PROJECTS}"));
+    }
+    if !rest.is_empty() {
+        out.push("--".into());
+        out.extend(rest.iter().cloned());
+    }
+    Ok((out, name))
+}
+
+/// A sandbox's name for an agent in a folder: the agent's name, the folder's, and a
+/// short hash of the folder's whole path, so each agent and folder has its own
+/// sandbox, which `sbx run --name` goes back to on the next run.
+fn sandbox_name(program: &str, at: &Path) -> String {
+    let folder = at
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut words = String::new();
+    for c in format!("{program}-{folder}").chars() {
+        let c = if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if c != '-' || !(words.is_empty() || words.ends_with('-')) {
+            words.push(c);
+        }
+    }
+    let words: String = words.chars().take(48).collect();
+    let words = match words.trim_end_matches('-') {
+        "" => "agent",
+        w => w,
+    };
+    // FNV-1a, the same for the same path whatever the build.
+    let hash = at
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{words}-{:06x}", hash & 0xff_ffff)
+}
+
+/// A name `sbx` takes for a sandbox, and safe as a folder's name here: 2 to 63 letters,
+/// digits, hyphens and dots, the first and last a letter or digit, no `..`.
+fn valid_sandbox_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    (2..=63).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'.')
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && !n.contains("..")
+}
+
+/// The folder a sandbox's Claude Code writes its session logs to, as this machine sees it.
+fn sandbox_logs_dir(state: &Path, name: &str) -> PathBuf {
+    state.join("sandboxes").join(name).join("projects")
+}
+
+/// That folder for a terminal started in a sandbox (its `sandbox` label).
+fn sandbox_logs(labels: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let name = labels.get("sandbox").filter(|n| valid_sandbox_name(n))?;
+    Some(sandbox_logs_dir(&paths::state_dir(), name))
 }
 
 /// Whether Termaxa is to watch the Claude Code sessions Odnu starts: the config's
@@ -4929,8 +5100,15 @@ fn ledger_worker(
             } => {
                 let repo = resolve(&cwd);
                 let snap = repo.as_ref().map(|r| ledger::snapshot(r, &scratch));
+                let shared_logs = lock(&shared)
+                    .terms
+                    .get(&term)
+                    .and_then(|t| sandbox_logs(&t.labels));
                 // Looked for at every turn: /clear and /resume switch Claude Code's session.
-                let found = pid.and_then(agentlog::find_log);
+                let found = match &shared_logs {
+                    Some(dir) => agentlog::find_shared(dir, &cwd),
+                    None => pid.and_then(agentlog::find_log),
+                };
                 let mut core = lock(&shared);
                 let Some(t) = core.terms.get_mut(&term) else {
                     continue;
@@ -4989,7 +5167,7 @@ fn ledger_worker(
                 if let Some(r) = &repo {
                     save_ledger(&shared, r, &mut known);
                 }
-                let (base, fallback, log, window, name, others, input) = {
+                let (base, fallback, log, window, name, others, input, shared_logs) = {
                     let core = lock(&shared);
                     let Some(t) = core.terms.get(&term) else {
                         continue;
@@ -5012,12 +5190,17 @@ fn ledger_worker(
                         t.name.clone(),
                         others,
                         tr.map(|x| x.input.clone()).unwrap_or_default(),
+                        sandbox_logs(&t.labels),
                     )
                 };
                 // Claude Code names its log in a session file. Codex and Gemini CLI name
                 // theirs nowhere: theirs is the one written during the turn that holds
-                // its prompt, and their next turns stay on it.
-                let claude = pid.and_then(agentlog::find_log);
+                // its prompt, and their next turns stay on it. In a sandbox, Claude
+                // Code's is the one it wrote last to the folder the sandbox shares.
+                let claude = match &shared_logs {
+                    Some(dir) => agentlog::find_shared(dir, &cwd),
+                    None => pid.and_then(agentlog::find_log),
+                };
                 let other = match (pid, window) {
                     (Some(p), Some(w)) if claude.is_none() => {
                         logs.find_other(p, w, &input, log.as_deref())
@@ -7831,15 +8014,17 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, Review, Saved, Spec, Term, Turn,
-        TurnRecord, WorktreeInfo, allowed_commands, capture_input, clean_input, credit,
+        TurnRecord, WorktreeInfo, allowed_commands, base_name, capture_input, clean_input, credit,
         infers_by_default, installs, is_agent, is_shell, listed_runs, looks_automatic,
-        looks_like_id, merge_message, merged, name_of, own_output, owner, quiet_close,
-        review_task_text, reviews_from, save_due, shares, take_share, typed,
+        looks_like_id, merge_message, merged, name_of, own_output, owner, program_name,
+        quiet_close, review_task_text, reviews_from, sandbox_logs, sandbox_name, sandboxed,
+        save_due, shares, take_share, typed, valid_sandbox_name,
     };
     use crate::ledger::FileChange;
     use crate::paths;
     use crate::proto::SharedFile;
     use crate::term::Emulator;
+    use crate::termaxa;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -8454,6 +8639,16 @@ mod tests {
             &["/home/me/.local/bin/kiro-cli"],
             &["npx", "-y", "@qwen-code/qwen-code"],
             &["agy", "--resume"],
+            &[
+                "sbx",
+                "run",
+                "--name",
+                "claude-app-1a2b3c",
+                "claude",
+                ".",
+                "/s:/t",
+            ],
+            &["sbx", "run", "--name", "box", "codex", ".", "--", "--yolo"],
         ] {
             assert!(is_agent(&argv(yes)), "{yes:?}");
         }
@@ -8465,9 +8660,147 @@ mod tests {
             &["cargo", "watch"],
             &["vim", "claude"],
             &["sh", "fake-agent.sh"],
+            &["sbx", "ls"],
+            &["sbx", "run", "--name", "box"],
+            &["sbx", "run", "claude"],
         ] {
             assert!(!is_agent(&argv(no)), "{no:?}");
         }
+        // Named for the agent sbx runs; Termaxa's setup goes by the program itself, and
+        // leaves sbx alone.
+        let boxed = argv(&["sbx", "run", "--name", "box", "/usr/bin/claude", "."]);
+        assert_eq!(program_name(&boxed), Some("claude"));
+        assert_eq!(base_name(None, &boxed), "claude");
+        assert!(looks_automatic("claude-2", &boxed));
+        assert_eq!(
+            base_name(None, &argv(&["sbx", "run", "--name", "box"])),
+            "sbx"
+        );
+        assert!(!termaxa::is_claude(&boxed));
+    }
+
+    /// A folder for one test, with an `sbx` that does nothing in `bin`.
+    fn sandbox_test_dir(test: &str) -> (PathBuf, Vec<(String, String)>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("odnu-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let sbx = dir.join("bin").join("sbx");
+        std::fs::write(&sbx, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&sbx, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = vec![("PATH".to_string(), dir.join("bin").display().to_string())];
+        (dir, env)
+    }
+
+    #[test]
+    fn a_sandbox_is_named_for_its_agent_and_folder_the_same_each_time() {
+        let app = Path::new("/home/me/code/app");
+        let name = sandbox_name("claude", app);
+        assert_eq!(&name[..11], "claude-app-", "{name}");
+        assert!(name[11..].len() == 6 && name[11..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(sandbox_name("claude", app), name, "the same each run");
+        assert_ne!(sandbox_name("claude", Path::new("/home/me/old/app")), name);
+        assert!(sandbox_name("codex", app).starts_with("codex-app-"));
+        let odd = sandbox_name("claude", Path::new("/home/me/My Project_ü!"));
+        assert!(
+            odd.starts_with("claude-my-project-") && odd.len() == 24,
+            "{odd}"
+        );
+        assert!(sandbox_name("claude", Path::new("/")).starts_with("claude-"));
+        let long = sandbox_name("claude", &Path::new("/x").join("a".repeat(200)));
+        for n in [&name, &odd, &long] {
+            assert!(valid_sandbox_name(n), "{n}");
+        }
+        assert!(long.len() <= 63, "{long}");
+    }
+
+    #[test]
+    fn only_a_name_sbx_takes_and_safe_as_a_folder_names_a_sandbox() {
+        for yes in ["ab", "claude-app-1a2b3c", "my.box", &"a".repeat(63)] {
+            assert!(valid_sandbox_name(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "a",
+            "-ab",
+            "ab-",
+            ".ab",
+            "a..b",
+            "a/b",
+            "a b",
+            "a:b",
+            "../x",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_sandbox_name(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn claude_code_in_a_sandbox_shares_its_session_logs_with_a_folder_of_odnus() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, env) = sandbox_test_dir("sandboxed");
+        let state = dir.join("state");
+        let app = Path::new("/home/me/code/app");
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let (out, name) = sandboxed(
+            &argv(&["/home/me/.local/bin/claude", "--resume"]),
+            "",
+            app,
+            &env,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(name, sandbox_name("claude", app));
+        let logs = state.join("sandboxes").join(&name).join("projects");
+        assert_eq!(
+            out,
+            argv(&[
+                "sbx",
+                "run",
+                "--name",
+                &name,
+                "claude",
+                ".",
+                &format!("{}:/home/agent/.claude/projects", logs.display()),
+                "--",
+                "--resume",
+            ])
+        );
+        let mode = std::fs::metadata(&logs).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "only its owner reads the logs");
+        let mut labels = BTreeMap::new();
+        labels.insert("sandbox".to_string(), name.clone());
+        assert!(
+            sandbox_logs(&labels)
+                .unwrap()
+                .ends_with(format!("sandboxes/{name}/projects"))
+        );
+        labels.insert("sandbox".to_string(), "../../x".into());
+        assert_eq!(sandbox_logs(&labels), None);
+
+        // Another agent, in a sandbox named for it: nothing shared.
+        let (out, name) = sandboxed(&argv(&["codex"]), "box", app, &env, &state).unwrap();
+        assert_eq!(
+            (out, name.as_str()),
+            (argv(&["sbx", "run", "--name", "box", "codex", "."]), "box")
+        );
+        assert!(!state.join("sandboxes").join("box").exists());
+
+        let refused = |argv: &[String], asked: &str, env: &[(String, String)], state: &Path| {
+            sandboxed(argv, asked, app, env, state).unwrap_err()
+        };
+        assert!(refused(&[], "", &env, &state).contains("name the agent"));
+        assert!(refused(&argv(&["npx", "-y", "x"]), "", &env, &state).contains("isn't an agent"));
+        assert!(refused(&argv(&["claude"]), "../x", &env, &state).contains("can't name a sandbox"));
+        let none = vec![(
+            "PATH".to_string(),
+            dir.join("nowhere").display().to_string(),
+        )];
+        assert!(refused(&argv(&["claude"]), "", &none, &state).contains("isn't installed"));
+        assert!(refused(&argv(&["claude"]), "", &env, &dir.join("a:b")).contains("holds a ':'"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

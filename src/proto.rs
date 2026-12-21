@@ -40,6 +40,7 @@ pub const FEATURES: &[&str] = &[
     "wait.recorded",
     "turns.shared",
     "worktrees.to_merge",
+    "sandbox",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -59,7 +60,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     (
         "terminal.run",
-        "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols, worktree).",
+        "Start a program in a new terminal (argv, cwd, env, name, labels, restart, rows, cols, worktree, sandbox).",
     ),
     (
         "termaxa.status",

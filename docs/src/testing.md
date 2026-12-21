@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 234 unit tests and 122 end-to-end tests against a real server process.
+`cargo test` runs 251 unit tests and 123 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -424,6 +424,17 @@ publishes. What they check:
   a change in the way leaving everything as it was, a checkout or worktree at no
   branch, the squash done in the checkout for a git older than 2.38, signing, and
   which worktrees go.
+- **Docker Sandboxes:** a stand-in for `sbx` (`examples/fake-sbx.py`) runs the
+  stand-in Claude Code with its config folder of its own, where it keeps no session
+  file, sharing only the folder given for `/home/agent/.claude/projects`. `odnu run
+  --sandbox -- claude` starts it with the arguments `sbx` takes, a sandbox named for
+  the agent and the folder, and the folder for the logs in the state folder; the
+  terminal is named `claude`, labelled with the sandbox, and said to run in it. Its
+  turn has its file, and what it ran, from the log in the shared folder. Unit tests
+  cover the names (the same each time, odd folders, long ones), which names are
+  refused, the arguments for Claude Code and for another agent, the folder's mode,
+  what's refused (no agent, a launcher, no `sbx`, a `:` in the path), which program
+  `sbx run` counts as, and which log in a shared folder is a turn's.
 - **Other machines:** a second server stands in for another machine, reached through
   a command. The TUI lists its terminals after this machine's, each marked with its
   machine; one picked from there shows in the pane as `NAME:ID`, takes what is typed,

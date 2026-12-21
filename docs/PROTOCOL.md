@@ -56,7 +56,7 @@ should keep.
 
 | method | params | result |
 |---|---|---|
-| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name), `worktree?` (start it in a git worktree of its own; see below) | TerminalInfo, and with `worktree` its `repo`, `created`, `from` and `dirty` (below); `shares_checkout_with[]` when other agents work where it starts (below); `termaxa` for Claude Code while Termaxa is to watch (below) |
+| `terminal.run` | `argv?` (default: config `shell`, then `$SHELL`, then `/bin/sh`), `cwd?` (default `~`), `env?` (full environment map; default: the login environment), `name?`, `labels?`, `restart?` (`never` · `on-failure` · `always`), `rows?`, `cols?`, `parent?`, `ledger?` (record turns; default `true`), `infer_turns?` (infer turns from typing and quiet while the program reports nothing; default: only for Gemini CLI, by its command name), `worktree?` (start it in a git worktree of its own; see below), `sandbox?` (run the agent in a Docker Sandbox; see below) | TerminalInfo, and with `worktree` its `repo`, `created`, `from` and `dirty` (below); `shares_checkout_with[]` when other agents work where it starts (below); `termaxa` for Claude Code while Termaxa is to watch (below); with `sandbox`, `sandbox`: its name |
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
@@ -140,6 +140,27 @@ Notes:
   `--settings` of its own. The result's `termaxa` is `{watching, plugin, version,
   why}`: `why` when it should watch and doesn't. A terminal started again loses
   `--settings FILE` once watching is off or `termaxa` isn't on its PATH.
+- **`run` with `sandbox`** (feature `sandbox`) runs the agent `argv` names in a
+  Docker Sandbox: the terminal's program is `sbx run --name NAME AGENT . [SHARE]`,
+  then `--` and the rest of `argv` if there is more, in the folder the program would
+  have started in (with `worktree`, the worktree's). `AGENT` is `argv[0]`'s program
+  name, past its folder (`/usr/local/bin/claude` is `claude`). `NAME` is the value
+  given, or when it is empty, the program's name, the folder's and six hex digits from
+  the folder's whole path, in lower case (`claude-app-3f9a1c`), so the next run there
+  goes back to that sandbox. For Claude Code, `SHARE` is
+  `STATE/sandboxes/NAME/projects:/home/agent/.claude/projects`, `STATE` being the
+  server's state folder: the sandbox's session logs are written to that folder, made
+  with mode 0700, and each turn's `ran` comes from the log written there last (the
+  newest in the project folder named for the terminal's folder, else the newest
+  anywhere there). The terminal is named for the program unless `name` is given, and
+  gets the label `sandbox` (`NAME`). Termaxa's `--settings` isn't added. Refused
+  (`-32602`) with no `argv`, when `argv[0]` is a launcher (`npx`, `env` and the like),
+  when `sbx` isn't on the program's `PATH`, and for a name `sbx` wouldn't take (2 to
+  63 letters, digits, `-` and `.`, the first and last a letter or digit, no `..`). A
+  server without the feature ignores `sandbox` and runs the program on this machine:
+  check `hello`'s features first, as `odnu run` does. A terminal whose `argv` is
+  `sbx run --name NAME AGENT …` is named for that agent, and counts as it wherever
+  the program matters (`shares_checkout_with`, which programs are agents).
 - **`run`'s `shares_checkout_with[]`**, `"NAME ID"` each: other running terminals
   with an agent working in the checkout (or worktree) the new one starts in. Only for
   a program that is an agent Odnu knows by its command name (`claude`, `codex`,

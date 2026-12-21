@@ -16,6 +16,9 @@ In a task that mentions "deny" it asks before each command, and logs the refusal
 unless the answer is y. A task that mentions "subagent" also hands `ls` to a
 subagent, which keeps a log of its own.
 
+With FAKE_CLAUDE_SESSIONS=0 it keeps no sessions/<pid>.json, as Claude Code in a
+Docker Sandbox keeps its own inside the sandbox, out of reach.
+
 With FAKE_TERMAXA_RECORD set, a stand-in for Termaxa's hook, watching, judges each
 call first and writes its verdict to that file, as `termaxa log --json` prints them:
 it refuses a command that writes .claude/settings (its floor), would refuse `rm -rf`
@@ -43,6 +46,7 @@ SESSION = str(uuid.uuid4())
 CWD = os.getcwd()
 LOG = os.path.join(CONFIG, "projects", re.sub(r"[^A-Za-z0-9]", "-", CWD), SESSION + ".jsonl")
 PIDFILE = os.path.join(CONFIG, "sessions", f"{os.getpid()}.json")
+SESSION_FILE = os.environ.get("FAKE_CLAUDE_SESSIONS", "1") != "0"
 DENIED = (
     "The user doesn't want to proceed with this tool use. The tool use was rejected "
     "(eg. if it was a file edit, the new_string was NOT written to the file). STOP what "
@@ -203,7 +207,6 @@ def subagent():
 
 
 def main():
-    os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
     # Linux's start time in clock ticks, as Claude Code writes it there. Elsewhere
     # (macOS) Odnu goes by startedAt instead.
     try:
@@ -211,10 +214,12 @@ def main():
             start = f.read().rsplit(")", 1)[1].split()[19]
     except OSError:
         start = "0"
-    with open(PIDFILE, "w") as f:
-        json.dump({"pid": os.getpid(), "sessionId": SESSION, "cwd": CWD,
-                   "startedAt": int(time.time() * 1000), "procStart": start,
-                   "version": "2.1.332", "kind": "interactive"}, f)
+    if SESSION_FILE:
+        os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+        with open(PIDFILE, "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": SESSION, "cwd": CWD,
+                       "startedAt": int(time.time() * 1000), "procStart": start,
+                       "version": "2.1.332", "kind": "interactive"}, f)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
     threading.Thread(target=writer, daemon=True).start()
