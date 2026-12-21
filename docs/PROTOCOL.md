@@ -550,9 +550,19 @@ revision 0.4:
 
 - Full replacement per record. `clear` removes a subtree. Records are capped at 256,
   and the least recently updated record is evicted.
-- Reports that break a limit or the id grammar are discarded in full. So are reports
-  whose base64 fails to decode, or whose text contains a control character. The server
-  log names the rule that discarded each one.
+- Reports that break a limit or the id grammar are discarded in full, whichever pair
+  breaks it: also one that a later pair with the same key replaces, or that is skipped
+  for a byte outside the value set. An `id` with such a byte discards the report
+  rather than reaching the root record. So are reports whose base64 fails to decode,
+  or whose text contains a control character. The server log names the rule that
+  discarded each one. An empty `title` or `msg` is the same as none.
+- A report counts only when BEL or ST ends it. One that CAN, SUB or another escape
+  sequence cuts off is not acted on, and the same goes for titles, OSC 133 and OSC 777.
+- [termstate's conformance cases](https://github.com/linyiru/termstate/tree/c96016687b4613fddc9a213477910795f0f5ba37/spec-tests)
+  check all this: Odnu gives their answer in every case it runs but two, which keep
+  `idle` records at a prompt (see the next point).
+  [`tests/osc7501`](https://github.com/odnudev/odnu/tree/main/tests/osc7501) says which
+  cases are left out, and why.
 - On process exit or OSC 133 `A` (a new prompt), `working`, `blocked` and `idle`
   records are dropped, and `done` and `error` records stay. RIS clears all records.
 - The probe `ESC ] 7501 ; ? ST` is answered with

@@ -1,4 +1,5 @@
 //! OSC 7501, the Program Status Protocol, revision 0.4, implemented to the letter.
+//! termstate's conformance cases, in tests/osc7501, check it.
 //!
 //! Spec: <https://www.superlogical.com/rex/docs/build/program-status>
 //!
@@ -223,6 +224,9 @@ pub fn parse(body: &[u8], sequence_len: usize) -> Parsed {
         return Parsed::Query;
     }
     // Repeated keys take the last value; unknown keys are kept here and ignored below.
+    // Every pair is checked before anything is applied (spec §7): a limit, or the id
+    // grammar, discards the report even where a later repeat or a byte outside the
+    // value set would leave that value unused.
     let mut pairs: BTreeMap<&str, &str> = BTreeMap::new();
     for pair in body.split(':') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -235,33 +239,43 @@ pub fn parse(body: &[u8], sequence_len: usize) -> Parsed {
         if key.len() > MAX_KEY {
             return Parsed::Ignored("key over 16 bytes");
         }
-        if !key.bytes().all(|b| b.is_ascii_lowercase()) || !value.bytes().all(is_value_byte) {
+        if !key.bytes().all(|b| b.is_ascii_lowercase()) {
+            continue; // malformed pair, skipped; the rest is still processed
+        }
+        match key {
+            // Skipping a bad id would address the root, letting a malformed id
+            // overwrite it, which the spec forbids.
+            "id" if !valid_id(value) => return Parsed::Ignored("invalid id"),
+            "app" if value.len() > MAX_APP => return Parsed::Ignored("app over 32 bytes"),
+            "title" if value.len() > MAX_TITLE_ENCODED => {
+                return Parsed::Ignored("encoded text over limit");
+            }
+            "msg" if value.len() > MAX_MSG_ENCODED => {
+                return Parsed::Ignored("encoded text over limit");
+            }
+            _ => {}
+        }
+        if !value.bytes().all(is_value_byte) {
             continue; // malformed pair, skipped; the rest is still processed
         }
         pairs.insert(key, value);
     }
 
-    // Every pair is checked before anything is applied (spec §7).
-    let id = match pairs.get("id") {
-        None => String::new(),
-        Some(id) if valid_id(id) => id.to_string(),
-        Some(_) => return Parsed::Ignored("invalid id"),
-    };
+    let id = pairs.get("id").map(|id| id.to_string()).unwrap_or_default();
     let app = match pairs.get("app") {
-        None => None,
-        Some(a) if a.len() > MAX_APP => return Parsed::Ignored("app over 32 bytes"),
         Some(a) if valid_app(a) => Some(a.to_string()),
-        Some(_) => None, // out-of-set: treated as absent
+        _ => None, // absent, empty or out of set: treated as absent
     };
+    // An empty text is the same as none.
     let msg = match pairs.get("msg") {
-        None => None,
+        None | Some(&"") => None,
         Some(m) => match decode_text(m, MAX_MSG_ENCODED, MAX_MSG_DECODED) {
             Ok(t) => Some(t),
             Err(why) => return Parsed::Ignored(why),
         },
     };
     let title = match pairs.get("title") {
-        None => None,
+        None | Some(&"") => None,
         Some(t) => match decode_text(t, MAX_TITLE_ENCODED, MAX_TITLE_DECODED) {
             Ok(t) => Some(t),
             Err(why) => return Parsed::Ignored(why),
@@ -856,5 +870,173 @@ mod tests {
             3,
         );
         assert_eq!(t.most_urgent().unwrap().0, "x");
+    }
+
+    /// termstate's conformance cases for revision 0.4, in tests/osc7501 with where they
+    /// come from, run against `parse`, the emulator that finds reports in a terminal's
+    /// output, and `Table`. Odnu reads the spec as they do, but where `DIFFERS` says.
+    mod conformance {
+        use super::*;
+        use crate::term::{Effect, Emulator};
+        use serde_json::{Value, json};
+
+        /// Cases Odnu answers differently, on purpose, and why.
+        const DIFFERS: &[(&str, &str)] = &[
+            (
+                "process_exit drops working and blocked",
+                "Odnu drops idle records too, which the spec allows",
+            ),
+            (
+                "prompt drops working and blocked",
+                "Odnu drops idle records too, which the spec allows",
+            ),
+        ];
+
+        fn cases(json: &str) -> Vec<Value> {
+            let all: Value = serde_json::from_str(json).unwrap();
+            all["cases"].as_array().unwrap().clone()
+        }
+
+        /// What Odnu makes of a body, written as the cases write it.
+        fn message(parsed: &Parsed) -> Value {
+            match parsed {
+                Parsed::Query => json!({"feature": {
+                    "states": ["idle", "working", "done", "blocked", "error"],
+                    "kinds": ["permission", "question", "auth"],
+                }}),
+                Parsed::Ignored(_) => json!({"discard": true}),
+                Parsed::Report(Report::Clear { id }) if id.is_empty() => json!({"clear": {}}),
+                Parsed::Report(Report::Clear { id }) => json!({"clear": {"id": id}}),
+                Parsed::Report(Report::Set { id, record }) => {
+                    let mut r = serde_json::to_value(record).unwrap();
+                    if !id.is_empty() {
+                        r["id"] = json!(id);
+                    }
+                    json!({ "report": r })
+                }
+            }
+        }
+
+        #[test]
+        fn every_body_reads_as_the_cases_say() {
+            let mut checked = 0;
+            for case in cases(include_str!("../tests/osc7501/parse.json")) {
+                // A terminal's reply to the probe: Odnu is the terminal, and reads none.
+                if case.get("direction").is_some() {
+                    continue;
+                }
+                assert_eq!(
+                    message(&report(case["body"].as_str().unwrap())),
+                    case["expect"],
+                    "{}",
+                    case["name"]
+                );
+                checked += 1;
+            }
+            assert_eq!(checked, 139);
+        }
+
+        /// The reports, clears and probes Odnu acts on in `stream`, read in two pieces
+        /// cut at `at`.
+        fn acted_on(stream: &[u8], at: usize) -> Vec<Value> {
+            let mut e = Emulator::new(24, 80);
+            let mut effects = e.feed(&stream[..at]);
+            effects.extend(e.feed(&stream[at..]));
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Status(r) => Some(message(&Parsed::Report(r))),
+                    Effect::Reply(r) if r == QUERY_REPLY => Some(message(&Parsed::Query)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn every_stream_reads_as_the_cases_say_however_it_is_split() {
+            let all = cases(include_str!("../tests/osc7501/scan.json"));
+            for case in &all {
+                let stream = case["stream"].as_str().unwrap().as_bytes();
+                let want: Vec<Value> = case["expect"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|event| event.get("sequence").cloned())
+                    .collect();
+                for at in 0..=stream.len() {
+                    assert_eq!(acted_on(stream, at), want, "{} cut at {at}", case["name"]);
+                }
+            }
+            assert_eq!(all.len(), 21);
+        }
+
+        /// The records, as the cases list them.
+        fn listed(t: &Table) -> Vec<Value> {
+            t.iter()
+                .map(|(id, entry)| {
+                    let mut r = serde_json::to_value(&entry.record).unwrap();
+                    r["id"] = if id.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(id)
+                    };
+                    if let Some(app) = t.effective_app(id) {
+                        r["effective_app"] = json!(app);
+                    }
+                    r
+                })
+                .collect()
+        }
+
+        #[test]
+        fn records_are_kept_as_the_cases_say() {
+            let mut checked = 0;
+            for case in cases(include_str!("../tests/osc7501/store.json")) {
+                // Odnu keeps 256 records, as "full cap of 256" checks.
+                if case.get("capacity").is_some() {
+                    continue;
+                }
+                let name = case["name"].as_str().unwrap();
+                let mut t = Table::default();
+                for step in case["steps"].as_array().unwrap() {
+                    if let Some(body) = step.get("report") {
+                        if let Parsed::Report(r) = report(body.as_str().unwrap()) {
+                            t.apply(r, 0);
+                        }
+                    } else if step.get("event") == Some(&json!("reset")) {
+                        t.reset();
+                    } else if step.get("event").is_some() {
+                        t.on_exit_or_prompt();
+                    }
+                    // `drop_idle` is how Odnu always works.
+                }
+                let got = listed(&t);
+                let expect = &case["expect"];
+                if let Some(Value::Array(want)) = expect.get("records") {
+                    let want: Vec<Value> = if DIFFERS.iter().any(|(n, _)| *n == name) {
+                        let after_a_prompt = |r: &&Value| r["state"] != "idle";
+                        want.iter().filter(after_a_prompt).cloned().collect()
+                    } else {
+                        want.clone()
+                    };
+                    assert_eq!(got, want, "{name}");
+                }
+                if let Some(count) = expect.get("count") {
+                    assert_eq!(json!(got.len()), *count, "{name}");
+                }
+                for (key, kept) in [("present", true), ("absent", false)] {
+                    for id in expect
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_eq!(got.iter().any(|r| r["id"] == *id), kept, "{name}: {id}");
+                    }
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, 16);
+        }
     }
 }

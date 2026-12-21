@@ -132,6 +132,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
 | `scripts/demo/` | The session on odnu.dev and in the demo video: a small project and a stand-in agent whose second turn breaks it, run by `session.sh`, and filmed in the TUI by `film/` |
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
+| `tests/osc7501/` | termstate's conformance cases for OSC 7501 (MIT), which `src/status.rs` runs |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, an example service, and in `api/` a small client for the protocol with programs built on it |
 | `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |

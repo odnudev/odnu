@@ -8,7 +8,10 @@ publishes. What they check:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
-  the DA1 sentinel, as the spec's detection scheme requires.
+  the DA1 sentinel, as the spec's detection scheme requires. termstate's conformance
+  cases run too, 176 of its 185 (the rest read replies to the probe, or keep fewer
+  records), each stream cut at every byte. Odnu gives their answer in all but two,
+  where it drops `idle` records at a prompt, as the spec allows.
 - **Status, turns and waits:** reports drive status, `send --wait` returns at the end
   of the turn, a permission prompt raises attention, and answering it finishes the turn.
   An answered prompt keeps one turn even when the agent clears its status first, and a

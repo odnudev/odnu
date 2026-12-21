@@ -30,7 +30,7 @@
 use crate::client::{Client, Note};
 use crate::far;
 use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
-use crate::term::OscGuard;
+use crate::term::{OscEnd, OscGuard};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use ratatui::backend::CrosstermBackend;
@@ -115,8 +115,8 @@ impl View {
     /// A program's output, drawn into the view; and what it asked to copy, if anything.
     fn feed(&mut self, data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let View { parser, osc, .. } = self;
-        osc.pass(data, |piece, ignore| {
-            parser.callbacks_mut().ignore = ignore;
+        osc.pass(data, |piece, end| {
+            parser.callbacks_mut().ignore = end == OscEnd::Ignore;
             parser.process(piece);
             parser.callbacks_mut().ignore = false;
         });
@@ -130,7 +130,7 @@ impl View {
 #[derive(Default)]
 struct Copies {
     found: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The OSC ending now was cut short.
+    /// The OSC ending now was cut short, or cancelled.
     ignore: bool,
 }
 
