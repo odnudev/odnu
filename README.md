@@ -114,6 +114,7 @@ The docs are written in [`docs/src`](docs/src) and published to odnu.dev from `m
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
 | `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's or Gemini CLI's |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
+| `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |

@@ -313,10 +313,14 @@ typed and what it prints instead, and are marked `inferred`:
   `from`, the id of the terminal it came from, which the server names as
   `<name> <id>` (`odnu note` sends the id of the terminal it runs in, from
   `ODNU_TERMINAL_ID`); with neither it is `you`. The words are cleaned before they
-  are kept: escape sequences, control characters other than line breaks (tabs become
-  spaces) and characters that reorder text are taken out, spaces at line ends and
-  blank lines at either end trimmed, and past 4,000 characters the rest is cut,
-  marked with `…`. Words that clean to nothing are refused, as is a verdict not in
+  are kept, to what a terminal would show of them: escape sequences are taken out
+  where vte, the parser under Odnu's screen, ends them, and so are the bodies of DCS,
+  SOS, PM and APC strings, which no terminal shows. Control characters other than
+  line breaks (tabs become spaces) and characters that reorder text are taken out
+  too. Hidden characters, which a model reads and a person doesn't see, are shown as
+  marks such as `⟨U+E0049⟩`: tag characters, variation selectors 17 to 256, and
+  U+200B, U+2060 and U+FEFF. Spaces at line ends and blank lines at either end are
+  trimmed, and past 4,000 characters the rest is cut, marked with `…`. Words that clean to nothing are refused, as is a verdict not in
   the list. A turn keeps its last 20 notes. A note is saved with the turn before
   the answer, and a turn event (`turns`) follows.
 - **A second opinion** (`turns.ask`) runs the review command set under `[review]`
@@ -521,7 +525,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns
 | `life` | `running` · `exited` · `restarting` · `stopped` (back after the machine restarted, its program gone: `terminal.restart` starts it again) · `waiting` (a wrapped program the server expects its wrapper to bring back) |
 | `pid`, `exit_code`, `exit_signal` | the process |
 | `restart`, `restarts`, `restart_at_ms` | the restart policy, how many restarts, and when the next one happens |
-| `rows`, `cols`, `title` | the terminal |
+| `rows`, `cols`, `title` | the terminal; `title` is the one the program set (OSC 0 or 2), without control characters, characters that reorder text or hidden characters, cut at 200 characters |
 | `reported` | the program ever sent an OSC 7501 report |
 | `records[]` | `id, via, state, kind?, progress?, app?, title?, msg?, at_ms`. `via` is `osc` for in-band reports, otherwise the `status.report` source. `app` is inherited from the nearest ancestor. |
 | `activity` | `active` · `quiet`, inferred from output timing (quiet after 1.5 s) |
@@ -586,9 +590,10 @@ Odnu draws nothing for it. It becomes attention instead (feature `osc777-notify`
   any, keeps each in `notices`.
 - The body may contain `;`. vte, the parser, keeps the first 16 fields of an OSC,
   so a body keeps 12 semicolons; when the limit is hit the body ends in `…`.
-- Text is shown on one line: whitespace runs become one space, and control
-  characters and characters that reorder text are dropped. The title is cut at 80
-  characters and the body at 500, a cut marked with `…`.
+- Text is shown on one line: whitespace runs become one space, control characters
+  and characters that reorder text are dropped, and hidden characters are shown as
+  marks, as in a note's words. The title is cut at 80 characters and the body at
+  500, a cut marked with `…`.
 - Other OSC 777 commands (`precmd`, `preexec`, …) are ignored, as is a notification
   with neither title nor body.
 

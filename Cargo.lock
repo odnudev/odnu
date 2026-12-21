@@ -568,6 +568,7 @@ dependencies = [
  "tokio",
  "toml",
  "vt100",
+ "vtsift",
 ]
 
 [[package]]
@@ -1179,6 +1180,12 @@ dependencies = [
  "arrayvec",
  "memchr",
 ]
+
+[[package]]
+name = "vtsift"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbbcec3061a89c0be89cf68c576e8b1844d996fbc2b4a7adcdf49cc94c4cdbee"
 
 [[package]]
 name = "wasi"

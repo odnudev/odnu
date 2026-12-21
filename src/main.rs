@@ -38,6 +38,7 @@ mod supervise;
 mod term;
 mod termaxa;
 mod tui;
+mod visible;
 mod worktree;
 mod wrap;
 
