@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 251 unit tests and 123 end-to-end tests against a real server process.
+`cargo test` runs 252 unit tests and 124 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
