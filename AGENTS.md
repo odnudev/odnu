@@ -22,7 +22,7 @@ check and undo its turns or to run other agents, has a skill for that:
 - `docs/src`: the docs at <https://odnu.dev/docs>. `docs/PROTOCOL.md`: the API.
 - `site/` and `scripts/site/`: odnu.dev and how it's built. `blog/`: the blog at
   <https://odnu.dev/blog/>, and how to write a post (`blog/README.md`).
-- The README's Layout table names every other file, and `docs/src/design.md` says why
+- [Every file](#every-file), below, names the rest, and `docs/src/design.md` says why
   Odnu is built the way it is.
 
 ## Building and testing
@@ -98,6 +98,8 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
   turn it is in.
 - No new dependency without a reason, given in the pull request. `Cargo.lock` is
   checked against RustSec advisories every night.
+- `.github/readme/` holds the README's first half, down to the quick start, in other
+  languages. A change there goes into each of them.
 - Files that aren't part of the crate go in the `exclude` list in `Cargo.toml`.
 
 ## Docs and words
@@ -110,6 +112,46 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
   no `feat:`-style prefix.
 - The counts in `docs/src/design.md` and `docs/src/testing.md` are updated at each
   release (`RELEASING.md`), not in every pull request.
+
+## Every file
+
+| File | What |
+|---|---|
+| `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
+| `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
+| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's or Gemini CLI's |
+| `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel |
+| `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
+| `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
+| `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
+| `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
+| `src/proto.rs` | Wire types and compatibility rules |
+| `src/supervise.rs` | Restart policies, services, login environment |
+| `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
+| `src/client.rs` | Client used by the CLI and the TUI |
+| `src/review.rs` | The review command: what it reads, running it, reading its verdict |
+| `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |
+| `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository or found again, merged back as one commit, removed once merged |
+| `src/termaxa.rs` | Termaxa, offered: its version, its plugin or a hook already running it, the hooks file, the stored answer, the question |
+| `src/cli.rs`, `src/tui.rs` | The two clients |
+| `src/tui/board.rs` | The board: terminals by project and by what they need, in plain words |
+| `src/far.rs` | The other machines, followed by the TUI, `odnu events --all` and notifications: a connection to each, their ids named `NAME:ID` |
+| `src/tui/panes.rs` | Splits: how the panes divide the screen |
+| `scripts/real-agent-trial.py` | Runs a real agent inside Odnu and checks its turns against the disk |
+| `scripts/demo/` | The session on odnu.dev and in the demo video: a small project and a stand-in agent whose second turn breaks it, run by `session.sh`, and filmed in the TUI by `film/` |
+| `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
+| `tests/osc7501/` | termstate's conformance cases for OSC 7501 (MIT), which `src/status.rs` runs |
+| `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, an example service, and in `api/` a small client for the protocol with programs built on it |
+| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
+| `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
+| `site/` | odnu.dev's home page, its icons and the logo, `.well-known/security.txt`, and in `replays/` pages made by `odnu replay` that the blog links to, served by GitHub Pages with `install.sh` and the docs beside it |
+| `blog/` | The blog at odnu.dev/blog: a Markdown file for each post, its pictures and video, and how to write one |
+| `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports, and in `trials/termaxa-wildcard/` a proof run as it ran, with `setup.sh` to run it again |
+| `scripts/site/` | Builds odnu.dev (the page, the docs, the blog and its feed, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
+| `.github/CONTRIBUTING.md`, `.github/CODE_OF_CONDUCT.md` | How to help with Odnu, and how people treat each other here |
+| `RELEASING.md` | How a release is cut, checked and published |
+| `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
+| `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
 
 ## Security
 
