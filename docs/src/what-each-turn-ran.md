@@ -31,7 +31,9 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   `$CLAUDE_CONFIG_DIR` from the program's own environment, or `~/.claude`. Odnu
   takes the session of the terminal's program, or of one it started (from a shell,
   say), and reads `<config>/projects/<folder>/<session>.jsonl` and the logs of its
-  subagents.
+  subagents. Claude Code in a [Docker Sandbox](sandboxes.md) started with
+  `odnu run --sandbox` writes its logs to a folder Odnu shares with the sandbox,
+  and each turn reads the one written there last.
 - **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
   while the turn ran that took the turn's prompt. Codex writes
   `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the

@@ -168,6 +168,33 @@ pub fn find_in(dir: &Path, leader: u32) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The session log of a Claude Code in a Docker Sandbox, whose `projects` folder the
+/// sandbox shares with this machine at `projects` (`odnu run --sandbox`). Its session
+/// files stay inside the sandbox, where their pids mean nothing here, so its log is
+/// the one written last in the folder for `cwd`, which the sandbox mounts at the same
+/// path, or in any folder there when Claude Code named it differently.
+pub fn find_shared(projects: &Path, cwd: &Path) -> Option<PathBuf> {
+    let newest = |dir: &Path| -> Option<(std::time::SystemTime, PathBuf)> {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
+            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+            .max()
+    };
+    let own = projects.join(project_dir(&cwd.to_string_lossy()));
+    if own.is_dir() {
+        return newest(&own).map(|(_, p)| p);
+    }
+    std::fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .filter_map(|e| newest(&e.path()))
+        .max()
+        .map(|(_, p)| p)
+}
+
 /// A session id is only ever used as a file name, so it may hold nothing that
 /// could lead out of the folder.
 fn plain_id(id: &str) -> bool {
@@ -2000,5 +2027,48 @@ mod tests {
             Some("exit code 2 · boom · and more".to_string())
         );
         assert_eq!(exit_error("no code here"), None);
+    }
+
+    #[test]
+    fn a_shared_folder_gives_the_log_written_last_in_the_folders_project() {
+        let projects = dir();
+        let cwd = Path::new("/home/me/code/app");
+        assert_eq!(find_shared(&projects, cwd), None, "nothing yet");
+        let own = projects.join(project_dir("/home/me/code/app"));
+        let other = projects.join(project_dir("/home/me/code/other"));
+        std::fs::create_dir_all(own.join("old-session").join("subagents")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let write = |p: PathBuf, ago: u64| {
+            std::fs::write(&p, "{}\n").unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            p
+        };
+        write(own.join("old-session.jsonl"), 60);
+        let newest = write(own.join("new-session.jsonl"), 5);
+        write(own.join("notes.txt"), 0);
+        write(
+            own.join("old-session")
+                .join("subagents")
+                .join("agent-1.jsonl"),
+            0,
+        );
+        write(other.join("elsewhere.jsonl"), 0);
+        assert_eq!(
+            find_shared(&projects, cwd),
+            Some(newest),
+            "its own project's"
+        );
+        // A folder seen at another path inside the sandbox: the newest anywhere.
+        assert_eq!(
+            find_shared(&projects, Path::new("/workspace/app")),
+            Some(other.join("elsewhere.jsonl"))
+        );
+        std::fs::remove_dir_all(&projects).unwrap();
     }
 }

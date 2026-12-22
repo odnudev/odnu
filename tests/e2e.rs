@@ -6323,6 +6323,140 @@ fn calls(turn: &Value) -> Vec<(String, Value)> {
 }
 
 #[test]
+fn an_agent_in_a_docker_sandbox_gets_its_turns_and_what_they_ran() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    // sbx here is a stand-in: it runs the stand-in Claude Code with its config folder
+    // "inside the sandbox", sharing only the folder the logs go to, as sbx shares it.
+    let bin = s.dir.join("sbx-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let sbx = bin.join("sbx");
+    std::fs::write(
+        &sbx,
+        format!(
+            "#!/bin/sh\nexec python3 '{}/examples/fake-sbx.py' \"$@\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sbx, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let record = s.dir.join("sbx-calls");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = s
+        .cmd()
+        .env("PATH", &path)
+        .env("FAKE_SBX_RECORD", &record)
+        .env("FAKE_SBX_HOME", s.dir.join("sandboxes-inside"))
+        .env("FAKE_CLAUDE", FAKE_CLAUDE)
+        .args([
+            "run",
+            "--bg",
+            "--sandbox",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let id = first_field(&stdout);
+    // Named for the agent, as outside a sandbox, and the sandbox for the agent and the
+    // folder.
+    assert!(stdout.trim_end().ends_with("\tclaude"), "{stdout}");
+    let mut args: Vec<String> = Vec::new();
+    s.eventually("sbx's arguments", Duration::from_secs(5), || {
+        let text = std::fs::read_to_string(&record).unwrap_or_default();
+        match text
+            .lines()
+            .next()
+            .and_then(|l| serde_json::from_str(l).ok())
+        {
+            Some(a) => {
+                args = a;
+                None
+            }
+            None => Some(text),
+        }
+    });
+    let name = args[2].clone();
+    assert!(
+        name.len() == "claude-app-".len() + 6
+            && name.starts_with("claude-app-")
+            && name[11..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{args:?}"
+    );
+    let logs = s
+        .dir
+        .join("state")
+        .join("sandboxes")
+        .join(&name)
+        .join("projects");
+    assert_eq!(
+        args,
+        [
+            "run".to_string(),
+            "--name".into(),
+            name.clone(),
+            "claude".into(),
+            ".".into(),
+            format!("{}:/home/agent/.claude/projects", logs.display()),
+        ]
+    );
+    assert!(
+        said.contains(&format!("runs in the Docker Sandbox {name}")),
+        "{said}"
+    );
+    let listed: Value = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(listed[0]["labels"]["sandbox"], json!(name), "{listed}");
+
+    // The turn, its files and what it ran, from the log the sandbox shares.
+    s.ok(&[
+        "send",
+        &id,
+        "make notes: `echo hi > notes.txt` then `ls /nope`",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    let mut turn = Value::Null;
+    s.eventually("the turn's calls", Duration::from_secs(10), || {
+        let t = s.settled_turn(&id, 1);
+        let want = vec![
+            ("echo hi > notes.txt".to_string(), json!(true)),
+            ("ls /nope".to_string(), json!(false)),
+        ];
+        if calls(&t) == want {
+            turn = t;
+            None
+        } else {
+            Some(format!("{:?}", calls(&t)))
+        }
+    });
+    assert!(
+        turn["log"]
+            .as_str()
+            .unwrap()
+            .starts_with(logs.to_str().unwrap()),
+        "{}",
+        turn["log"]
+    );
+    let files: Vec<&str> = turn["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["notes.txt"], "{turn}");
+}
+
+#[test]
 fn each_turn_lists_what_its_agent_ran_from_the_agents_session_log() {
     let s = Server::start("");
     let repo = s.repo("app");

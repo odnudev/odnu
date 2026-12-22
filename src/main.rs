@@ -106,6 +106,11 @@ pub enum Cmd {
         /// as --worktree=NAME.
         #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
         worktree: Option<String>,
+        /// Run the agent in a Docker Sandbox, with sbx: odnu run --sandbox -- claude. The
+        /// sandbox is named for the agent and the folder, so the next run goes back to
+        /// it; --sandbox=NAME names it.
+        #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        sandbox: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
