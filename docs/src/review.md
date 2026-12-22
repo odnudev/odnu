@@ -256,8 +256,10 @@ Limits:
   started with `--infer-turns`. Turns are recorded only in a git repository.
 - Ignored files aren't snapshotted. Untracked files over 5 MB are skipped and listed.
 - The prompt shown with a turn is reconstructed from what was typed or sent, so
-  it is best effort. Ctrl-C throws away what was typed before it, and a prompt
-  over 64 KB keeps its end, marked with `…`.
+  it is best effort. It's the line sent last before the turn: a command that starts
+  no turn, such as `/login` or `/model`, and what's typed into its menus give way
+  to the prompt after them. Ctrl-C throws away what was typed before it, and a
+  prompt over 64 KB keeps its end, marked with `…`.
 
 The ledger survives a restart. Each repository's turns, with their prompts and
 reviews, are saved under one ref, `refs/odnu/ledger`: a tree holding
