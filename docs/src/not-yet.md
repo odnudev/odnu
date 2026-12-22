@@ -35,11 +35,11 @@
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). A review the review command hasn't finished when the
   server stops is lost: ask again with `odnu ask`.
-- **Docker Sandboxes:** tried once by hand, with `sbx` 0.57.0 and Claude Code on WSL:
-  status, turns and undo work. `odnu run --sandbox` is tested with a stand-in for
-  `sbx`, not yet with `sbx`. What each turn ran comes through for Claude Code only,
-  from the newest log in the folder the sandbox shares, so two sessions at once in
-  one sandbox can take each other's. Termaxa doesn't watch an agent in a sandbox.
+- **Docker Sandboxes:** tried with `sbx` 0.57.0 and Claude Code on WSL only, by hand
+  and with `odnu run --sandbox`: status, turns, undo and what each turn ran work.
+  What each turn ran comes through for Claude Code only, from the newest log in the
+  folder the sandbox shares, so two sessions at once in one sandbox can take each
+  other's. Termaxa doesn't watch an agent in a sandbox.
 - **Worktrees:** `odnu merge` only squashes: a merge commit or a rebase is yours to
   make, and so is a conflict to resolve.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`

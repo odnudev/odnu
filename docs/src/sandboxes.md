@@ -57,8 +57,11 @@ change. Odnu doesn't remove a sandbox: `odnu rm` leaves it for the next run.
 - **By hand, without `--sandbox`,** `odnu run --name boxed -- sbx run --name
   app-claude claude` works too, without what each turn ran.
 
-Tried by hand on Dec 22, 2026 with `sbx` 0.57.0 and Claude Code 2.1.353, on WSL
-(Ubuntu 24.04): the board showed the agent as done, by its own report; a turn that
-added a flag and its test showed as 2 files, +19, with the right diff; and undoing it
-put both files back as they were. `--sandbox` itself is tested with a stand-in for
-`sbx` so far.
+Tried on Dec 22, 2026 with `sbx` 0.57.0, on WSL (Ubuntu 24.04). By hand first, with
+Claude Code 2.1.353: the board showed the agent as done, by its own report; a turn
+that added a flag and its test showed as 2 files, +19, with the right diff; and
+undoing it put both files back as they were. Then with `odnu run --sandbox -- claude`:
+Odnu made the sandbox `claude-sbx-try-7a8edc` and named the terminal `claude`; after
+`/login`, a turn that added a `--quiet` flag and its tests showed as 2 files, +38 -1;
+and `odnu ran` listed the turn's three commands, the one that failed marked, from the
+log in `~/.local/state/odnu/sandboxes/claude-sbx-try-7a8edc/projects`.
