@@ -147,12 +147,17 @@ Notes:
   name, past its folder (`/usr/local/bin/claude` is `claude`). `NAME` is the value
   given, or when it is empty, the program's name, the folder's and six hex digits from
   the folder's whole path, in lower case (`claude-app-3f9a1c`), so the next run there
-  goes back to that sandbox. For Claude Code, `SHARE` is
+  goes back to that sandbox. Where `sbx ls -q` lists `NAME` already as the program
+  starts, a restart included, it is `sbx run --name NAME` instead, with the same `--`
+  and what follows: `sbx` shares folders with a sandbox only when it makes it. For
+  Claude Code, `SHARE` is
   `STATE/sandboxes/NAME/projects:/home/agent/.claude/projects`, `STATE` being the
   server's state folder: the sandbox's session logs are written to that folder, made
-  with mode 0700, and each turn's `ran` comes from the log written there last (the
-  newest in the project folder named for the terminal's folder, else the newest
-  anywhere there). The terminal is named for the program unless `name` is given, and
+  with mode 0700, and each turn's `ran` comes from the log there that took its prompt,
+  found as the turn ends, as Codex's is (below): in the project folder named for the
+  terminal's folder, else anywhere there. With none, from the only log that took a
+  prompt while the turn ran, else the one written last in that time. A link there is
+  not followed. The terminal is named for the program unless `name` is given, and
   gets the label `sandbox` (`NAME`). Termaxa's `--settings` isn't added. Refused
   (`-32602`) with no `argv`, when `argv[0]` is a launcher (`npx`, `env` and the like),
   when `sbx` isn't on the program's `PATH`, and for a name `sbx` wouldn't take (2 to

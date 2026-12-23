@@ -1882,7 +1882,10 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
         &paths::state_dir(),
     );
     let spec = hold::Spec {
-        argv: t.spec.argv.clone(),
+        argv: match t.labels.contains_key("sandbox") {
+            true => sandbox_start(&t.spec.argv).unwrap_or_else(|| t.spec.argv.clone()),
+            false => t.spec.argv.clone(),
+        },
         cwd: t.spec.cwd.clone(),
         env: program_env(t, &socket),
         rows,
@@ -3488,6 +3491,38 @@ fn sandboxed(
         out.extend(rest.iter().cloned());
     }
     Ok((out, name))
+}
+
+/// What starts a terminal whose program is `sandboxed`'s: that command where there is no
+/// such sandbox yet, which makes it, and `sbx run --name NAME` with the agent's
+/// arguments where there is, on a second run or a restart. `sbx` refuses to be given an
+/// existing sandbox's folders again, even the same ones. Asked as the program starts, in
+/// its own terminal, since a sandbox can be removed at any time.
+fn sandbox_start(argv: &[String]) -> Option<Vec<String>> {
+    let [sbx, run, flag, name, ..] = argv else {
+        return None;
+    };
+    if (sbx.as_str(), run.as_str(), flag.as_str()) != ("sbx", "run", "--name") {
+        return None;
+    }
+    let words = |w: &[String]| {
+        w.iter()
+            .map(|w| crate::cli::sh_word(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let rest = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let back = [&argv[..4], &argv[rest..]].concat();
+    Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!(
+            "if sbx ls -q </dev/null 2>/dev/null | grep -Fxq -- {}; then exec {}; fi; exec {}",
+            crate::cli::sh_word(name),
+            words(&back),
+            words(argv)
+        ),
+    ])
 }
 
 /// A sandbox's name for an agent in a folder: the agent's name, the folder's, and a
@@ -5142,15 +5177,9 @@ fn ledger_worker(
             } => {
                 let repo = resolve(&cwd);
                 let snap = repo.as_ref().map(|r| ledger::snapshot(r, &scratch));
-                let shared_logs = lock(&shared)
-                    .terms
-                    .get(&term)
-                    .and_then(|t| sandbox_logs(&t.labels));
                 // Looked for at every turn: /clear and /resume switch Claude Code's session.
-                let found = match &shared_logs {
-                    Some(dir) => agentlog::find_shared(dir, &cwd),
-                    None => pid.and_then(agentlog::find_log),
-                };
+                // In a sandbox, its prompt tells which log is its own, once it's written.
+                let found = pid.and_then(agentlog::find_log);
                 let mut core = lock(&shared);
                 let Some(t) = core.terms.get_mut(&term) else {
                     continue;
@@ -5237,14 +5266,12 @@ fn ledger_worker(
                 };
                 // Claude Code names its log in a session file. Codex and Gemini CLI name
                 // theirs nowhere: theirs is the one written during the turn that holds
-                // its prompt, and their next turns stay on it. In a sandbox, Claude
-                // Code's is the one it wrote last to the folder the sandbox shares.
-                let claude = match &shared_logs {
-                    Some(dir) => agentlog::find_shared(dir, &cwd),
-                    None => pid.and_then(agentlog::find_log),
-                };
-                let other = match (pid, window) {
-                    (Some(p), Some(w)) if claude.is_none() => {
+                // its prompt, and their next turns stay on it. So is Claude Code's in a
+                // sandbox, in the folder the sandbox shares.
+                let claude = pid.and_then(agentlog::find_log);
+                let other = match (&shared_logs, pid, window) {
+                    (Some(dir), _, Some(w)) => logs.find_shared(dir, &cwd, w, &input),
+                    (None, Some(p), Some(w)) if claude.is_none() => {
                         logs.find_other(p, w, &input, log.as_deref())
                     }
                     _ => None,
@@ -8059,8 +8086,8 @@ mod tests {
         TurnRecord, WorktreeInfo, allowed_commands, base_name, capture_input, clean_input, credit,
         infers_by_default, installs, is_agent, is_shell, listed_runs, looks_automatic,
         looks_like_id, merge_message, merged, name_of, own_output, owner, program_name,
-        quiet_close, review_task_text, reviews_from, sandbox_logs, sandbox_name, sandboxed,
-        save_due, shares, take_share, typed, valid_sandbox_name,
+        quiet_close, review_task_text, reviews_from, sandbox_logs, sandbox_name, sandbox_start,
+        sandboxed, save_due, shares, take_share, typed, valid_sandbox_name,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -8849,6 +8876,20 @@ mod tests {
         );
         labels.insert("sandbox".to_string(), "../../x".into());
         assert_eq!(sandbox_logs(&labels), None);
+
+        // It starts by making the sandbox, or by going back to it with no folders, which
+        // sbx refuses for one that exists. The agent's arguments go either way.
+        let start = sandbox_start(&out).unwrap();
+        assert_eq!(start[..2], ["/bin/sh", "-c"]);
+        assert!(
+            start[2].contains(&format!(
+                "grep -Fxq -- {name}; then exec sbx run --name {name} -- --resume; fi; exec sbx run --name {name} claude . "
+            )),
+            "{}",
+            start[2]
+        );
+        assert_eq!(sandbox_start(&argv(&["sbx", "ls"])), None);
+        assert_eq!(sandbox_start(&argv(&["claude"])), None);
 
         // Another agent, in a sandbox named for it: nothing shared.
         let (out, name) = sandboxed(&argv(&["codex"]), "box", app, &env, &state).unwrap();

@@ -168,31 +168,34 @@ pub fn find_in(dir: &Path, leader: u32) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The session log of a Claude Code in a Docker Sandbox, whose `projects` folder the
-/// sandbox shares with this machine at `projects` (`odnu run --sandbox`). Its session
-/// files stay inside the sandbox, where their pids mean nothing here, so its log is
-/// the one written last in the folder for `cwd`, which the sandbox mounts at the same
-/// path, or in any folder there when Claude Code named it differently.
-pub fn find_shared(projects: &Path, cwd: &Path) -> Option<PathBuf> {
-    let newest = |dir: &Path| -> Option<(std::time::SystemTime, PathBuf)> {
+/// The session logs of a Claude Code whose `projects` folder is shared with this machine,
+/// as a sandbox's is, each with when it was last written, the latest last: those of the
+/// project at `cwd`, or, where it has no folder there (the sandbox sees it at another
+/// path), of every project. Links are left out: the agent writes here, and one could
+/// lead anywhere on this machine.
+fn shared_logs(projects: &Path, cwd: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let list = |dir: &Path, wanted: fn(&std::fs::FileType) -> bool| -> Vec<PathBuf> {
         std::fs::read_dir(dir)
-            .ok()?
+            .into_iter()
             .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| wanted(&t)))
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
-            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
-            .max()
+            .collect()
     };
     let own = projects.join(project_dir(&cwd.to_string_lossy()));
-    if own.is_dir() {
-        return newest(&own).map(|(_, p)| p);
+    let mut folders = list(projects, std::fs::FileType::is_dir);
+    if folders.contains(&own) {
+        folders = vec![own];
     }
-    std::fs::read_dir(projects)
-        .ok()?
-        .flatten()
-        .filter_map(|e| newest(&e.path()))
-        .max()
-        .map(|(_, p)| p)
+    let mut out: Vec<_> = folders
+        .iter()
+        .flat_map(|f| list(f, std::fs::FileType::is_file))
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .collect();
+    out.sort();
+    out
 }
 
 /// A session id is only ever used as a file name, so it may hold nothing that
@@ -276,8 +279,8 @@ struct File {
     results: HashMap<String, Option<String>>,
     /// A subagent's task, for a subagent's log.
     task: Option<String>,
-    /// The prompts typed at the agent, and when (Codex and Gemini CLI: how a turn finds
-    /// its log).
+    /// The prompts typed at the agent, and when: how a turn finds its log where nothing
+    /// names it (Codex, Gemini CLI, Claude Code in a sandbox).
     prompts: Vec<(u64, String)>,
     /// The folder the session works in, when the log says (Codex).
     cwd: Option<String>,
@@ -419,6 +422,20 @@ impl File {
             Some("gemini") => self.gemini_calls(&v["toolCalls"], at_ms),
             // Claude Code's prompts are `user` entries too, with a `message`.
             Some("user") if v.get("message").is_none() => self.gemini_user(&v["content"], at_ms),
+            Some("user") if v["isMeta"] != true && v["isSidechain"] != true => {
+                let content = &v["message"]["content"];
+                let text = match content.as_array() {
+                    Some(blocks) => blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    None => content.as_str().unwrap_or_default().to_string(),
+                };
+                if !text.is_empty() {
+                    self.prompts.push((at_ms, text));
+                }
+            }
             _ => {}
         }
     }
@@ -1153,6 +1170,38 @@ impl Logs {
             }
         }
         pick(&written, input, start_ms, current)
+    }
+
+    /// The log of a Claude Code in a sandbox that shares its `projects` folder, for such
+    /// a turn (as for `find_other`): the one that took its prompt, since a sandbox keeps
+    /// the logs of sessions before and beside this one. With none that did, as for a
+    /// slash command, the only one that took any, else the one written last since the
+    /// turn before ended.
+    pub fn find_shared(
+        &mut self,
+        projects: &Path,
+        cwd: &Path,
+        (from_ms, start_ms, to_ms): (u64, u64, u64),
+        input: &str,
+    ) -> Option<PathBuf> {
+        let since = from_ms.saturating_sub(FIND_SLACK_MS);
+        let mut written: Vec<(PathBuf, Vec<(u64, String)>)> = Vec::new();
+        for (at, path) in shared_logs(projects, cwd) {
+            let at = at.duration_since(std::time::UNIX_EPOCH).ok();
+            if at.is_none_or(|d| (d.as_millis() as u64) < since) {
+                continue;
+            }
+            let file = self.files.entry(path.clone()).or_default();
+            file.refresh(&path);
+            let prompts = file
+                .prompts
+                .iter()
+                .filter(|(at, _)| *at >= since && *at <= to_ms)
+                .cloned()
+                .collect();
+            written.push((path, prompts));
+        }
+        pick(&written, input, start_ms, None).or_else(|| written.pop().map(|(path, _)| path))
     }
 
     /// The calls made after `from_ms` and up to `to_ms`, in a session's log and its
@@ -2030,45 +2079,89 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_folder_gives_the_log_written_last_in_the_folders_project() {
+    fn a_shared_folder_gives_the_log_that_took_the_turns_prompt() {
         let projects = dir();
         let cwd = Path::new("/home/me/code/app");
-        assert_eq!(find_shared(&projects, cwd), None, "nothing yet");
+        let mut logs = Logs::default();
+        let window = (0, 10_000, 20_000);
+        assert_eq!(logs.find_shared(&projects, cwd, window, "go"), None);
         let own = projects.join(project_dir("/home/me/code/app"));
         let other = projects.join(project_dir("/home/me/code/other"));
-        std::fs::create_dir_all(own.join("old-session").join("subagents")).unwrap();
+        std::fs::create_dir_all(own.join("old").join("subagents")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let write = |p: PathBuf, ago: u64| {
-            std::fs::write(&p, "{}\n").unwrap();
+        let prompt = |s: u32, text: &str| {
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},"timestamp":"1970-01-01T00:00:{s:02}.000Z"}}"#
+            ) + "\n"
+        };
+        // Written so many seconds ago.
+        let write = |p: PathBuf, text: &str, ago: u64| {
+            std::fs::write(&p, text).unwrap();
             let when = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
-            std::fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
+            let file = std::fs::File::options().write(true).open(&p).unwrap();
+            file.set_modified(when).unwrap();
             p
         };
-        write(own.join("old-session.jsonl"), 60);
-        let newest = write(own.join("new-session.jsonl"), 5);
-        write(own.join("notes.txt"), 0);
-        write(
-            own.join("old-session")
-                .join("subagents")
-                .join("agent-1.jsonl"),
-            0,
-        );
-        write(other.join("elsewhere.jsonl"), 0);
-        assert_eq!(
-            find_shared(&projects, cwd),
-            Some(newest),
-            "its own project's"
-        );
-        // A folder seen at another path inside the sandbox: the newest anywhere.
-        assert_eq!(
-            find_shared(&projects, Path::new("/workspace/app")),
-            Some(other.join("elsewhere.jsonl"))
-        );
+        // A session from before, still open and written to since; and this turn's.
+        let old = prompt(1, "add a flag") + &prompt(15, "fix the docs");
+        let old = write(own.join("old.jsonl"), &old, 0);
+        let new = write(own.join("new.jsonl"), &prompt(10, "add a test"), 5);
+        write(own.join("notes.txt"), "", 0);
+        write(own.join("old/subagents/agent-1.jsonl"), "{}\n", 0);
+        let elsewhere = write(other.join("elsewhere.jsonl"), &prompt(10, "add a test"), 0);
+        // Links the agent made to one outside, and to a folder of them.
+        let outside = dir();
+        let theirs = write(outside.join("theirs.jsonl"), &prompt(10, "add a test"), 0);
+        std::os::unix::fs::symlink(&theirs, own.join("link.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&outside, projects.join("folder")).unwrap();
+        let mut find = |window, input: &str| logs.find_shared(&projects, cwd, window, input);
+        assert_eq!(find(window, "add  a test\n"), Some(new.clone()));
+        assert_eq!(find(window, "fix the docs"), Some(old.clone()));
+        // A prompt no log took: the log written last, or, with one alone prompted in
+        // that time, that one.
+        assert_eq!(find(window, "/review"), Some(old));
+        assert_eq!(find((5000, 10_000, 12_000), "/review"), Some(new));
+        // A folder seen at another path inside the sandbox: every project's.
+        let every = Path::new("/workspace/app");
+        let found = logs.find_shared(&projects, every, window, "nothing like it");
+        assert_eq!(found, Some(elsewhere));
+        // None written since the turn before ended: not one from an earlier session.
+        let later = u64::MAX / 2;
+        let window = (later, later, later);
+        assert_eq!(logs.find_shared(&projects, cwd, window, "add a test"), None);
         std::fs::remove_dir_all(&projects).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn claude_codes_prompts_are_read_and_what_it_writes_itself_isnt() {
+        let dir = dir();
+        let log = dir.join("s.jsonl");
+        let user = |extra: &str, content: &str| {
+            format!(
+                r#"{{"type":"user",{extra}"message":{{"role":"user","content":{content}}},"timestamp":"1970-01-01T00:00:01.000Z"}}"#
+            ) + "\n"
+        };
+        let text = [
+            user("", r#""fix it""#),
+            user(
+                "",
+                r#"[{"type":"text","text":"look at"},{"type":"image"},{"type":"text","text":"this"}]"#,
+            ),
+            user(r#""isMeta":true,"#, r#""a caveat""#),
+            user(r#""isSidechain":true,"#, r#""a subagent's task""#),
+            user(
+                "",
+                r#"[{"type":"tool_result","tool_use_id":"t","content":"ok"}]"#,
+            ),
+        ];
+        std::fs::write(&log, text.concat()).unwrap();
+        let mut file = File::default();
+        file.refresh(&log);
+        assert_eq!(
+            file.prompts,
+            vec![(1000, "fix it".into()), (1000, "look at\nthis".into())]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

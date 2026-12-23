@@ -14,7 +14,9 @@ it by (`claude`, `codex` and the others `sbx` installs), with the rest as the ag
 arguments. The sandbox is named for the agent and the folder (`claude-app-3f9a1c`),
 so the next `odnu run --sandbox` there goes back to the same one, still signed in;
 `--sandbox=NAME` names it yourself. The terminal is named for the agent, and labelled
-`sandbox=NAME`.
+`sandbox=NAME`. Started again (`odnu restart`), it goes back to its sandbox too. Odnu
+0.25.0 failed there, with "already exists and can't be given new workspaces": 0.25.1
+fixes that.
 
 - **Its status comes through.** Claude Code's status reports travel in its output,
   through `sbx`, so the board and the review queue show it working, done or needing
@@ -26,7 +28,7 @@ so the next `odnu run --sandbox` there goes back to the same one, still signed i
 - **What each turn ran comes through for Claude Code.** Claude Code keeps its session
   logs inside the sandbox, so Odnu shares one folder of its own with the sandbox, for
   those logs only: `~/.local/state/odnu/sandboxes/NAME/projects` is the sandbox's
-  `/home/agent/.claude/projects`, and each turn reads the log written there last.
+  `/home/agent/.claude/projects`, and each turn reads the log that took its prompt.
   Claude Code's sign-in and settings stay inside. For other agents, what each turn
   ran doesn't come through yet: their logs stay inside.
 - **The agent doesn't ask before it acts.** `sbx` starts Claude Code with its
@@ -48,12 +50,15 @@ sbx policy init balanced
 `sbx ls` lists your sandboxes, and `sbx rm NAME` removes one; the folder keeps every
 change. Odnu doesn't remove a sandbox: `odnu rm` leaves it for the next run.
 
-- **One Claude Code to a sandbox.** Each turn reads the log written there last, so
-  two sessions at once in one sandbox could take each other's. A second agent in the
-  same folder gets its own sandbox with `--sandbox=NAME`.
-- **A sandbox you made yourself.** Odnu shares the folder for the logs when it starts
-  `sbx run`. Whether `sbx` adds it to a sandbox made before with a plain `sbx run`
-  hasn't been tried: remove that one with `sbx rm`, and let `--sandbox` make it.
+- **Two at once in a folder.** `--sandbox` puts both in the one sandbox, and each turn
+  still lists its own calls, from the log that took its prompt. A slash command isn't
+  logged as it was typed: with both at work when one runs, its turn can list the
+  other's. `--sandbox=NAME` gives the second a sandbox of its own; they share the
+  folder either way.
+- **A sandbox you made yourself.** `--sandbox=NAME` goes to one that is there, whoever
+  made it, but `sbx` shares folders with a sandbox only when it makes it. In one made
+  with a plain `sbx run`, what each turn ran doesn't come through: remove it with
+  `sbx rm`, and let `--sandbox` make it.
 - **By hand, without `--sandbox`,** `odnu run --name boxed -- sbx run --name
   app-claude claude` works too, without what each turn ran.
 
@@ -64,4 +69,8 @@ undoing it put both files back as they were. Then with `odnu run --sandbox -- cl
 Odnu made the sandbox `claude-sbx-try-7a8edc` and named the terminal `claude`; after
 `/login`, a turn that added a `--quiet` flag and its tests showed as 2 files, +38 -1;
 and `odnu ran` listed the turn's three commands, the one that failed marked, from the
-log in `~/.local/state/odnu/sandboxes/claude-sbx-try-7a8edc/projects`.
+log in `~/.local/state/odnu/sandboxes/claude-sbx-try-7a8edc/projects`. A second
+run there failed on Dec 24, as said above. With the fix, the same day, it went back to
+that sandbox, still signed in, beside the first Claude Code; a turn of its own showed as
+1 file, +5 -1; and `odnu ran` listed each later turn's commands, the one after `/clear`
+included, from that session's own log.

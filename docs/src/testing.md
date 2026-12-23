@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 255 unit tests and 124 end-to-end tests against a real server process.
+`cargo test` runs 256 unit tests and 124 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -436,9 +436,12 @@ publishes. What they check:
   stand-in Claude Code with its config folder of its own, where it keeps no session
   file, sharing only the folder given for `/home/agent/.claude/projects`. `odnu run
   --sandbox -- claude` starts it with the arguments `sbx` takes, a sandbox named for
-  the agent and the folder, and the folder for the logs in the state folder; the
+  the agent and the folder, and the folder for the logs in the state folder. A
+  second run there, and a restart, go back to that sandbox by its name alone: the
+  stand-in refuses to give one that exists its folders again, as `sbx` 0.57 does. The
   terminal is named `claude`, labelled with the sandbox, and said to run in it. Its
-  turn has its file, and what it ran, from the log in the shared folder. Unit tests
+  turn has its file, and what it ran, from the log in the shared folder; with two
+  sessions in the sandbox, taking turns, each turn has its own calls. Unit tests
   cover the names (the same each time, odd folders, long ones), which names are
   refused, the arguments for Claude Code and for another agent, the folder's mode,
   what's refused (no agent, a launcher, no `sbx`, a `:` in the path), which program
