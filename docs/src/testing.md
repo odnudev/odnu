@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 252 unit tests and 124 end-to-end tests against a real server process.
+`cargo test` runs 255 unit tests and 124 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -346,6 +346,11 @@ publishes. What they check:
   the peer check, a link or another user's folder refused, and the OSC guard: it
   draws what a plain parser draws, at every split point, and cuts every OSC vte would
   keep. A call made after the server hung up fails instead of waiting.
+- **Output cut anywhere:** 5,000 random streams of escape sequences, whole, cut short
+  and malformed, among characters, read the same whole and in pieces of 1 to 9 bytes:
+  the same reports, titles and notices, and the same screen. Between pieces the parser
+  is never left waiting inside a sequence, where a redraw would break it: a status
+  report whose last two bytes come in two reads survives a new window size between them.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
   files. The index, HEAD and refs are verified unchanged.
