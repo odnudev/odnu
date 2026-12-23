@@ -422,7 +422,7 @@ TurnInfo:
 | `terminal`, `name`, `turn` | which turn; numbered per terminal from 1 |
 | `state` | `open` · `finished` |
 | `started_ms`, `ended_ms` | server clock |
-| `input` | what was typed or sent while no turn was open (best effort); Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…`. For an inferred turn, what was typed before the Enter that opened it |
+| `input` | the line typed or sent last while no turn was open (best effort): a line sent with Enter that started no turn, such as `/login` or an answer to a menu, gives way to the next, an Enter with nothing typed keeps the line before it (after Up or Down it sent a prompt from the agent's history, and `input` is empty), and an Enter after a backslash starts a new line of the same prompt; with no Enter, what was typed or sent. Ctrl-C throws away what came before it, and past 64 KB the end is kept, marked with `…`. For an inferred turn, what was typed before the Enter that opened it |
 | `app`, `end_state`, `end_msg` | the reporting app, and how the turn ended (`done`, `idle`, `error`, `exited`, `cleared`, `quiet` for an inferred turn, or `stopped`: the server stopped during it) with its message |
 | `notices[]` | `title, body, at_ms`: desktop notifications sent while the turn was open, at most 50; absent when there were none |
 | `repo`, `base`, `head` | repository root and the snapshot trees |

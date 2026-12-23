@@ -5167,6 +5167,56 @@ fn decoded(note: &Value) -> String {
 }
 
 #[test]
+fn a_turns_prompt_is_the_line_sent_last_and_not_a_command_before_it() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut w = Rpc::connect(&s);
+    let opened = w.call(
+        "wrap.open",
+        json!({"argv": ["agent"], "cwd": repo, "name": "agent", "rows": 20, "cols": 90}),
+    );
+    let id = opened["result"]["id"].as_str().unwrap().to_string();
+    w.call("wrap.started", json!({"id": id, "pid": 0}));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=idle:app=fake\x1b\\> ",
+    ));
+    // Signing in first: a command, a menu answered with Enter, a code pasted. None of it
+    // starts a turn.
+    for typed in [
+        &b"/login\r"[..],
+        b"\r",
+        b"\x1b[200~one-time-code\x1b[201~\r",
+    ] {
+        w.send_line(&wrap_note("wrap.typed", &id, typed));
+    }
+    // Then the task, on two lines joined by a backslash and Enter.
+    w.send_line(&wrap_note(
+        "wrap.typed",
+        &id,
+        b"fix the bug\\\rand add a test\r",
+    ));
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=working:app=fake\x1b\\",
+    ));
+    s.eventually("the turn's start snapshot", Duration::from_secs(5), || {
+        let turns = s.turns(&[&id]);
+        (turns.first().is_none_or(|t| t["base"].is_null())).then(|| format!("{turns:?}"))
+    });
+    std::fs::write(repo.join("fix.txt"), "fixed\n").unwrap();
+    w.send_line(&wrap_note(
+        "wrap.output",
+        &id,
+        b"\x1b]7501;state=done:app=fake\x1b\\",
+    ));
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "fix the bug\nand add a test");
+}
+
+#[test]
 fn the_wrap_api_feeds_a_terminal_whose_program_runs_elsewhere() {
     let s = Server::start("");
     let repo = s.repo("app");

@@ -431,8 +431,9 @@ fn start_turn(
     });
 }
 
-/// Input on its way to the program. While no turn is open it is kept as the next
-/// turn's prompt. For a terminal whose turns are inferred it is always kept, and an
+/// Input on its way to the program. While no turn is open it is kept for the next
+/// turn's prompt, the line sent last before it opens. For a terminal whose turns are
+/// inferred it is always kept, and an
 /// Enter on typed text (outside a paste) opens a turn if none is open; text sent while
 /// one is open went to the working agent and belongs to that turn. Returns whether a
 /// turn opened.
@@ -569,12 +570,16 @@ struct Keys {
 /// marked with `…` where it was cut.
 const INPUT_MAX: usize = 64 * 1024;
 
+/// Ends a line sent with Enter, in the input kept for a terminal whose turns follow its
+/// reports. It's never typed: control characters are dropped.
+const SENT: char = '\u{1e}';
+
 /// Keep what was typed: it becomes the next turn's input. Escape sequences are dropped,
-/// backspace and Ctrl-U edit, Ctrl-C throws away what was typed so far, and Enter is a
-/// newline. A bracketed paste is kept whole (`keys.paste` says whether one is under
-/// way): its line breaks are text, not Enters. Up and Down set `keys.arrows`. With
-/// `stop_at_enter`, it stops after the first Enter outside a paste and returns how many
-/// bytes of `s` that took.
+/// backspace and Ctrl-U edit, and Ctrl-C throws away what was typed so far. A bracketed
+/// paste is kept whole (`keys.paste` says whether one is under way): its line breaks
+/// are text, not Enters. Up and Down set `keys.arrows`. With `stop_at_enter`, Enter is a
+/// newline, and it stops after the first Enter outside a paste and returns how many
+/// bytes of `s` that took. Without, Enter sends a line (`send_line`).
 fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool) -> Option<usize> {
     let mut chars = s.char_indices().peekable();
     let mut stopped = None;
@@ -629,11 +634,14 @@ fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool
                 }
                 _ => {}
             },
+            // Never back past a line sent: the agent's own input is empty there.
             '\x7f' | '\x08' => {
-                buf.pop();
+                if !buf.ends_with(SENT) {
+                    buf.pop();
+                }
             }
             '\x15' => {
-                while buf.chars().last().is_some_and(|l| l != '\n') {
+                while buf.chars().last().is_some_and(|l| l != '\n' && l != SENT) {
                     buf.pop();
                 }
             }
@@ -641,7 +649,11 @@ fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool
             // clear it.
             '\x03' => buf.clear(),
             '\r' if !keys.paste => {
-                buf.push('\n');
+                if stop_at_enter {
+                    buf.push('\n');
+                } else {
+                    send_line(buf, keys);
+                }
                 enter = true;
             }
             '\r' | '\n' => buf.push('\n'),
@@ -664,8 +676,38 @@ fn capture_input(buf: &mut String, keys: &mut Keys, s: &str, stop_at_enter: bool
     stopped
 }
 
+/// An Enter, for a terminal whose turns follow its reports: the line typed since the
+/// last one sent is sent, and stands for the next turn's prompt in place of that one,
+/// which started no turn (a command such as /login, an answer to a menu, a code pasted
+/// to sign in). An Enter with nothing typed keeps the line before it, unless Up or Down
+/// came first: then it sent a prompt from the agent's history, or picked from a menu,
+/// and the next turn shows no prompt. An Enter after a backslash starts a new line of
+/// the same prompt, as Claude Code takes it.
+fn send_line(buf: &mut String, keys: &mut Keys) {
+    let arrows = std::mem::take(&mut keys.arrows);
+    if buf.ends_with('\\') {
+        buf.pop();
+        buf.push('\n');
+        return;
+    }
+    let from = buf.rfind(SENT).map_or(0, |i| i + SENT.len_utf8());
+    if buf[from..].trim().is_empty() {
+        if arrows {
+            buf.clear();
+        } else {
+            buf.truncate(from);
+        }
+    } else {
+        buf.drain(..from);
+        buf.push(SENT);
+    }
+}
+
+/// A turn's prompt from the input kept before it: the line sent last, or with none
+/// sent, what was typed.
 fn clean_input(s: &str) -> String {
-    s.trim().to_string()
+    let sent = s.rsplit_once(SENT).map_or(s, |(sent, _)| sent);
+    sent.rsplit(SENT).next().unwrap_or(sent).trim().to_string()
 }
 
 struct Term {
@@ -8517,10 +8559,10 @@ mod tests {
         let mut buf = String::new();
         // SGR, X10 (three bytes after ESC [ M) and UTF-8 forms.
         keep(&mut buf, b"ab\x1b[<0;3;4Mc\x1b[<0;3;4m\x1b[M !!d\r");
-        assert_eq!(buf, "abcd\n");
+        assert_eq!(clean_input(&buf), "abcd");
         let mut buf = String::new();
         keep(&mut buf, "\x1b[M Ō!e\r".as_bytes());
-        assert_eq!(buf, "e\n");
+        assert_eq!(clean_input(&buf), "e");
     }
 
     #[test]
@@ -8531,7 +8573,35 @@ mod tests {
             b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c\x1bP>|tmux 3.4\x1b\\\x1b]7501;?:states=idle\x07",
         );
         keep(&mut buf, b"fix\x1bOA the\x1b[D bug\x1bx!\x7f\r");
-        assert_eq!(buf, "fix the bug\n");
+        assert_eq!(clean_input(&buf), "fix the bug");
+    }
+
+    #[test]
+    fn a_turns_prompt_is_the_line_sent_last_before_it() {
+        let mut buf = String::new();
+        // A command that starts no turn, a menu answered with Enter, a code pasted to
+        // sign in: each line sent takes the place of the one before.
+        keep(&mut buf, b"/login\r");
+        keep(&mut buf, b"\r");
+        assert_eq!(clean_input(&buf), "/login");
+        keep(&mut buf, b"\x1b[200~one-time-code\x1b[201~\r");
+        // Backspace and Ctrl-U don't reach back into a line sent.
+        keep(&mut buf, b"\x7f\x7f\x15");
+        assert_eq!(clean_input(&buf), "one-time-code");
+        // Then the task, two lines joined by a backslash and Enter.
+        keep(&mut buf, b"fix the bug\\\rand add a test\r");
+        assert_eq!(clean_input(&buf), "fix the bug\nand add a test");
+        assert!(!buf.contains("one-time-code"), "{buf:?}");
+        // An Enter with nothing typed keeps it; what's typed after it isn't sent yet.
+        keep(&mut buf, b"  \rand th");
+        assert_eq!(clean_input(&buf), "fix the bug\nand add a test");
+        // Up and Enter: a prompt from the agent's history, which nothing typed shows.
+        keep(&mut buf, b"\x15\x1b[A\r");
+        assert_eq!(clean_input(&buf), "");
+        // Nothing sent: what was typed.
+        let mut draft = String::new();
+        keep(&mut draft, b"half a thought");
+        assert_eq!(clean_input(&draft), "half a thought");
     }
 
     #[test]

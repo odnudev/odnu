@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 251 unit tests and 123 end-to-end tests against a real server process.
+`cargo test` runs 252 unit tests and 124 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -34,6 +34,9 @@ publishes. What they check:
 - **`odnu wrap`:**
   - The API feeds a terminal whose program runs elsewhere. Status comes from its
     output, and what's typed becomes the turn's prompt.
+  - A turn's prompt is the line sent last before it: `/login`, a menu answered with
+    Enter and a pasted code before it are left out, and a backslash and Enter join
+    two lines of one prompt.
   - Input sent through Odnu comes back to the wrapper. The outer terminal decides
     the size, and restart is refused.
   - Only the opening connection may feed it, and a wrapper that vanishes means a
