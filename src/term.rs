@@ -53,20 +53,6 @@ const OSC_FIELDS: usize = 16;
 /// status report is at most 4096 bytes, and titles and notices far less.
 pub const MAX_OSC: usize = 64 * 1024;
 
-/// Where vte stands, as far as OSCs go. Every other state of vte's behaves as `Out`
-/// here: only ESC leads anywhere, and only `ESC ]` to an OSC.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum OscAt {
-    #[default]
-    Out,
-    Esc,
-    /// In an OSC, this many bytes in.
-    In(usize),
-    /// In an OSC past `MAX_OSC`: the rest is left out, and the parser, which holds
-    /// its start, is told to ignore it when it ends.
-    Cut,
-}
-
 /// How the byte the guard hands on ends an OSC, if it ends one. The guard hands each
 /// such byte on by itself, as vte acts on an OSC at the byte that ends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,11 +69,16 @@ pub enum OscEnd {
     Ignore,
 }
 
-/// Keeps OSCs that reach the parser to `MAX_OSC` bytes, following vte 0.15's state
-/// machine to the byte, so nothing outside an OSC is ever left out; and says how each
-/// OSC ends.
+/// Keeps OSCs that reach the parser to `MAX_OSC` bytes, and says how each OSC ends.
+/// Where the parser stands is vtsift's to say: it reads as vte 0.15 does, to the byte,
+/// so nothing outside an OSC is ever left out.
 pub struct OscGuard {
-    at: OscAt,
+    at: vtsift::State,
+    /// The bytes of the OSC being read that went on to the parser.
+    kept: usize,
+    /// It went past `limit`: the rest is left out, and the parser, which holds its
+    /// start, is told to ignore it when it ends.
+    cut: bool,
     limit: usize,
     /// An ESC in an OSC came last in the bytes so far: whether it begins ST, the next
     /// byte tells, so it waits for that before going on.
@@ -97,7 +88,9 @@ pub struct OscGuard {
 impl Default for OscGuard {
     fn default() -> OscGuard {
         OscGuard {
-            at: OscAt::Out,
+            at: vtsift::State::Ground,
+            kept: 0,
+            cut: false,
             limit: MAX_OSC,
             held: false,
         }
@@ -108,7 +101,7 @@ impl OscGuard {
     /// In an OSC, or holding the ESC that ends one: what the parser is given next,
     /// other than the program's own bytes, would end that OSC, and it should be ignored.
     pub fn inside(&self) -> bool {
-        self.held || matches!(self.at, OscAt::In(_) | OscAt::Cut)
+        self.held || self.at == vtsift::State::OscString
     }
 
     /// Hand `bytes` on in order, leaving out whatever would take an OSC past
@@ -127,49 +120,60 @@ impl OscGuard {
             out(b"\x1b", end);
         }
         let mut from = 0;
-        for (i, &b) in bytes.iter().enumerate() {
-            self.at = match self.at {
-                OscAt::Out if b == 0x1b => OscAt::Esc,
-                OscAt::Out => OscAt::Out,
-                // C0 controls run without leaving ESC; CAN and SUB cancel it.
-                OscAt::Esc => match b {
-                    b']' => OscAt::In(0),
-                    0x18 | 0x1a | 0x20..=0x7e => OscAt::Out,
-                    _ => OscAt::Esc,
-                },
-                OscAt::In(n) => match b {
-                    0x07 | 0x18 | 0x1a | 0x1b => {
+        let mut at = 0;
+        while at < bytes.len() {
+            // In text, only an ESC leads anywhere.
+            if self.at == vtsift::State::Ground {
+                match bytes[at..].iter().position(|&b| b == 0x1b) {
+                    Some(n) => at += n,
+                    None => break,
+                }
+            }
+            let (i, b) = (at, bytes[at]);
+            at += 1;
+            let osc = self.at == vtsift::State::OscString;
+            let (next, action) = vtsift::step(self.at, b);
+            self.at = next;
+            if !osc {
+                if next == vtsift::State::OscString {
+                    self.kept = 0;
+                    self.cut = false;
+                }
+                continue;
+            }
+            if next == vtsift::State::OscString {
+                // Controls in an OSC are dropped, and take no room.
+                if action.act == vtsift::Act::Keep && !self.cut {
+                    if self.kept < self.limit {
+                        self.kept += 1;
+                    } else {
+                        self.cut = true;
                         if from < i {
                             out(&bytes[from..i], OscEnd::No);
                         }
-                        from = i + 1;
-                        match (b, bytes.get(i + 1)) {
-                            (0x1b, None) => self.held = true,
-                            (0x07, _) => out(&bytes[i..=i], OscEnd::Bel),
-                            (0x1b, Some(b'\\')) => out(&bytes[i..=i], OscEnd::St),
-                            _ => out(&bytes[i..=i], OscEnd::Ignore),
-                        }
-                        if b == 0x1b { OscAt::Esc } else { OscAt::Out }
-                    }
-                    0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => OscAt::In(n),
-                    _ if n < self.limit => OscAt::In(n + 1),
-                    _ => {
-                        out(&bytes[from..i], OscEnd::No);
-                        from = i + 1;
-                        OscAt::Cut
-                    }
-                },
-                OscAt::Cut => {
-                    from = i + 1;
-                    match b {
-                        0x07 | 0x18 | 0x1a | 0x1b => {
-                            out(&bytes[i..=i], OscEnd::Ignore);
-                            if b == 0x1b { OscAt::Esc } else { OscAt::Out }
-                        }
-                        _ => OscAt::Cut,
                     }
                 }
+                if self.cut {
+                    from = i + 1;
+                }
+                continue;
+            }
+            // It ends here: at BEL, CAN, SUB, or an ESC, which may begin ST.
+            if from < i {
+                out(&bytes[from..i], OscEnd::No);
+            }
+            from = i + 1;
+            let end = match (b, bytes.get(i + 1)) {
+                _ if self.cut => OscEnd::Ignore,
+                (0x07, _) => OscEnd::Bel,
+                (0x1b, Some(b'\\')) => OscEnd::St,
+                (0x1b, None) => {
+                    self.held = true;
+                    continue;
+                }
+                _ => OscEnd::Ignore,
             };
+            out(&bytes[i..=i], end);
         }
         if from < bytes.len() {
             out(&bytes[from..], OscEnd::No);
@@ -318,72 +322,44 @@ impl vt100::Callbacks for Hooks {
 /// for how it starts and ends. Anything longer goes in as it comes.
 const HOLD: usize = MAX_OSC + 64;
 
-/// Where the escape sequence or UTF-8 character that `bytes` ends in the middle of
-/// begins, if it ends in the middle of one: what vte 0.15 would still be waiting to
-/// finish. Any ESC begins a sequence, whatever came before it, so only the last one
-/// counts; and vte reads characters only outside sequences.
-fn unfinished(bytes: &[u8]) -> Option<usize> {
-    if let Some(at) = bytes.iter().rposition(|&b| b == 0x1b)
-        && !ends(&bytes[at + 1..])
-    {
-        return Some(at);
-    }
-    // A character's first byte, then fewer of the bytes that go on from it than it needs.
-    let n = bytes.len();
-    for back in 1..=n.min(3) {
-        let b = bytes[n - back];
-        if b & 0xc0 == 0x80 {
-            continue;
+/// Where the escape sequence or character that `bytes` ends in the middle of begins,
+/// if it ends in the middle of one: what the parser, standing at `at` before them, would
+/// still be waiting to finish. None for a sequence begun before `bytes`: it was too long
+/// to hold back, and goes on as it comes.
+fn unfinished(at: vtsift::State, bytes: &[u8]) -> Option<usize> {
+    use vtsift::State;
+    let esc = |bytes: &[u8]| bytes.iter().rposition(|&b| b == 0x1b);
+    let run = |at, bytes: &[u8]| bytes.iter().fold(at, |at, &b| vtsift::step(at, b).0);
+    // An ESC begins a sequence whatever came before it, so only the last one counts.
+    let (mut at, mut i) = (at, 0);
+    let began = esc(bytes);
+    if let Some(e) = began {
+        if e + 1 == bytes.len() {
+            // It may be ST's: then what ends in the middle is the string it ends, an OSC
+            // say, from its own start.
+            let string = esc(&bytes[..e]).filter(|&s| {
+                matches!(
+                    run(State::Escape, &bytes[s + 1..e]),
+                    State::OscString
+                        | State::DcsPassthrough
+                        | State::DcsIgnore
+                        | State::SosPmApcString
+                )
+            });
+            return string.or(Some(e));
         }
-        let needs = match b {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => 0,
+        (at, i) = (State::Escape, e + 1);
+    }
+    while at != State::Ground {
+        let Some(&b) = bytes.get(i) else {
+            return began;
         };
-        return (needs > back).then_some(n - back);
+        at = vtsift::step(at, b).0;
+        i += 1;
     }
-    None
-}
-
-/// Whether vte 0.15 is back in its ground state once ESC and then `rest` have gone in,
-/// `rest` holding no ESC: the sequence ESC began has ended.
-fn ends(rest: &[u8]) -> bool {
-    enum At {
-        Esc,
-        Intermediate,
-        Csi,
-        Osc,
-        DcsHead,
-        DcsBody,
-        String,
-    }
-    let mut at = At::Esc;
-    for &b in rest {
-        // CAN and SUB end whatever is going on.
-        if b == 0x18 || b == 0x1a {
-            return true;
-        }
-        at = match at {
-            At::Esc => match b {
-                0x20..=0x2f => At::Intermediate,
-                b'[' => At::Csi,
-                b']' => At::Osc,
-                b'P' => At::DcsHead,
-                b'X' | b'^' | b'_' => At::String,
-                0x30..=0x7e => return true,
-                // Controls run without ending it; DEL and the rest go unseen.
-                _ => At::Esc,
-            },
-            At::Intermediate if (0x30..=0x7e).contains(&b) => return true,
-            At::Csi if (0x40..=0x7e).contains(&b) => return true,
-            At::Osc if b == 0x07 => return true,
-            At::DcsHead if (0x40..=0x7e).contains(&b) => At::DcsBody,
-            At::DcsBody if b == 0x9c => return true,
-            other => other,
-        };
-    }
-    false
+    // Text to the end: a character is begun by the last byte that can't go on with one.
+    let first = i + bytes[i..].iter().rposition(|&b| b & 0xc0 != 0x80)?;
+    (run(State::Ground, &bytes[first..]) != State::Ground).then_some(first)
 }
 
 pub struct Emulator {
@@ -422,7 +398,7 @@ impl Emulator {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Effect> {
         let mut all = std::mem::take(&mut self.held);
         all.extend_from_slice(bytes);
-        if let Some(at) = unfinished(&all).filter(|at| all.len() - at <= HOLD) {
+        if let Some(at) = unfinished(self.osc.at, &all).filter(|at| all.len() - at <= HOLD) {
             self.held = all.split_off(at);
         }
         let mut effects = Vec::new();
@@ -1332,9 +1308,8 @@ mod tests {
     fn drawn(chunks: &[&[u8]], limit: Option<usize>) -> String {
         let mut p = vt100::Parser::new(nz(6), nz(40), 0);
         let mut g = OscGuard {
-            at: OscAt::Out,
             limit: limit.unwrap_or(MAX_OSC),
-            held: false,
+            ..OscGuard::default()
         };
         for c in chunks {
             if limit.is_some() {
@@ -1403,9 +1378,8 @@ mod tests {
         ];
         for case in TRICKY {
             let mut g = OscGuard {
-                at: OscAt::Out,
                 limit: 1,
-                held: false,
+                ..OscGuard::default()
             };
             let mut passed = 0;
             g.pass(case, |p, _| passed += p.len());
@@ -1759,6 +1733,111 @@ mod tests {
         assert!(s.cell(0, 11).unwrap().underline());
     }
 
+    /// Escape sequences, whole, cut short and malformed, and characters, in any order.
+    #[test]
+    fn wherever_output_is_cut_it_reads_the_same_and_never_stops_inside_a_sequence() {
+        const BITS: [&[u8]; 36] = [
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b]",
+            b"\x1bP",
+            b"\x1b_",
+            b"\x1bX",
+            b"\x1b\\",
+            b"\x07",
+            b"\x18",
+            b"\x9c",
+            b"\x9b",
+            b"0;t",
+            b"7501;state=done",
+            b"777;notify;a;b",
+            b"133;A",
+            b";",
+            b":",
+            b"m",
+            b"31",
+            b"H",
+            b"?",
+            b" ",
+            b"$",
+            b"\xe2\x94\x80",
+            b"\xe2\x94",
+            b"\xc3",
+            b"\xa9",
+            b"\xf0\x9f\x98\x80",
+            b"\xe0\x80",
+            b"\r\n",
+            b"hello",
+            b"c",
+            b"7",
+            b"8",
+            b"\x1bP 0@",
+            b"\xff",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut effects = 0;
+        for _ in 0..5000 {
+            let mut bytes = Vec::new();
+            for _ in 0..=below(40) {
+                bytes.extend_from_slice(BITS[below(BITS.len())]);
+            }
+            let mut whole = Emulator::new(6, 30);
+            let want = whole.feed(&bytes);
+            let mut cut = Emulator::new(6, 30);
+            let mut got = Vec::new();
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at((1 + below(9)).min(rest.len()));
+                got.extend(cut.feed(piece));
+                // Between reads the parser waits for nothing, unless the ESC held back
+                // abandons what it's in, and isn't one that may end it whole.
+                let maybe_st = cut.osc.at == vtsift::State::OscString && cut.held == b"\x1b";
+                assert!(
+                    cut.osc.at == vtsift::State::Ground
+                        || cut.held.starts_with(b"\x1b") && !maybe_st,
+                    "{bytes:?}"
+                );
+                rest = after;
+            }
+            assert_eq!(got, want, "{bytes:?}");
+            assert_eq!(cut.snapshot(), whole.snapshot(), "{bytes:?}");
+            effects += want.len();
+        }
+        assert!(effects > 1000, "{effects} effects");
+    }
+
+    #[test]
+    fn a_malformed_dcs_ends_where_vte_ends_it() {
+        // vte ignores this DCS up to ST, 9C and all, so the text after 9C is in it too,
+        // and a redraw between reads mustn't let it out.
+        let mut e = Emulator::new(3, 20);
+        e.feed(b"a\x1bP 0@\x9cin");
+        e.resize(3, 30);
+        e.feed(b"side\x1b\\b");
+        assert_eq!(shown(&e)[0], "ab");
+    }
+
+    #[test]
+    fn a_report_whose_st_is_split_between_reads_survives_a_resize_there() {
+        for (osc, what) in [
+            (&b"\x1b]7501;state=blocked\x1b"[..], "report"),
+            (b"\x1b]0;hi\x1b", "title"),
+        ] {
+            let mut e = Emulator::new(3, 20);
+            assert_eq!(e.feed(osc), vec![], "{what}");
+            e.resize(3, 30);
+            assert_eq!(e.feed(b"\\").len(), 1, "{what}");
+            e.feed(b"ok");
+            assert_eq!(shown(&e)[0], "ok");
+        }
+    }
+
     #[test]
     fn a_read_cut_off_in_a_sequence_or_a_character_waits_for_the_rest() {
         for (bytes, at) in [
@@ -1772,7 +1851,11 @@ mod tests {
             (b"\x1b]0;title", Some(0)),
             (b"\x1b]0;title\x07", None),
             (b"\x1b]0;t\x1b\\", None),
-            (b"\x1b]0;t\x1b", Some(5)),
+            (b"\x1b]0;t\x1b", Some(0)),
+            (b"\x1bP1$rx\x1b", Some(0)),
+            (b"\x1b]0;t\x1b\x1b", Some(6)),
+            (b"\x1b]0;t\x1b[", Some(5)),
+            (b"\xe0\x80", None),
             (b"\x1bP1$r", Some(0)),
             (b"\x1bP1$rx\x9c", None),
             (b"\x1b_apc\x07", Some(0)),
@@ -1784,7 +1867,7 @@ mod tests {
             (b"\xf0\x9f\x98\x80", None),
             (b"\x1b[31m\xc3", Some(5)),
         ] {
-            assert_eq!(unfinished(bytes), at, "{bytes:?}");
+            assert_eq!(unfinished(vtsift::State::Ground, bytes), at, "{bytes:?}");
         }
         // Read in pieces with the screen made wider and narrower between them, the text
         // and its colour come out as they went in, and what is passed on is whole.
