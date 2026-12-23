@@ -32,6 +32,7 @@ mod procs;
 mod proto;
 mod replay;
 mod review;
+mod sandbox;
 mod server;
 mod status;
 mod supervise;
