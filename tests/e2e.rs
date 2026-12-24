@@ -4440,6 +4440,286 @@ command = ["sh", "-c", "printf '%s|%s\\n' \"$ODNU_ID\" \"$ODNU_LINK\" >> \"$ODNU
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// Windows Terminal, for clicks on WSL: it writes down what it's given, in `wt`. For a new
+/// tab, what `wsl.exe` would run there runs in a terminal of the outer session named
+/// `window`.
+fn windows_terminal(s: &Server) {
+    let body = r#"#!/bin/sh
+echo "$*" >> "${0%/*}/../wt"
+while [ $# -gt 0 ] && [ "$1" != --exec ]; do shift; done
+[ $# -gt 0 ] || exit 0
+shift
+exec "$ODNU_BIN" run --bg --name window --size 24x100 -- "$@" > /dev/null
+"#;
+    script(&s.dir.join("desktop").join("wt.exe"), body);
+}
+
+/// In the inner session: a terminal that needs you until it's looked at, and one for each
+/// of `names`, which says it's here.
+fn terminals_to_click(s: &Server, names: &[&str]) -> (String, Vec<String>) {
+    let run = |name: &str, says: &str| {
+        let program = format!("{says}; sleep 600");
+        first_field(&s.ok(&[
+            "--session",
+            "inner",
+            "run",
+            "--bg",
+            "--name",
+            name,
+            "--",
+            "sh",
+            "-c",
+            &program,
+        ]))
+    };
+    let needy = run(
+        "needy",
+        r"printf 'needy is here\033]777;notify;Odnu;Look\007'",
+    );
+    s.eventually("it to need you", Duration::from_secs(5), || {
+        let t = s.ok(&["--session", "inner", "get", &needy]);
+        (!t.contains("\"notice\"")).then_some(t)
+    });
+    let named = names
+        .iter()
+        .map(|n| run(n, &format!("echo {n} is here")))
+        .collect();
+    (needy, named)
+}
+
+/// Clicking notifications on WSL: the first click opens a window on its terminal, and
+/// every other shows its terminal in that window and brings it to the front.
+#[test]
+fn every_clicked_notification_shows_in_one_window() {
+    let s = Server::start("");
+    windows_terminal(&s);
+    let (needy, named) = terminals_to_click(&s, &["second", "third"]);
+    let click_with = |id: &str| {
+        s.cmd()
+            .args(["__click", &format!("odnu:terminal/inner/{id}")])
+            .env("WSL_DISTRO_NAME", "Ubuntu-24.04")
+            .env("USER", "me")
+            .env("SHELL", "/bin/sh")
+            .env("ODNU_BIN", BIN)
+            .output()
+            .unwrap()
+    };
+    let click = |id: &str| {
+        let out = click_with(id);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let windows = || -> Vec<String> {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        all.iter()
+            .filter(|t| t["name"].as_str().unwrap().starts_with("window"))
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let shows = |window: &str, what: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let text = s.ok(&["read", window]);
+            (!text.contains(what)).then_some(text)
+        });
+    };
+    click(&named[0]);
+    let window = windows().pop().expect("a window");
+    shows(&window, "second is here");
+    // What it runs names no terminal: the server says which.
+    let opened = format!(
+        r"-w odnu-inner new-tab --title Odnu -p Ubuntu-24.04 %SystemRoot%\System32\wsl.exe -d Ubuntu-24.04 -u me --cd ~ --exec /bin/sh -l -c exec {BIN} --session=inner ui --clicks"
+    );
+    let front = "-w odnu-inner focus-pane -t 0";
+    let tab = "-w odnu-inner focus-tab -t 0";
+    assert_eq!(s.lines_of("wt"), [opened.as_str(), front]);
+    // It went straight there: the one that needs you wasn't looked at on the way.
+    let t = s.ok(&["--session", "inner", "get", &needy]);
+    assert!(t.contains("\"notice\""), "{t}");
+    // The next, with the board open over the terminal.
+    s.ok(&["keys", &window, "ctrl-b"]);
+    s.ok(&["send", &window, "--no-enter", "b"]);
+    shows(&window, "Board · ");
+    click(&named[1]);
+    shows(&window, "third is here");
+    // One that's gone leaves it as it is, and says so.
+    click("t9");
+    shows(&window, "t9 is gone");
+    assert!(s.ok(&["read", &window]).contains("third is here"));
+    // The next server is told of the window too.
+    s.ok(&["--session", "inner", "server", "stop"]);
+    let inner = s.dir.join("inner.sock");
+    s.eventually("the next one to know", Duration::from_secs(10), || {
+        if let Err(e) = UnixStream::connect(&inner) {
+            return Some(e.to_string());
+        }
+        let answer = Rpc::connect_to(&inner).call("ui.show", json!({}));
+        (answer["result"]["window"] != "open").then(|| answer.to_string())
+    });
+    click(&named[0]);
+    shows(&window, "second is here");
+    assert_eq!(windows(), [window.as_str()]);
+    assert_eq!(s.lines_of("wt"), [opened.as_str(), front, tab, tab, tab]);
+    // Closed, and the next click opens one again.
+    s.ok(&["keys", &window, "ctrl-b"]);
+    s.ok(&["send", &window, "--no-enter", "d"]);
+    s.eventually("the window to close", Duration::from_secs(10), || {
+        let t = s.get(&window);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    click(&needy);
+    let next = windows().pop().expect("a window");
+    assert_ne!(next, window);
+    shows(&next, "needy is here");
+    assert_eq!(s.lines_of("wt")[5..], [opened.as_str(), front]);
+    // Where wt.exe can't be started from here, PowerShell starts it.
+    let desktop = s.dir.join("desktop");
+    script(&desktop.join("wt.exe"), "#!/bin/sh\nexit 1\n");
+    script(
+        &desktop.join("powershell.exe"),
+        "#!/bin/sh\ncase \":$WSLENV:\" in *:ODNU_WT:*) echo \"$ODNU_WT\" >> \"${0%/*}/../wt\" ;; esac\n",
+    );
+    click(&named[1]);
+    shows(&next, "third is here");
+    assert_eq!(s.lines_of("wt")[7..], [tab]);
+    // What goes wrong is in the server's log: a click has no window to say it in.
+    script(
+        &desktop.join("powershell.exe"),
+        "#!/bin/sh\necho 'no wt.exe' >&2; exit 1\n",
+    );
+    let out = click_with(&named[0]);
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(s.dir.join("inner.log")).unwrap();
+    let said = format!(
+        "odnu: {}'s notification was clicked, and: Windows PowerShell: no wt.exe",
+        named[0]
+    );
+    assert!(log.contains(&said), "{log}");
+    s.ok(&["keys", &next, "ctrl-b"]);
+    s.ok(&["send", &next, "--no-enter", "d"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+/// Clicks while the window is still on its way: only the first opens one, and it starts
+/// on the terminal clicked last.
+#[test]
+fn a_window_for_clicks_starts_on_the_last_one_clicked() {
+    let s = Server::start("");
+    let (needy, named) = terminals_to_click(&s, &["second", "third"]);
+    let mut rpc = Rpc::connect_to(&s.dir.join("inner.sock"));
+    let mut show = |params: Value| rpc.call("ui.show", params)["result"]["window"].clone();
+    assert_eq!(show(json!({})), "none");
+    assert_eq!(show(json!({"id": named[0]})), "none");
+    assert_eq!(show(json!({"id": named[1]})), "opening");
+    assert_eq!(show(json!({})), "opening");
+    let window = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x100",
+        "--",
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+        "--clicks",
+    ]));
+    s.eventually("the last one clicked", Duration::from_secs(10), || {
+        let text = s.ok(&["read", &window]);
+        (!text.contains("third is here")).then_some(text)
+    });
+    assert_eq!(show(json!({})), "open");
+    let t = s.ok(&["--session", "inner", "get", &needy]);
+    assert!(t.contains("\"notice\""), "{t}");
+    s.ok(&["keys", &window, "ctrl-b"]);
+    s.ok(&["send", &window, "--no-enter", "d"]);
+    s.eventually("no window", Duration::from_secs(10), || {
+        let w = show(json!({}));
+        (w != "none").then(|| w.to_string())
+    });
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
+/// Only this machine's server says what the window for clicks shows: another machine's
+/// can't change the terminal under your keys.
+#[test]
+fn another_machine_does_not_say_what_the_window_for_clicks_shows() {
+    let s = Server::start("[[machine]]\nname = \"box\"\nvia = \"sh $ODNU_RUNTIME_DIR/box.sh\"\n");
+    // The outer session's server, with a note of its own put in once the test says so.
+    std::fs::write(
+        s.dir.join("box.sh"),
+        r#"cd "$ODNU_RUNTIME_DIR"
+(
+    n=0
+    while [ ! -e say ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+    cat say
+    : > said
+) &
+exec "$ODNU_BIN" connect
+"#,
+    )
+    .unwrap();
+    let far = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "faraway",
+        "--",
+        "sh",
+        "-c",
+        "echo far is here; sleep 600",
+    ]));
+    terminals_to_click(&s, &[]);
+    let bin = format!("ODNU_BIN={BIN}");
+    let window = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "24x100",
+        "--",
+        "env",
+        &bin,
+        BIN,
+        "--session",
+        "inner",
+        "ui",
+        "--clicks",
+    ]));
+    let sees = |what: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let text = s.ok(&["read", &window]);
+            (!text.contains(what)).then_some(text)
+        });
+    };
+    sees("needy is here");
+    sees("faraway");
+    let note = json!({"jsonrpc": "2.0", "method": "ui.show", "params": {"id": far}});
+    std::fs::write(s.dir.join("say.tmp"), format!("{note}\n")).unwrap();
+    std::fs::rename(s.dir.join("say.tmp"), s.dir.join("say")).unwrap();
+    s.eventually("it to say so", Duration::from_secs(10), || {
+        (!s.dir.join("said").exists()).then(|| "not yet".into())
+    });
+    // What it says after that is heard, so this was too.
+    s.ok(&["rename", &far, "renamed"]);
+    sees("renamed");
+    let text = s.ok(&["read", &window]);
+    assert!(
+        text.contains("needy is here") && !text.contains("far is here"),
+        "{text}"
+    );
+    // This machine's says to show one there, whose notification it sent.
+    let mut rpc = Rpc::connect_to(&s.dir.join("inner.sock"));
+    rpc.call("ui.show", json!({"id": "lab:t1"}));
+    sees("lab:t1 can't be shown: lab isn't connected");
+    rpc.call("ui.show", json!({"id": format!("box:{far}")}));
+    sees("far is here");
+    s.ok(&["keys", &window, "ctrl-b"]);
+    s.ok(&["send", &window, "--no-enter", "d"]);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 #[test]
 fn a_notification_goes_once_when_a_terminal_starts_needing_you() {
     let s = Server::start(NOTES);

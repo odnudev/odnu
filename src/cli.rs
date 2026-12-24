@@ -147,6 +147,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     // A link to a terminal names its session too.
     if let Some(Cmd::Ui {
         terminal: Some(link),
+        ..
     }) = &mut cli.cmd
         && let Some((session, id)) = crate::notify::parse_link(link)
     {
@@ -154,7 +155,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
         *link = id;
     }
     let session = cli.session.clone();
-    let mut cmd = cli.cmd.unwrap_or(Cmd::Ui { terminal: None });
+    let mut cmd = cli.cmd.unwrap_or(Cmd::Ui {
+        terminal: None,
+        clicks: false,
+    });
     let (via, machine) = route(cli.via, cli.machine, &mut cmd)?;
     // Over --via the server is on another machine: don't send our environment or cwd.
     let local = via.is_none();
@@ -189,7 +193,14 @@ async fn run(mut cli: Cli) -> Result<i32> {
             })
             .await
         }
-        Cmd::Ui { terminal } => {
+        Cmd::Click { link } => {
+            let Some((session, id)) = crate::notify::parse_link(&link) else {
+                bail!("{link:?} isn't a link to a terminal");
+            };
+            crate::click::run(&session, &id).await?;
+            Ok(0)
+        }
+        Cmd::Ui { terminal, clicks } => {
             let client = open().await?;
             // The terminal to open on, if it's still there: a notification's may be gone.
             let focus = match terminal {
@@ -205,6 +216,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     review: false,
                     board: false,
                     focus,
+                    clicks,
                     sidebar: true,
                     exit_with_program: false,
                     local,
@@ -290,6 +302,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                         review: false,
                         board: false,
                         focus: Some(t.id),
+                        clicks: false,
                         sidebar: false,
                         exit_with_program: true,
                         local,
@@ -554,6 +567,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     review: false,
                     board: false,
                     focus: Some(t.id),
+                    clicks: false,
                     sidebar: false,
                     exit_with_program: false,
                     local,
@@ -1251,6 +1265,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     review: matches!(cmd, Cmd::Review),
                     board: matches!(cmd, Cmd::Board),
                     focus: None,
+                    clicks: false,
                     sidebar: true,
                     exit_with_program: false,
                     local,

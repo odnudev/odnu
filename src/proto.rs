@@ -42,6 +42,7 @@ pub const FEATURES: &[&str] = &[
     "worktrees.to_merge",
     "sandbox",
     "sandbox.termaxa",
+    "ui.show",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -168,6 +169,14 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "events.subscribe",
         "Snapshot of terminals, then every change as an `event` notification.",
+    ),
+    (
+        "ui.window",
+        "This connection is the window clicked notifications open in: it gets `ui.show` notifications, naming the terminal to show.",
+    ),
+    (
+        "ui.show",
+        "Show a terminal in the window clicked notifications open in, or in the next one to open.",
     ),
     (
         "turns.list",
