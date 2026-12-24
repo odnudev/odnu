@@ -19,6 +19,7 @@ macro_rules! outln {
 mod agentlog;
 mod autostart;
 mod cli;
+mod click;
 mod client;
 mod far;
 mod flags;
@@ -73,6 +74,9 @@ pub enum Cmd {
         /// (`odnu:terminal/SESSION/ID`, what clicking a Windows notification opens).
         /// One that's gone opens the TUI as usual.
         terminal: Option<String>,
+        /// This is the window that clicked notifications open in.
+        #[arg(long, hide = true)]
+        clicks: bool,
     },
     /// Start a program in a new terminal. Without --bg, attach to it (or, when
     /// stdout is not a terminal, wait for it to exit and print its screen).
@@ -416,6 +420,9 @@ pub enum Cmd {
     /// server, with the program's spec on stdin).
     #[command(name = "__hold", hide = true)]
     Hold,
+    /// What Windows runs when a notification is clicked, with the link it carries.
+    #[command(name = "__click", hide = true)]
+    Click { link: String },
 }
 
 impl Cmd {

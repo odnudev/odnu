@@ -55,6 +55,8 @@ pub struct Options {
     /// Start on the board.
     pub board: bool,
     pub focus: Option<String>,
+    /// The window clicked notifications open in: it shows each terminal clicked.
+    pub clicks: bool,
     /// The sidebar as the window's width has it; false: hidden until Ctrl-b s.
     pub sidebar: bool,
     /// `odnu run`: leave when the program exits, with its exit code.
@@ -447,6 +449,8 @@ struct Ui {
     layout_file: Option<std::path::PathBuf>,
     layout_saved: String,
     exit_with_program: bool,
+    /// The window clicked notifications open in.
+    clicks: bool,
     local: bool,
     flash: Option<(String, Instant, Duration)>,
     /// The last desktop notification shown per terminal (its `at_ms`), so each shows once.
@@ -1670,8 +1674,9 @@ impl Ui {
                 }
             }
             far::FarEvent::Note(note) => {
-                // Its connection ending says the rest.
-                if note.method == "server.stopping" {
+                // Its connection ending says the rest, and only this machine's server says
+                // what to show: another's could change it as you type.
+                if matches!(note.method.as_str(), "server.stopping" | "ui.show") {
                     return Ok(Flow::Continue);
                 }
                 return self.on_note(note).await;
@@ -2870,9 +2875,43 @@ impl Ui {
                 self.terms.extend(fresh);
                 self.sort_terms();
             }
+            "ui.show" => {
+                if let Some(id) = p["id"].as_str().map(String::from) {
+                    self.show_clicked(id).await;
+                }
+            }
             _ => {}
         }
         Ok(Flow::Continue)
+    }
+
+    /// Whether terminal `id` is there to show: not one that only left its turns.
+    fn has(&self, id: &str) -> bool {
+        self.terms.iter().any(|t| t.id == id && !t.restored)
+    }
+
+    /// Why terminal `id`, whose notification was clicked, can't be shown.
+    fn why_not(&self, id: &str) -> String {
+        match far::machine_of(id) {
+            Some(m) if !self.far.contains_key(m) => {
+                format!("{id} can't be shown: {m} isn't connected")
+            }
+            _ => format!("{id} is gone"),
+        }
+    }
+
+    /// The notification of terminal `id` was clicked: show it, instead of the board, the
+    /// review or whatever else is open.
+    async fn show_clicked(&mut self, id: String) {
+        if !self.has(&id) {
+            return self.flash(self.why_not(&id));
+        }
+        self.board = None;
+        self.review = None;
+        self.renaming = None;
+        if let Err(e) = self.select(id).await {
+            self.flash(format!("{e:#}"));
+        }
     }
 
     /// Split the focused pane (Ctrl-b % or "). The new pane shows the next terminal not
@@ -4154,6 +4193,13 @@ async fn greet(client: &Client) -> Result<(bool, Option<String>, Vec<TerminalInf
     Ok((history, instance, terms))
 }
 
+/// Tell the server this is the window clicked notifications open in: the terminal clicked
+/// for it, if one was. A server from before 0.27 has none to tell of.
+async fn window_for_clicks(client: &Client) -> Option<String> {
+    let v = client.call("ui.window", json!({})).await.ok()?;
+    v["id"].as_str().map(String::from)
+}
+
 impl Ui {
     /// Try once to reach the next server (starting one if need be). Back, the same
     /// terminal is on screen, or the first if it's gone.
@@ -4163,6 +4209,10 @@ impl Ui {
             .ok()?;
         let notes = client.take_notes();
         let (history, instance, terms) = greet(&client).await.ok()?;
+        let clicked = match self.clicks {
+            true => window_for_clicks(&client).await,
+            false => None,
+        };
         self.client = client;
         self.history = history;
         self.far_follow.own = instance;
@@ -4191,10 +4241,10 @@ impl Ui {
             }
         }
         self.panes.focus = focus;
-        let pick = self
-            .selected
-            .clone()
-            .filter(|id| self.terms.iter().any(|t| &t.id == id))
+        let pick = [clicked, self.selected.clone()]
+            .into_iter()
+            .flatten()
+            .find(|id| self.has(id))
             .or_else(|| self.terms.first().map(|t| t.id.clone()));
         self.selected = None;
         if let Some(id) = pick {
@@ -4220,6 +4270,10 @@ impl Ui {
 pub async fn run(client: Client, opts: Options) -> Result<i32> {
     let mut notes = client.take_notes();
     let (history, instance, terms) = greet(&client).await?;
+    let clicked = match opts.clicks {
+        true => window_for_clicks(&client).await,
+        false => None,
+    };
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     let (far_tx, mut far_rx) = tokio::sync::mpsc::unbounded_channel();
     let (machines, unread) = match opts.machines {
@@ -4257,11 +4311,15 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         typed: None,
         removing: None,
         // `odnu ui` keeps its panes; `odnu run`, `odnu attach` and `odnu board` look at
-        // one terminal or none, and leave them be.
-        layout_file: (!opts.board && opts.focus.is_none() && !opts.exit_with_program)
+        // one terminal or none, and leave them be. So does the window for clicks.
+        layout_file: (!opts.board
+            && !opts.clicks
+            && opts.focus.is_none()
+            && !opts.exit_with_program)
             .then(|| layout_file(&opts.session, opts.via.as_deref())),
         layout_saved: String::new(),
         exit_with_program: opts.exit_with_program,
+        clicks: opts.clicks,
         local: opts.local,
         review: None,
         board: None,
@@ -4317,15 +4375,17 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         // until one is opened from it.
         ui.open_board(None);
     } else {
-        let first = match opts.focus.clone() {
-            Some(id) => Some(id),
-            None => ui
-                .terms
-                .iter()
-                .find(|t| t.attention.is_some())
-                .or_else(|| ui.terms.first())
-                .map(|t| t.id.clone()),
-        };
+        let clicked = clicked.filter(|id| {
+            let here = ui.has(id);
+            if !here {
+                ui.flash(ui.why_not(id));
+            }
+            here
+        });
+        let first = clicked.or(opts.focus.clone()).or_else(|| {
+            let asks = ui.terms.iter().find(|t| t.attention.is_some());
+            asks.or(ui.terms.first()).map(|t| t.id.clone())
+        });
         if !ui.restore_layout().await {
             match first {
                 Some(id) => ui.select(id).await?,

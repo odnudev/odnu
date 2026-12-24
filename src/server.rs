@@ -5,6 +5,7 @@
 //! terminal's whole session, leaving nothing it started running.
 
 use crate::agentlog;
+use crate::click;
 use crate::hold;
 use crate::ledger;
 use crate::paths;
@@ -1278,6 +1279,8 @@ pub struct Core {
     layout_path: PathBuf,
     /// Tells every connection the server is stopping, and whether terminals stay.
     bye: tokio::sync::watch::Sender<Option<Value>>,
+    /// The windows clicked notifications open in.
+    windows: click::Windows,
     /// Holder links being read. A stop that ends every terminal waits for each holder
     /// to hear its program's end is recorded, so none waits for a server after.
     links: Arc<std::sync::atomic::AtomicUsize>,
@@ -2911,6 +2914,33 @@ async fn dispatch(
             }
             return None;
         }
+        "ui.window" => {
+            let id = lock(shared)
+                .windows
+                .opened(conn.out.clone(), Instant::now());
+            Ok(id.map_or(json!({}), |id| json!({"id": id})))
+        }
+        "ui.show" => {
+            #[derive(Deserialize)]
+            struct ShowParams {
+                id: Option<String>,
+            }
+            let q: ShowParams = match params(p) {
+                Ok(q) => q,
+                Err(e) => return Some(Err(e)),
+            };
+            let window = lock(shared).windows.show(q.id.as_deref(), Instant::now());
+            Ok(json!({"window": match window {
+                click::Window::Open(to) => {
+                    if let Some(id) = q.id {
+                        let _ = to.send(proto::note("ui.show", json!({"id": id}))).await;
+                    }
+                    "open"
+                }
+                click::Window::Opening => "opening",
+                click::Window::None => "none",
+            }}))
+        }
         other => Err((code::NO_METHOD, format!("unknown method {other:?}"))),
     };
     Some(reply)
@@ -4231,6 +4261,8 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
     if let Some(h) = conn.subscription.take() {
         h.abort();
     }
+    // Every other way to write here has to go too, for the writer to end.
+    lock(&shared).windows.closed(&conn.out);
     // A wrapper that went away without reporting an exit took the program's terminal
     // with it: the program got a hangup.
     if !conn.wrapped.is_empty() {
@@ -7698,6 +7730,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         kill_on_stop: false,
         layout_path: paths::state_dir().join(format!("{stem}.layout.json")),
         bye: tokio::sync::watch::channel(None).0,
+        windows: click::Windows::default(),
         links: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_ms: now_ms(),
         instance: new_instance(),

@@ -15,8 +15,8 @@
   process the agent's name, which the Herdr TUI goes by on Linux. Windows is not
   supported natively; the Docker image runs it there. What `odnu server autostart` sets up is
   tested without a real systemd, launchd or Windows: none of it has yet started a
-  server at a real login. Clicking a notification opens its terminal on WSL only,
-  tried on a real Windows on Dec 20, 2026.
+  server at a real login. Clicking a notification shows its terminal on WSL only,
+  tried on a real Windows 11 with Windows Terminal 1.25 on Dec 25, 2026.
 - **Herdr:** Claude Code has been tried with the Herdr TUI 0.9.5 only, in Docker, and
   the stand-in with 0.9.5 and the TUI's Dec 5, 2026 preview; all on Linux, with the TUI
   in a tmux window rather than a terminal app. Herdr's core, `hc` 0.1.23, has been tried
@@ -26,7 +26,7 @@
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what
   Odnu protects and what it doesn't, and how to report a problem.
-- **Notifications:** clicking one opens its terminal on WSL only, not yet on Linux
+- **Notifications:** clicking one shows its terminal on WSL only, not yet on Linux
   or macOS desktops. The real notify-send has been tried against a stand-in desktop,
   and Windows' notifications from WSL on a real Windows machine; osascript only with
   a stand-in so far. A machine added to the config is followed for notifications

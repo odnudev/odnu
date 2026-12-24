@@ -86,6 +86,16 @@ publishes. What they check:
   more than words), what a Windows notification is given to open it with, and the
   script that registers `odnu:` for the Windows user before the notification links
   to it.
+- **Clicking one, on WSL:** with a stand-in for Windows that opens each window Odnu asks
+  for in a terminal, the first click opens one on its terminal, without looking at
+  another that needs you on the way. The next ones show theirs in the same window and
+  bring it forward: with the board open over it, after the server restarted, and for a
+  terminal on another machine. One that's gone leaves the window as it is, and it says
+  so. Clicks that come before the window is there open no second one, and it starts on
+  the last. Once it's closed, the next click opens it again. Another machine's server
+  can't say what it shows. What goes wrong is in the server's log. Unit tests cover what
+  Windows is given to run: the link reaches `odnu` as one argument and no shell reads it,
+  and Windows Terminal, which would end a command at a `;` in it, never gets it.
 - **A project's flags:** a stand-in agent that runs each task as a command, in a
   project whose `.odnu.toml` watches a contract, proofs switched off, an axioms list
   and itself. A change to a function's body is kept as it ends; a weakened contract

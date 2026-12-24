@@ -129,6 +129,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
+| `src/click.rs` | Clicking a notification on WSL: what Windows is given to run, and the one window it shows in |
 | `src/client.rs` | Client used by the CLI and the TUI |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |

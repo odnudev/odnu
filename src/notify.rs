@@ -479,24 +479,21 @@ pub(crate) fn runnable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// What Windows runs for an `odnu:` link, after `wsl.exe`: Odnu's TUI on what it names,
-/// in this distro, as this user. None off WSL or with no user known.
-fn link_handler(env: &[(String, String)]) -> Option<String> {
+/// What Windows runs for an `odnu:` link (`click::handlers`), in this distro, as this
+/// user. None off WSL or with no user known.
+fn link_handlers(env: &[(String, String)]) -> Option<(String, String)> {
     let distro = var(env, "WSL_DISTRO_NAME")?;
     let user = var(env, "USER").or_else(|| var(env, "LOGNAME"))?;
     let shell = var(env, "SHELL").unwrap_or("");
-    Some(crate::autostart::link_handler(
-        distro,
-        user,
-        shell,
-        &crate::hold::exe(),
-    ))
+    let exe = crate::hold::exe();
+    Some(crate::click::handlers(distro, user, shell, &exe))
 }
 
 /// What shows a Windows notification. The words come from the environment; with a
-/// link (`ODNU_LINK`), clicking it opens that, through the command `ODNU_OPEN` gives
-/// `wsl.exe`, which it registers for `odnu:` for this Windows user, unless that's there
-/// already. A link that can't be registered is left off, and the notification shows.
+/// link (`ODNU_LINK`), clicking it opens that, through a command it registers for
+/// `odnu:` for this Windows user, unless that's there already: what `ODNU_CLICK` gives
+/// `wslg.exe`, where that and Windows Terminal are there, else what `ODNU_OPEN` gives
+/// `wsl.exe`. A link that can't be registered is left off, and the notification shows.
 const TOAST: &str = r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -508,6 +505,10 @@ $t = $x.GetElementsByTagName('text')
 if ($env:ODNU_LINK -and $env:ODNU_OPEN) {
     try {
         $open = '"' + (Join-Path $env:SystemRoot 'System32\wsl.exe') + '" ' + $env:ODNU_OPEN
+        $wslg = "$env:ProgramFiles\WSL\wslg.exe"
+        if ((Test-Path -LiteralPath $wslg) -and (Get-Command 'wt.exe' -ErrorAction SilentlyContinue)) {
+            $open = '"' + $wslg + '" ' + $env:ODNU_CLICK
+        }
         $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\odnu')
         $c = $k.CreateSubKey('shell\open\command')
         if ($c.GetValue('') -ne $open) {
@@ -634,10 +635,10 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
         // Clicking it opens its terminal, through its link, which Windows hands to what
         // the script registers for `odnu:` as it shows it.
         if n.link.is_some()
-            && let Some(open) = link_handler(env)
+            && let Some((open, click)) = link_handlers(env)
         {
-            c.env("ODNU_OPEN", open);
-            more.push_str(":ODNU_LINK:ODNU_OPEN");
+            c.env("ODNU_OPEN", open).env("ODNU_CLICK", click);
+            more.push_str(":ODNU_LINK:ODNU_OPEN:ODNU_CLICK");
         }
         c.env(
             "WSLENV",
@@ -1226,7 +1227,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&win, "WSLENV").as_deref(),
-            Some("WT_SESSION:ODNU_TITLE:ODNU_BODY:ODNU_LINK:ODNU_OPEN")
+            Some("WT_SESSION:ODNU_TITLE:ODNU_BODY:ODNU_LINK:ODNU_OPEN:ODNU_CLICK")
         );
         // The script registers what opens `odnu:` for this Windows user, then makes the
         // notification open the link; nothing when the link can't be opened.
@@ -1240,6 +1241,18 @@ mod tests {
         assert!(TOAST.contains(
             "'\"' + (Join-Path $env:SystemRoot 'System32\\wsl.exe') + '\" ' + $env:ODNU_OPEN"
         ));
+        // In Odnu's window for clicks, where there's a way to open one.
+        let click = env_of(&win, "ODNU_CLICK").unwrap();
+        assert!(
+            click.starts_with("-d Ubuntu-24.04 -u me --cd ~ --shell-type none -- /bin/bash -l -c")
+                && click.ends_with(" __click $0\" \"%1\""),
+            "{click}"
+        );
+        assert!(
+            at("if ((Test-Path -LiteralPath $wslg) -and (Get-Command 'wt.exe'")
+                < at("'\"' + $wslg + '\" ' + $env:ODNU_CLICK")
+        );
+        assert!(at("$env:ODNU_CLICK") < at("$c.SetValue('', $open)"));
         // Off WSL, or with no link, the notification is as it was; a command of your own
         // gets the link to open it with.
         let plain = env(&[("PATH", "/usr/bin"), ("WSLENV", "WT_SESSION")]);

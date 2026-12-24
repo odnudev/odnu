@@ -37,7 +37,7 @@ fn login_shell() -> String {
     login_shell_of(&std::env::var("SHELL").unwrap_or_default())
 }
 
-fn login_shell_of(shell: &str) -> String {
+pub(crate) fn login_shell_of(shell: &str) -> String {
     let name = Path::new(shell).file_name().and_then(|n| n.to_str());
     match shell.starts_with('/') && name.is_some_and(|n| POSIX_SHELLS.contains(&n)) {
         true => shell.to_string(),
@@ -48,7 +48,7 @@ fn login_shell_of(shell: &str) -> String {
 const POSIX_SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "mksh"];
 
 /// One word as sh reads it, quoted when it has to be.
-fn sh_word(word: &str) -> String {
+pub(crate) fn sh_word(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()
@@ -280,7 +280,7 @@ fn launchd_off(session: &str) -> Result<Vec<String>> {
 
 /// One argument on a Windows command line, quoted as Windows programs read it when it
 /// has to be.
-fn windows_word(word: &str) -> String {
+pub(crate) fn windows_word(word: &str) -> String {
     if !word.is_empty() && !word.contains([' ', '\t', '"']) {
         return word.to_string();
     }
@@ -306,28 +306,16 @@ fn windows_word(word: &str) -> String {
     out
 }
 
-/// What the task gives `wsl.exe`: this distro, this user, in their home folder,
-/// running `run` itself.
-fn wsl_args(distro: &str, user: &str, run: &[String]) -> String {
-    let mut words: Vec<String> = ["-d", distro, "-u", user, "--cd", "~", "--exec"]
-        .into_iter()
-        .map(windows_word)
+/// What `wsl.exe` or `wslg.exe` is given: this distro, this user, in their home folder,
+/// running `run` itself, which `how` asks for: `--exec`, or what `wslg.exe` has instead.
+pub(crate) fn wsl_args(distro: &str, user: &str, how: &[&str], run: &[String]) -> String {
+    let mut words: Vec<String> = ["-d", distro, "-u", user, "--cd", "~"]
+        .iter()
+        .chain(how)
+        .map(|w| windows_word(w))
         .collect();
     words.extend(run.iter().map(|w| windows_word(w)));
     words.join(" ")
-}
-
-/// What Windows runs, after `wsl.exe`, for an `odnu:` link (`%1`): Odnu's TUI on what
-/// the link names, in this distro as this user, through their login shell, in a window
-/// of its own. The link holds nothing a shell reads as more than words (`notify::link`).
-pub(crate) fn link_handler(distro: &str, user: &str, shell: &str, exe: &Path) -> String {
-    let run = [
-        login_shell_of(shell),
-        "-l".into(),
-        "-c".into(),
-        format!("exec {} ui $0", sh_word(&exe.display().to_string())),
-    ];
-    format!("{} \"%1\"", wsl_args(distro, user, &run))
 }
 
 /// Registers the task, for this Windows user's logins, and prints where their profile
@@ -357,13 +345,13 @@ if (Get-ScheduledTask -TaskName $env:ODNU_TASK -ErrorAction SilentlyContinue) {
 "#;
 
 /// Runs `script` in Windows PowerShell, with `vars` in its environment: what it printed.
-fn powershell(script: &str, vars: &[(&str, &str)]) -> Result<String> {
+pub(crate) fn powershell(script: &str, vars: &[(&str, &str)]) -> Result<String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let exe = std::env::split_paths(&path)
         .map(|d| d.join("powershell.exe"))
         .chain([PathBuf::from(notify::WINDOWS_POWERSHELL)])
         .find(|p| notify::runnable(p))
-        .ok_or_else(|| anyhow!("Windows PowerShell isn't here to set up a Windows task"))?;
+        .ok_or_else(|| anyhow!("Windows PowerShell can't be run from here"))?;
     let env: Vec<(String, String)> = std::env::vars().collect();
     let mut c = Command::new(exe);
     c.args([
@@ -566,7 +554,7 @@ fn let_go(text: &str) -> Option<String> {
 fn wsl_on(session: &str, run_at_login: &[String]) -> Result<Vec<String>> {
     let (distro, user) = wsl_here()?;
     let task = task_name(session, &distro);
-    let args = wsl_args(&distro, &user, run_at_login);
+    let args = wsl_args(&distro, &user, &["--exec"], run_at_login);
     let about = format!(
         "Starts Odnu's server in {distro} when you log in. Set up by odnu server \
          autostart, and removed by odnu server autostart --off."
@@ -731,7 +719,7 @@ mod tests {
             "default",
         );
         assert_eq!(
-            wsl_args("Ubuntu-24.04", "me", &run),
+            wsl_args("Ubuntu-24.04", "me", &["--exec"], &run),
             r#"-d Ubuntu-24.04 -u me --cd ~ --exec /bin/bash -l -c "exec /home/me/.cargo/bin/odnu server start""#
         );
         // Quoted as Windows programs read their arguments.
@@ -756,24 +744,6 @@ mod tests {
             Some("C:\\Users\\Jörg")
         );
         assert_eq!(profile_folder("removed\r\n"), None);
-    }
-
-    #[test]
-    fn an_odnu_link_opens_the_tui_in_this_distro_through_a_login_shell() {
-        assert_eq!(
-            link_handler(
-                "Ubuntu-24.04",
-                "me",
-                "/bin/bash",
-                Path::new("/home/me/.cargo/bin/odnu")
-            ),
-            r#"-d Ubuntu-24.04 -u me --cd ~ --exec /bin/bash -l -c "exec /home/me/.cargo/bin/odnu ui $0" "%1""#
-        );
-        // fish reads no login as sh does: sh, then.
-        assert!(
-            link_handler("U", "me", "/usr/bin/fish", Path::new("/o"))
-                .contains("--exec /bin/sh -l -c")
-        );
     }
 
     #[test]

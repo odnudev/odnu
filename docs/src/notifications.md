@@ -43,13 +43,21 @@ odnu run --bg --name try -- sh -c "printf '\033]777;notify;Odnu;Is this on?\007'
 macOS shows them as Script Editor's, and Windows as Windows PowerShell's: if none
 appear, check that their notifications are allowed.
 
-**Clicking one, on WSL**, opens Odnu on its terminal, in a window of its own. Each
-notification carries a link to its terminal, `odnu:terminal/SESSION/ID`, and Odnu tells
-Windows, for your Windows user, that `odnu:` links open in this distro (in the registry,
-under `HKCU\Software\Classes\odnu`). Windows hands the link to `odnu ui LINK`, run
-through your login shell. A terminal that's gone by then opens Odnu as usual, and so
-does one on another machine, for now. On Linux and macOS, clicking does nothing new
-yet; a `command` of your own gets the link as `ODNU_LINK`, for `odnu ui "$ODNU_LINK"`.
+**Clicking one, on WSL**, shows its terminal in a window Odnu keeps for this. The first
+click opens the window. Each one after shows its terminal there, over whatever is open in
+it, and brings the window to the front. It's the same TUI as in your other windows: leave
+it with Ctrl-b `d`, and the next click opens it again. If the terminal is gone by then,
+the window says so.
+
+Each notification carries a link to its terminal, `odnu:terminal/SESSION/ID`, and Odnu
+tells Windows, for your Windows user, that `odnu:` links open in this distro (in the
+registry, under `HKCU\Software\Classes\odnu`). `odnu` gets the link, run through your
+login shell, and has Windows Terminal open the window or bring it forward by its name:
+`odnu`, or `odnu-SESSION` for a session you named. Where Windows Terminal or WSL's own
+`wslg.exe` is missing, each click opens Odnu in a window of its own instead.
+
+On Linux and macOS, clicking does nothing new yet; a `command` of your own gets the link
+as `ODNU_LINK`, for `odnu ui "$ODNU_LINK"`.
 
 The terminals of the [other machines](other-machines.md) in the config are notified here
 too ("claude in app on box has a question"): the server follows each one while it runs,

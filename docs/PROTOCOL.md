@@ -550,6 +550,18 @@ writes `refs/odnu/ledger` and leaves the old ref as it was.
 |---|---|---|
 | `events.subscribe` | `terminals?`, `labels?` | `seq, terminals[]`, then `event` notifications |
 
+### The window for clicks
+
+A clicked notification shows its terminal in one window, which every click shares
+(feature `ui.show`):
+
+| method | params | result |
+|---|---|---|
+| `ui.window` | — | `id?`. This connection is that window until it ends, and gets a `ui.show` notification for each terminal to show. `id` is the one clicked last while there was no window, in the 20 seconds after one was asked for |
+| `ui.show` | `id?` | `window`: `open`, and it was told to show terminal `id`; `none`, so open one (`odnu ui --clicks`), which starts on `id`; or `opening`, when another caller was told that in the last 20 seconds, and it starts on `id` instead. Without `id`, it only says which |
+
+With more than one such window open, the newest is told.
+
 ## Notifications
 
 | method | params |
@@ -559,6 +571,7 @@ writes `refs/odnu/ledger` and leaves the old ref as it was.
 | `event` | `seq, type, changes[], terminal` |
 | `events.resync` | `seq, terminals[]`, when a subscriber fell behind; replaces its state |
 | `wrap.input` | `id, data` (base64), to an `odnu wrap` connection: input for its program |
+| `ui.show` | `id`, to a `ui.window` connection: the terminal to show |
 | `server.stopping` | `terminals`: `kept` (they keep running, for the next server) or `ended`. Sent to every connection as the server stops, so a client can wait for the next server or not. |
 
 `type` is `created`, `updated`, `exited`, `restarted` or `removed`. For `updated`,
