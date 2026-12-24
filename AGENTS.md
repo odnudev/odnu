@@ -49,7 +49,7 @@ cargo fmt --all -- --check
 cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
-cargo package --locked
+cargo package --locked --target-dir target/crate
 shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh
 ```
 
@@ -82,6 +82,9 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
   `chars()`, never by bytes.
 - A process a test starts inherits the test's output. Send its output elsewhere, and
   kill it when the test ends.
+- **`cargo package` gets a folder of its own,** as above. It builds from a copy of the
+  sources, and in `target/` itself cargo goes by that copy from then on: what you edit
+  next isn't built, and the end-to-end tests run the old program (cargo 1.100).
 - A new Rust release brings new lints: after updating the toolchain, run clippy again.
 - Read a scripted rename's diff line by line before committing it.
 
