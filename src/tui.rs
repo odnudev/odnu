@@ -569,11 +569,7 @@ fn detail(t: &TerminalInfo) -> String {
             None => a.reason.clone(),
         };
     }
-    let prog = t
-        .argv
-        .first()
-        .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
-        .unwrap_or_default();
+    let prog = t.program();
     if t.to_merge {
         return format!("ready to merge · {prog}");
     }

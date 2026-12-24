@@ -3371,16 +3371,27 @@ async fn run(shared: &Shared, p: Value) -> Reply {
                 .map(paths::expand)
                 .unwrap_or_else(paths::home),
         };
-        let env = program_env_of(&lock(shared), q.env.as_ref());
-        let (argv, name) = sandbox::command(&q.argv, asked.trim(), &at, &env, &paths::state_dir())
-            .map_err(|e| (code::PARAMS, format!("sandbox: {e}")))?;
-        q.labels.insert("sandbox".into(), name.clone());
-        q.argv = argv;
-        boxed = Some(name);
+        let (watch, env) = {
+            let core = lock(shared);
+            (
+                termaxa_watch(&core).0 == Some(true),
+                program_env_of(&core, q.env.as_ref()),
+            )
+        };
+        let argv = std::mem::take(&mut q.argv);
+        let mut made = tokio::task::spawn_blocking(move || {
+            sandbox::command(&argv, asked.trim(), &at, &env, &paths::state_dir(), watch)
+        })
+        .await
+        .map_err(|e| (code::SPAWN, e.to_string()))?
+        .map_err(|e| (code::PARAMS, format!("sandbox: {e}")))?;
+        q.labels.insert("sandbox".into(), made.name.clone());
+        q.argv = std::mem::take(&mut made.argv);
+        boxed = Some(made);
     }
     // Claude Code, while Termaxa is to watch: its hooks go in, or the reply says why not.
-    // Not inside a sandbox, where Termaxa isn't.
-    let mut watched = None;
+    // In a sandbox, that is done by now.
+    let mut watched = boxed.as_ref().and_then(|b| b.termaxa.clone());
     if boxed.is_none() && termaxa::is_claude(&q.argv) {
         let (watch, env) = {
             let core = lock(shared);
@@ -3414,8 +3425,8 @@ async fn run(shared: &Shared, p: Value) -> Reply {
     if let Some(t) = watched {
         reply["termaxa"] = t;
     }
-    if let Some(name) = boxed {
-        reply["sandbox"] = json!(name);
+    if let Some(b) = boxed {
+        reply["sandbox"] = json!(b.name);
     }
     Ok(reply)
 }
@@ -4886,7 +4897,7 @@ fn who_wrote(
 /// saved again.
 fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> Option<PathBuf> {
     let i = (turn as usize).checked_sub(1)?;
-    let (log, (from, start, end), root, name, others, snapped, env, cwd) = {
+    let (log, (from, start, end), root, name, others, snapped, env, cwd, boxed) = {
         let core = lock(shared);
         let t = core.terms.get(&term)?;
         let tr = t.turns.get(i).filter(|tr| tr.ended_ms.is_some())?;
@@ -4911,6 +4922,7 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
             snapped,
             env,
             t.spec.cwd.clone(),
+            sandbox::of(&t.labels).map(|name| (name.to_string(), sandbox::watch(&t.spec.argv))),
         )
     };
     if log.is_none() && others.is_empty() {
@@ -4921,7 +4933,8 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
         .map(|l| logs.ran(l, from, start, end, root.as_deref()));
     let gate = match (&log, &mine) {
         (Some(l), Some((calls, _))) => {
-            termaxa_for(l, calls, &env, root.as_deref().unwrap_or(&cwd), (from, end))
+            let dir = root.as_deref().unwrap_or(&cwd);
+            termaxa_for(l, calls, &env, dir, boxed, (from, end))
         }
         _ => None,
     };
@@ -4965,12 +4978,15 @@ fn reread(shared: &Shared, logs: &mut agentlog::Logs, term: u64, turn: u32) -> O
 
 /// What Termaxa did with a turn's calls between `from` and `to`, from its record: for
 /// a Claude Code session (its log is named for it) that made calls Termaxa judges,
-/// when `termaxa` is on the program's PATH. Termaxa is asked in `dir`, the project.
+/// when `termaxa` is on the program's PATH. Termaxa is asked in `dir`, the project. For
+/// a session in a sandbox, `boxed`, the record is the sandbox's own; with none, where
+/// Termaxa was to watch there and can't, why not.
 fn termaxa_for(
     log: &Path,
     calls: &[RanInfo],
     env: &[(String, String)],
     dir: &Path,
+    boxed: Option<(String, Option<sandbox::Watch>)>,
     (from, to): (u64, u64),
 ) -> Option<TermaxaInfo> {
     // Termaxa watches Claude Code's calls, not Codex's or Gemini CLI's.
@@ -4984,6 +5000,21 @@ fn termaxa_for(
         return None;
     }
     let session = log.file_stem()?.to_str()?;
+    if let Some((name, watch)) = boxed {
+        let watch = watch?;
+        let text = termaxa::record_in(&watch.home);
+        let info = match termaxa::turn_from_record(&text, session, from, to) {
+            Some(info) => info,
+            None => TermaxaInfo {
+                why: Some(watch.why()?),
+                ..Default::default()
+            },
+        };
+        return Some(TermaxaInfo {
+            sandbox: Some(name),
+            ..info
+        });
+    }
     let bin = termaxa::which("termaxa", env)?;
     let text = termaxa::record_lines(&bin, env, dir, Duration::from_secs(3))?;
     termaxa::turn_from_record(&text, session, from, to)

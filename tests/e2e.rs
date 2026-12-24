@@ -6372,36 +6372,35 @@ fn calls(turn: &Value) -> Vec<(String, Value)> {
         .unwrap_or_default()
 }
 
+/// `odnu` where `sbx` is a stand-in, in the test's `sbx-bin`: it runs the stand-in Claude
+/// Code with its home "inside the sandbox", the test's `sandboxes-inside/NAME`, sharing
+/// only the folders it is given, as sbx shares them. What it was asked is in `sbx-calls`.
+fn with_sbx(s: &Server) -> Command {
+    let bin = s.dir.join("sbx-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    script(
+        &bin.join("sbx"),
+        &format!(
+            "#!/bin/sh\nexec python3 '{}/examples/fake-sbx.py' \"$@\"\n",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+    );
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = s.cmd();
+    cmd.env("PATH", format!("{}:{path}", bin.display()))
+        .env("FAKE_SBX_RECORD", s.dir.join("sbx-calls"))
+        .env("FAKE_SBX_HOME", s.dir.join("sandboxes-inside"))
+        .env("FAKE_CLAUDE", FAKE_CLAUDE);
+    cmd
+}
+
 #[test]
 fn an_agent_in_a_docker_sandbox_gets_its_turns_and_what_they_ran() {
     let s = Server::start("");
     let repo = s.repo("app");
-    // sbx here is a stand-in: it runs the stand-in Claude Code with its config folder
-    // "inside the sandbox", sharing only the folder the logs go to, as sbx shares it.
-    let bin = s.dir.join("sbx-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let sbx = bin.join("sbx");
-    std::fs::write(
-        &sbx,
-        format!(
-            "#!/bin/sh\nexec python3 '{}/examples/fake-sbx.py' \"$@\"\n",
-            env!("CARGO_MANIFEST_DIR")
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&sbx, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let record = s.dir.join("sbx-calls");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let run = |args: &[&str]| {
-        s.cmd()
-            .env("PATH", &path)
-            .env("FAKE_SBX_RECORD", &record)
-            .env("FAKE_SBX_HOME", s.dir.join("sandboxes-inside"))
-            .env("FAKE_CLAUDE", FAKE_CLAUDE)
+        with_sbx(&s)
             .args(["run", "--bg", "--sandbox", "--cwd"])
             .arg(&repo)
             .args(["--", "claude"])
@@ -6547,6 +6546,154 @@ fn an_agent_in_a_docker_sandbox_gets_its_turns_and_what_they_ran() {
         let v: Value = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
         (v[1]["summary"] != "idle").then(|| v.to_string())
     });
+}
+
+#[test]
+fn termaxa_watches_in_a_docker_sandbox_and_its_turns_say_what_it_did() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    for folder in ["build", "old"] {
+        std::fs::create_dir_all(repo.join(folder)).unwrap();
+        std::fs::write(repo.join(folder).join("a.o"), "x").unwrap();
+    }
+    let odnu = |args: &[&str]| {
+        let out = with_sbx(&s).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), said)
+    };
+    let run = |sandbox: &str| {
+        let sandbox = format!("--sandbox={sandbox}");
+        let at = repo.to_str().unwrap();
+        let (out, said) = odnu(&["run", "--bg", &sandbox, "--cwd", at, "--", "claude"]);
+        (first_field(&out), said)
+    };
+    let asked = || -> Vec<Vec<String>> {
+        let text = std::fs::read_to_string(s.dir.join("sbx-calls")).unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let asked_after = |n: usize, what: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let calls = asked();
+            let ran = calls.len() > n && calls.last().is_some_and(|c| c[0] == "run");
+            (!ran).then(|| format!("{calls:?}"))
+        });
+        asked()[n..].to_vec()
+    };
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+    // Not to watch yet: a sandbox is made without it.
+    odnu(&["termaxa", "off"]);
+    let (first, said) = run("old");
+    assert!(!said.contains("Termaxa"), "{said}");
+    assert_eq!(asked_after(0, "the first run")[0].len(), 6);
+
+    // Made for it: `termaxa` and its hooks where nothing there can write them, and a
+    // folder for its record. It runs in the sandbox before Claude Code gets the hooks.
+    let termaxa = s.dir.join("sbx-bin").join("termaxa");
+    script(&termaxa, "#!/bin/sh\necho 'termaxa 0.30.0'\n");
+    odnu(&["termaxa", "on"]);
+    let n = asked().len();
+    let (id, said) = run("new");
+    assert!(!said.contains("Termaxa"), "nothing to say yet: {said}");
+    let calls = asked_after(n, "a run with Termaxa");
+    let state = s.dir.join("state");
+    let home = state.join("sandboxes").join("new");
+    let settings = "/home/agent/.odnu/claude-settings.json";
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[0],
+        words(&[
+            "create",
+            "--name",
+            "new",
+            "claude",
+            ".",
+            &format!("{}/projects:/home/agent/.claude/projects", home.display()),
+            &format!("{}/sandbox-tools:/home/agent/.odnu:ro", state.display()),
+            &format!("{}/termaxa:/home/agent/.termaxa", home.display()),
+        ])
+    );
+    assert_eq!(calls[1][..4], words(&["exec", "new", "sh", "-c"]));
+    assert_eq!(
+        calls[2],
+        words(&["run", "--name", "new", "--", "--settings", settings])
+    );
+    // A project's own `termaxa hook` finds it there too.
+    let inside = s.dir.join("sandboxes-inside");
+    let link = std::fs::read_link(inside.join("new/bin/termaxa")).unwrap();
+    assert_eq!(link, inside.join("new/.odnu/termaxa"));
+
+    // What it did is on the turn, from the sandbox's own record, and a copy is put back
+    // from inside the sandbox.
+    let task = "tidy up: `rm -rf build` then `echo {} > .claude/settings.json`";
+    s.ok(&["send", &id, task, "--wait", "--timeout", "15"]);
+    let mut turn = Value::Null;
+    s.eventually("its verdicts", Duration::from_secs(10), || {
+        turn = s.settled_turn(&id, 1);
+        (turn["termaxa"]["judged"] != 2).then(|| turn.to_string())
+    });
+    let g = &turn["termaxa"];
+    assert_eq!(
+        (&g["mode"], &g["sandbox"]),
+        (&json!("watch"), &json!("new"))
+    );
+    assert_eq!(g["calls"][1]["floor"], true);
+    assert!(
+        home.join("termaxa/projects/app-1/logs/audit.jsonl")
+            .exists()
+    );
+    let ran = s.ok(&["ran", &id, "1"]);
+    assert!(
+        ran.contains("— 1 files (sbx exec -it new termaxa rollback b-"),
+        "{ran}"
+    );
+
+    // Back in the one made without it: Odnu says why as it starts and on the turn, not
+    // only on the screen, which goes. Claude Code works there without the hooks, which
+    // would refuse its every call.
+    s.ok(&["rm", "--force", &first]);
+    let n = asked().len();
+    let (id, said) = run("old");
+    let why = "its sandbox was made without it. `sbx rm old` removes that one";
+    assert!(
+        said.contains(&format!("Termaxa isn't watching this session: {why}")),
+        "{said}"
+    );
+    let calls = asked_after(n, "a run in the old one");
+    assert_eq!(calls.last().unwrap(), &words(&["run", "--name", "old"]));
+    let task = "tidy up: `rm -rf old`";
+    s.ok(&["send", &id, task, "--wait", "--timeout", "15"]);
+    s.eventually(
+        "its call, and why it has no verdict",
+        Duration::from_secs(10),
+        || {
+            let t = s.settled_turn(&id, 1);
+            let told = t["termaxa"]["why"].as_str().unwrap_or_default();
+            (t["ran"][0]["what"] != "rm -rf old" || !told.starts_with(why)).then(|| t.to_string())
+        },
+    );
+    let ran = s.ok(&["ran", &id, "1"]);
+    assert!(
+        ran.contains(&format!("Termaxa wasn't watching: {why}")),
+        "{ran}"
+    );
+
+    // Turned off, a terminal of the new one starts again without the hooks.
+    odnu(&["termaxa", "off"]);
+    let n = asked().len();
+    let new = s.ok(&["ls", "--json"]);
+    let new: Value = serde_json::from_str(&new).unwrap();
+    let new = new.as_array().unwrap();
+    let new = new
+        .iter()
+        .find(|t| t["labels"]["sandbox"] == "new")
+        .unwrap();
+    s.ok(&["restart", new["id"].as_str().unwrap()]);
+    let calls = asked_after(n, "a restart");
+    assert_eq!(calls.last().unwrap(), &words(&["run", "--name", "new"]));
 }
 
 #[test]

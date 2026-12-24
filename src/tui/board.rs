@@ -185,13 +185,6 @@ fn ended(t: &TerminalInfo) -> String {
     }
 }
 
-fn program(t: &TerminalInfo) -> String {
-    t.argv
-        .first()
-        .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
-        .unwrap_or_default()
-}
-
 /// What a card says about a terminal, and since when (ms, the server's clock).
 pub(super) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
     let (text, since) = plain_words(t);
@@ -279,7 +272,7 @@ fn plain_words(t: &TerminalInfo) -> (String, Option<u64>) {
             _ => {
                 let quiet_since =
                     (t.activity == "quiet" && t.last_output_ms > 0).then_some(t.last_output_ms);
-                (format!("{} · {}", program(t), t.activity), quiet_since)
+                (format!("{} · {}", t.program(), t.activity), quiet_since)
             }
         },
     }

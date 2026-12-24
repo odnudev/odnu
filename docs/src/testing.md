@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 256 unit tests and 124 end-to-end tests against a real server process.
+`cargo test` runs 260 unit tests and 125 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -441,11 +441,18 @@ publishes. What they check:
   stand-in refuses to give one that exists its folders again, as `sbx` 0.57 does. The
   terminal is named `claude`, labelled with the sandbox, and said to run in it. Its
   turn has its file, and what it ran, from the log in the shared folder; with two
-  sessions in the sandbox, taking turns, each turn has its own calls. Unit tests
+  sessions in the sandbox, taking turns, each turn has its own calls. With Termaxa on,
+  the sandbox is made with its two folders, `termaxa` is tried in it, and only then
+  does Claude Code start with the hooks; the turn says what Termaxa did, from the
+  sandbox's own record, and how to put a copy back. Going back to one made before says
+  why it isn't watched, as it starts and on the turn, and the agent works there. The
+  stand-in clears the screen as an agent starts, since the real one does. Unit tests
   cover the names (the same each time, odd folders, long ones), which names are
   refused, the arguments for Claude Code and for another agent, the folder's mode,
   what's refused (no agent, a launcher, no `sbx`, a `:` in the path), which program
-  `sbx run` counts as, and which log in a shared folder is a turn's.
+  `sbx run` counts as, and which log in a shared folder is a turn's; and for Termaxa,
+  what goes in and when it doesn't, the script a terminal starts with, run against each
+  answer the sandbox can give, and a record read through no link out of its folder.
 - **Other machines:** a second server stands in for another machine, reached through
   a command. The TUI lists its terminals after this machine's, each marked with its
   machine; one picked from there shows in the pane as `NAME:ID`, takes what is typed,
