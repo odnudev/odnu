@@ -9565,9 +9565,11 @@ fn every_machines_events_come_in_one_stream_their_ids_name_colon_id() {
     std::thread::sleep(Duration::from_millis(500));
     let lines = f.lines();
     assert!(lines.iter().all(|v| v["machine"] != "here"), "{lines:?}");
+    // Every event has the whole terminal in it, so one about its folder says done as well.
     let done = lines
         .iter()
         .filter(|v| v["terminal"]["attention"]["reason"] == "done")
+        .filter(|v| v["changes"] == json!(["status"]))
         .count();
     assert_eq!(done, 1, "{lines:?}");
     assert_eq!(
