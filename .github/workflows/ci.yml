@@ -55,6 +55,15 @@ jobs:
         run: cargo test --release --locked --no-fail-fast --target aarch64-apple-darwin
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
+      # Here and not in a job of its own: GitHub is short of Macs, and every job that needs
+      # one waits for it, or is cancelled when none comes.
+      - name: install.sh, a release named and the latest
+        if: ${{ !cancelled() }}
+        run: |
+          ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh
+          test "$("$RUNNER_TEMP/named/odnu" --version)" = "odnu 0.21.0"
+          ODNU_INSTALL_DIR="$RUNNER_TEMP/latest" sh < install.sh
+          "$RUNNER_TEMP/latest/odnu" --version
 
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
@@ -75,18 +84,14 @@ jobs:
       - name: Links
         run: python3 scripts/site/check-links.py "$RUNNER_TEMP/site"
 
-  # The one-line install, as curl -fsSL https://odnu.dev/install.sh | sh runs it.
+  # The one-line install, as curl -fsSL https://odnu.dev/install.sh | sh runs it. On a Mac
+  # it is the last step of the macOS tests, above.
   install:
-    name: install.sh (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: install.sh
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        if: runner.os == 'Linux'
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
           shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh
