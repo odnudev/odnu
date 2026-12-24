@@ -104,7 +104,7 @@ fn describe(t: &TerminalInfo) -> String {
         .as_ref()
         .and_then(|a| a.msg.clone())
         .or_else(|| t.top_record().and_then(|r| r.msg.clone()))
-        .unwrap_or_else(|| t.argv.join(" "));
+        .unwrap_or_else(|| t.command());
     one_line(&what, 60)
 }
 
@@ -262,10 +262,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             };
             // Not for a program started in the background: that is how scripts and
             // agents start them, and no one there is to answer.
-            let just_on = local
-                && !bg
-                && sandbox.is_none()
-                && offer_termaxa(&client, &argv, cwd.as_deref()).await;
+            let just_on = local && !bg && offer_termaxa(&client, &argv, cwd.as_deref()).await;
             let params = json!({
                 "argv": argv, "cwd": cwd, "env": local.then(|| std::env::vars().collect::<BTreeMap<_, _>>()),
                 "name": name, "labels": pairs(&labels)?, "restart": restart,

@@ -41,7 +41,8 @@ Watch with Termaxa? [y/n]
   Termaxa's hooks refuse every shell command and file write when they can't run. A
   terminal started again loses Odnu's hooks once watching is off, `termaxa` is gone,
   or Termaxa is wired in there.
-- **What it reaches:** Claude Code started by `odnu run` or `odnu wrap`. A `claude`
+- **What it reaches:** Claude Code started by `odnu run`, in a
+  [Docker Sandbox](sandboxes.md#with-termaxa) too, or by `odnu wrap`. A `claude`
   typed into an Odnu shell is watched by Termaxa's plugin if you install it, not by
   Odnu. Codex can't be watched this way yet.
 - **`odnu termaxa`** says what is there and what Odnu does with it. `odnu termaxa on`

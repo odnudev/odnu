@@ -139,7 +139,8 @@ Notes:
   nor without `termaxa` 0.23.0 or later on that PATH, nor when the command has
   `--settings` of its own. The result's `termaxa` is `{watching, plugin, version,
   why}`: `why` when it should watch and doesn't. A terminal started again loses
-  `--settings FILE` once watching is off or `termaxa` isn't on its PATH.
+  `--settings FILE` once watching is off or `termaxa` isn't on its PATH. In a sandbox,
+  see the next point.
 - **`run` with `sandbox`** (feature `sandbox`) runs the agent `argv` names in a
   Docker Sandbox: the terminal's program is `sbx run --name NAME AGENT . [SHARE]`,
   then `--` and the rest of `argv` if there is more, in the folder the program would
@@ -158,7 +159,7 @@ Notes:
   terminal's folder, else anywhere there. With none, from the only log that took a
   prompt while the turn ran, else the one written last in that time. A link there is
   not followed. The terminal is named for the program unless `name` is given, and
-  gets the label `sandbox` (`NAME`). Termaxa's `--settings` isn't added. Refused
+  gets the label `sandbox` (`NAME`). Refused
   (`-32602`) with no `argv`, when `argv[0]` is a launcher (`npx`, `env` and the like),
   when `sbx` isn't on the program's `PATH`, and for a name `sbx` wouldn't take (2 to
   63 letters, digits, `-` and `.`, the first and last a letter or digit, no `..`). A
@@ -166,6 +167,24 @@ Notes:
   check `hello`'s features first, as `odnu run` does. A terminal whose `argv` is
   `sbx run --name NAME AGENT …` is named for that agent, and counts as it wherever
   the program matters (`shares_checkout_with`, which programs are agents).
+- **`sandbox` and Termaxa** (feature `sandbox.termaxa`): Claude Code in a sandbox gets
+  two more `SHARE`s while Termaxa is to watch, or where the project's own
+  `.claude/settings.json` or `settings.local.json` runs `termaxa hook` before each
+  call. `STATE/sandbox-tools:/home/agent/.odnu:ro`, the same for every sandbox, holds a
+  copy of the `termaxa` on the program's PATH (0.23.0 or later) and
+  `claude-settings.json`, with the hooks above.
+  `STATE/sandboxes/NAME/termaxa:/home/agent/.termaxa` is for Termaxa's record and
+  copies. Unless the project's settings run the hook themselves, `--settings
+  /home/agent/.odnu/claude-settings.json` goes first in what follows `--`. Such a
+  terminal makes a sandbox that isn't there with `sbx create`, then asks it, with
+  `sbx exec`, whether that `termaxa` runs (`--version`), and links it there as
+  `/usr/local/bin/termaxa` when its PATH has none. Only then does it start Claude Code.
+  Where `termaxa` isn't there, as in a sandbox made without it, or doesn't run, Claude
+  Code starts without those settings, whose hooks would refuse its every call, and the
+  terminal leaves the reason in `STATE/sandboxes/NAME/unwatched`, which its turns give
+  (`why` in a turn's `termaxa`). The result's `termaxa` has `watching` null when Termaxa
+  goes in, as whether it runs is found out later. It is false, with `why`, when it
+  doesn't go in, or when `sbx ls --json` has a sandbox of that name made without it.
 - **`run`'s `shares_checkout_with[]`**, `"NAME ID"` each: other running terminals
   with an agent working in the checkout (or worktree) the new one starts in. Only for
   a program that is an agent Odnu knows by its command name (`claude`, `codex`,
@@ -489,6 +508,8 @@ TermaxaInfo:
 | `judged` | the agent's commands and writes it judged in the turn |
 | `calls[]` | each verdict that wasn't a plain allow, in order, at most 50: `at_ms, command, decision` (`deny`, `ask`, or `allow` for an allowed command it copied files for first), `enforced` (`false`: what enforcement would have done; the command ran), `floor` (held by its floor), `reason?`, `copied?` (what it copied aside first, `PATH — N files`), `backup?` (that copy's name), `ran?` (for an ask put to the person: whether the command then ran). Text on one line, at most 1,000 characters for a command and 300 for the rest |
 | `more` | verdicts past the 50: counted, not listed; absent when none |
+| `sandbox` | the Docker Sandbox the turn ran in, which has the copies: `sbx exec -it NAME termaxa rollback BACKUP` puts one back; absent outside one |
+| `why` | why Termaxa judged none of it, in a sandbox where it was to watch and couldn't: `judged` is 0 then. Absent otherwise |
 
 Termaxa's verdicts come from its own record. For a Claude Code turn whose calls
 include a command or a write, once the turn has ended, the server runs
@@ -498,7 +519,12 @@ in the turn's repository, and keeps the lines of the terminal's Claude Code sess
 end: `hook` lines are verdicts, and `post` lines say what then ran. It reads them with
 the session log, so again 2 s later; a later read that sees less keeps what was read
 before. Without `termaxa` on that PATH, or when it doesn't answer within 3 s, a turn
-has no `termaxa`.
+has no `termaxa`. An MCP tool's call, which Termaxa only notes (`seen`), isn't counted.
+
+For a terminal in a sandbox, the server reads the record's own files instead, the last
+16 MiB of each `STATE/sandboxes/NAME/termaxa/projects/*/logs/audit.jsonl`, and follows
+no link: the agent in the sandbox can write that folder, and a `termaxa` run on it here
+could be led out of it.
 
 `terminal.run` takes `ledger: false` to switch turns off for a terminal.
 

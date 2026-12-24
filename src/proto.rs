@@ -41,6 +41,7 @@ pub const FEATURES: &[&str] = &[
     "turns.shared",
     "worktrees.to_merge",
     "sandbox",
+    "sandbox.termaxa",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -853,6 +854,13 @@ pub struct TermaxaInfo {
     /// More of those than a turn keeps: counted, not listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more: u32,
+    /// The Docker Sandbox it ran in, which keeps its copies: `termaxa rollback` puts one
+    /// back from inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    /// Why Termaxa judged none of it, where it was to watch and couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// The most of Termaxa's verdicts a turn keeps.
@@ -919,8 +927,9 @@ impl TermaxaCall {
     }
 
     /// What follows the line: Termaxa's reason (not for an allow, which is listed for
-    /// its copy), and what it copied aside first.
-    pub fn details(&self) -> Vec<String> {
+    /// its copy), and what it copied aside first, with the command that puts it back:
+    /// `rollback` and the copy's name.
+    fn details(&self, rollback: &str) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(r) = self
             .reason
@@ -930,9 +939,9 @@ impl TermaxaCall {
             out.push(format!("→ {r}"));
         }
         match (&self.copied, &self.backup) {
-            (Some(c), Some(b)) => out.push(format!("→ copied first: {c} (termaxa rollback {b})")),
+            (Some(c), Some(b)) => out.push(format!("→ copied first: {c} ({rollback} {b})")),
             (Some(c), None) => out.push(format!("→ copied first: {c}")),
-            (None, Some(b)) => out.push(format!("→ copied first (termaxa rollback {b})")),
+            (None, Some(b)) => out.push(format!("→ copied first ({rollback} {b})")),
             (None, None) => {}
         }
         out
@@ -943,6 +952,9 @@ impl TermaxaInfo {
     /// The turn in a line: `Termaxa, watching: judged 6 · 1 refused · enforcement
     /// would have refused 1 and asked 1 · 1 copied first`.
     pub fn summary(&self) -> String {
+        if let Some(why) = &self.why {
+            return format!("Termaxa wasn't watching: {why}");
+        }
         let how = match self.mode.as_str() {
             "watch" => "watching",
             "observe" => "observing",
@@ -998,10 +1010,14 @@ impl TermaxaInfo {
 
     /// The summary, then each verdict and what follows it, the details indented.
     pub fn lines(&self) -> Vec<String> {
+        let rollback = match &self.sandbox {
+            Some(name) => format!("sbx exec -it {name} termaxa rollback"),
+            None => "termaxa rollback".into(),
+        };
         let mut out = vec![self.summary()];
         for c in &self.calls {
             out.push(format!("  {}", c.line()));
-            out.extend(c.details().into_iter().map(|d| format!("    {d}")));
+            out.extend(c.details(&rollback).into_iter().map(|d| format!("    {d}")));
         }
         out
     }
@@ -1084,6 +1100,39 @@ impl TurnInfo {
 }
 
 impl TerminalInfo {
+    /// The program's name, for a list: for an agent in a Docker Sandbox, the agent's, not
+    /// `sbx`.
+    pub fn program(&self) -> String {
+        let words = &self.argv;
+        let first = match self.sandbox() {
+            Some((agent, _)) => Some(agent),
+            None => words.first().map(|a| a.rsplit('/').next().unwrap_or(a)),
+        };
+        first.unwrap_or_default().to_string()
+    }
+
+    /// Its command, for a list: for an agent in a Docker Sandbox, the agent and where it
+    /// is, not all that `sbx` was given.
+    pub fn command(&self) -> String {
+        match self.sandbox() {
+            Some((agent, name)) => format!("{agent} in the sandbox {name}"),
+            None => self.argv.join(" "),
+        }
+    }
+
+    /// The agent a terminal started with `sandbox` runs, and its sandbox.
+    fn sandbox(&self) -> Option<(&str, &str)> {
+        let name = self.labels.get("sandbox")?;
+        match &self.argv[..] {
+            [sbx, run, flag, _, agent, ..]
+                if (sbx.as_str(), run.as_str(), flag.as_str()) == ("sbx", "run", "--name") =>
+            {
+                Some((agent, name))
+            }
+            _ => None,
+        }
+    }
+
     /// The most urgent record, if any.
     pub fn top_record(&self) -> Option<&RecordInfo> {
         self.records
@@ -1309,6 +1358,29 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_in_a_sandbox_is_listed_as_itself_and_where() {
+        let info = |mut v: Value| -> TerminalInfo {
+            (v["life"], v["summary"]) = (json!("running"), json!("quiet"));
+            serde_json::from_value(v).unwrap()
+        };
+        let boxed = json!({"id": "t1", "name": "claude", "labels": {"sandbox": "claude-app-1a2b3c"},
+            "argv": ["sbx", "run", "--name", "claude-app-1a2b3c", "claude", ".", "/s:/t", "--", "-c"]});
+        let t = info(boxed.clone());
+        assert_eq!(t.program(), "claude");
+        assert_eq!(t.command(), "claude in the sandbox claude-app-1a2b3c");
+        // One started by hand is what was typed.
+        let mut by_hand = boxed;
+        by_hand["labels"] = json!({});
+        assert_eq!(info(by_hand).program(), "sbx");
+        let t = info(json!({"id": "t2", "name": "x", "argv": ["/usr/bin/npm", "run", "dev"]}));
+        assert_eq!(
+            (t.program(), t.command()),
+            ("npm".into(), "/usr/bin/npm run dev".into())
+        );
+        assert_eq!(info(json!({"id": "t3", "name": "x"})).program(), "");
+    }
+
+    #[test]
     fn a_turn_says_what_termaxa_did_and_what_enforcement_would_have_done() {
         let call = |command: &str, decision: &str, enforced: bool| TermaxaCall {
             command: command.into(),
@@ -1337,7 +1409,7 @@ mod tests {
                 asked,
                 allowed,
             ],
-            more: 0,
+            ..Default::default()
         };
         assert_eq!(
             t.summary(),
@@ -1359,6 +1431,24 @@ mod tests {
                 "  · allowed: rm -r build",
                 "    → copied first: /p/build — 1 files (termaxa rollback b-2)",
             ]
+        );
+        // A sandbox keeps its own copies, put back from inside it.
+        let boxed = TermaxaInfo {
+            sandbox: Some("claude-p-1a2b3c".into()),
+            ..t.clone()
+        };
+        assert_eq!(boxed.summary(), t.summary());
+        let not = TermaxaInfo {
+            why: Some("its sandbox was made without it".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            not.lines(),
+            ["Termaxa wasn't watching: its sandbox was made without it"]
+        );
+        assert_eq!(
+            boxed.lines()[5],
+            "    → copied first: /p/src — 3 files (sbx exec -it claude-p-1a2b3c termaxa rollback b-1)"
         );
         let quiet = TermaxaInfo {
             mode: "enforce".into(),

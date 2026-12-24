@@ -98,8 +98,9 @@ pub fn with_settings(argv: &[String], file: &Path) -> Result<Vec<String>, Skip> 
 
 /// `argv` without Odnu's settings, when they are in it and the session isn't to be
 /// watched by them any more: watching was turned off, `termaxa` is gone from its PATH,
-/// or Termaxa is wired in at `cwd` by then (its plugin, or a hook in the settings). A
-/// terminal that restarts goes on as it started otherwise.
+/// or Termaxa is wired in at `cwd` by then (its plugin, or a hook in the settings). In a
+/// sandbox, with `termaxa` and settings of its own, only the first. A terminal that
+/// restarts goes on as it started otherwise.
 pub fn still_watched(
     argv: &[String],
     env: &[(String, String)],
@@ -108,15 +109,17 @@ pub fn still_watched(
     state: &Path,
 ) -> Vec<String> {
     let ours = settings_file(state).display().to_string();
+    let boxed = crate::sandbox::SETTINGS;
     let at = argv
         .windows(2)
-        .position(|w| w[0] == "--settings" && w[1] == ours);
+        .position(|w| w[0] == "--settings" && (w[1] == ours || w[1] == boxed));
     match at {
         Some(at)
             if !watch
-                || which("termaxa", env).is_none()
-                || plugin_on(env, cwd)
-                || hook_in(env, cwd).is_some() =>
+                || argv[at + 1] == ours
+                    && (which("termaxa", env).is_none()
+                        || plugin_on(env, cwd)
+                        || hook_in(env, cwd).is_some()) =>
         {
             let mut out = argv[..at].to_vec();
             out.extend_from_slice(&argv[at + 2..]);
@@ -233,6 +236,13 @@ pub fn hook_in(env: &[(String, String)], cwd: &Path) -> Option<PathBuf> {
     hook_in_files(&settings_files(env, cwd))
 }
 
+/// The same, in the project's own settings alone: all that a sandbox sharing `cwd` has of
+/// this machine's.
+pub fn project_hook(cwd: &Path) -> Option<PathBuf> {
+    let file = |name| cwd.join(".claude").join(name);
+    hook_in_files(&[file("settings.local.json"), file("settings.json")])
+}
+
 fn hook_in_files(files: &[PathBuf]) -> Option<PathBuf> {
     let runs_termaxa = |settings: Value| {
         // Each group before a call, and each of its hooks.
@@ -303,8 +313,9 @@ fn plugin_on_in(files: &[PathBuf]) -> bool {
     decided.values().any(|on| *on)
 }
 
-/// The plugin's hooks, as its `hooks/hooks.json` has them (plugin 0.1.3), with this
-/// `termaxa`.
+/// The plugin's hooks, as its `hooks/hooks.json` has them (plugin 0.1.4), with this
+/// `termaxa`. A Termaxa from before its plugin sent it the calls of MCP tools lets them
+/// by without a word.
 pub fn settings_json(termaxa: &Path) -> String {
     let command = format!(
         "{} hook --plugin",
@@ -317,16 +328,18 @@ pub fn settings_json(termaxa: &Path) -> String {
         }
         json!([h])
     };
-    let tools = |block: bool| {
-        json!([
-            {"matcher": "Bash|PowerShell", "hooks": hook(block)},
-            {"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": hook(block)},
-        ])
+    let shell = "Bash|PowerShell";
+    let writes = "Write|Edit|MultiEdit|NotebookEdit";
+    let on = |matchers: &[&str], block: bool| -> Vec<Value> {
+        matchers
+            .iter()
+            .map(|m| json!({"matcher": m, "hooks": hook(block)}))
+            .collect()
     };
     let settings = json!({"hooks": {
         "SessionStart": [{"hooks": hook(false)}],
-        "PreToolUse": tools(true),
-        "PostToolUse": tools(false),
+        "PreToolUse": on(&[shell, writes, "mcp__.*"], true),
+        "PostToolUse": on(&[shell, writes], false),
     }});
     serde_json::to_string_pretty(&settings).unwrap_or_default() + "\n"
 }
@@ -406,28 +419,32 @@ pub fn prepare(argv: &[String], env: &[(String, String)], cwd: &Path, state: &Pa
             "it was given settings of its own (--settings), which Odnu's would replace".into(),
         );
     };
-    let Some(termaxa) = which("termaxa", env) else {
-        return why("termaxa isn't on its PATH".into());
-    };
-    let version = match version_of(&termaxa) {
-        Ok(v) => v,
+    let (termaxa, version) = match new_enough(env) {
+        Ok(found) => found,
         Err(e) => return why(e),
     };
-    if version < MIN {
-        return why(format!(
-            "termaxa {} is older than {}, the first whose hook can watch",
-            show(version),
-            show(MIN)
-        ));
-    }
     if let Err(e) = write_settings(state, &settings_json(&termaxa)) {
         return why(format!("{}: {e}", file.display()));
     }
     Prepared {
         argv: Some(placed),
-        version: Some(show(version)),
+        version: Some(version),
         ..Default::default()
     }
+}
+
+/// The `termaxa` on `env`'s PATH and its version, when its hook can watch; else why not.
+pub fn new_enough(env: &[(String, String)]) -> Result<(PathBuf, String), String> {
+    let termaxa = which("termaxa", env).ok_or("termaxa isn't on its PATH")?;
+    let version = version_of(&termaxa)?;
+    if version < MIN {
+        return Err(format!(
+            "termaxa {} is older than {}, the first whose hook can watch",
+            show(version),
+            show(MIN)
+        ));
+    }
+    Ok((termaxa, show(version)))
 }
 
 /// Termaxa as found on `env`'s PATH: where, and its version or what went wrong.
@@ -448,7 +465,7 @@ pub fn found(env: &[(String, String)]) -> Value {
 /// The most of Termaxa's record read for a turn: its latest lines for the project.
 const RECORD_LINES: &str = "2000";
 
-/// The most of `termaxa log`'s output read.
+/// The most read of what a program prints, such as `termaxa log`.
 const RECORD_MAX_BYTES: u64 = 16 << 20;
 
 /// Termaxa's latest record lines for the project at `cwd` (`termaxa log --json`), run
@@ -460,9 +477,21 @@ pub fn record_lines(
     cwd: &Path,
     limit: Duration,
 ) -> Option<String> {
-    let mut child = Command::new(termaxa)
+    let mut command = Command::new(termaxa);
+    command
         .args(["log", "--json", "-n", RECORD_LINES])
-        .current_dir(cwd)
+        .current_dir(cwd);
+    output_within(command, env, limit)
+}
+
+/// What `command` prints, run with `env` alone: None when it fails, or doesn't end
+/// within `limit`.
+pub fn output_within(
+    mut command: Command,
+    env: &[(String, String)],
+    limit: Duration,
+) -> Option<String> {
+    let mut child = command
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
@@ -470,7 +499,7 @@ pub fn record_lines(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // Read as it is written: a long record would fill the pipe before termaxa exits.
+    // Read as it is written: a long answer would fill the pipe before the program exits.
     let out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -497,6 +526,40 @@ pub fn record_lines(
             }
         }
     }
+}
+
+/// The record a sandbox's Termaxa keeps in `home`, its lines as `termaxa log --json`
+/// prints them. Read from its files: the agent in the sandbox can write this folder, and
+/// a `termaxa` run here in it could follow a link the agent made there, and write where
+/// it leads on this machine. For the same reason no link is followed.
+pub fn record_in(home: &Path) -> String {
+    use std::io::{Seek, SeekFrom};
+    let real = |p: &Path, dir: bool| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+    };
+    let projects = home.join("projects");
+    let mut text = String::new();
+    if !real(&projects, true) {
+        return text;
+    }
+    for project in std::fs::read_dir(projects).into_iter().flatten().flatten() {
+        let logs = project.path().join("logs");
+        let file = logs.join("audit.jsonl");
+        if !(real(&project.path(), true) && real(&logs, true) && real(&file, false)) {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(file) else {
+            continue;
+        };
+        // The latest lines: the first may be cut, and is skipped as it doesn't parse.
+        let len = f.metadata().map_or(0, |m| m.len());
+        let mut bytes = Vec::new();
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(RECORD_MAX_BYTES)));
+        let _ = f.take(RECORD_MAX_BYTES).read_to_end(&mut bytes);
+        text.push_str(&String::from_utf8_lossy(&bytes));
+        text.push('\n');
+    }
+    text
 }
 
 /// A line of Termaxa's record: the fields a turn shows.
@@ -526,11 +589,12 @@ pub fn turn_from_record(
     from_ms: u64,
     to_ms: u64,
 ) -> Option<TermaxaInfo> {
-    let lines: Vec<RecordLine> = text
+    let mut lines: Vec<RecordLine> = text
         .lines()
         .filter_map(|l| serde_json::from_str::<RecordLine>(l).ok())
         .filter(|l| l.session.as_deref() == Some(session) && l.ts_ms > from_ms && l.ts_ms <= to_ms)
         .collect();
+    lines.sort_by_key(|l| l.ts_ms);
     // What ran, by its receipt: by the agent's call id, or, for a write (which has
     // none), by what it wrote, after the verdict.
     let receipts: HashSet<&str> = lines
@@ -545,7 +609,9 @@ pub fn turn_from_record(
             .any(|l| l.source == "post" && l.command == v.command && l.ts_ms >= v.ts_ms),
     };
     let mut info = TermaxaInfo::default();
-    for v in lines.iter().filter(|l| l.source == "hook") {
+    // An MCP tool's call is only noted (`seen`): nothing judged it.
+    let judged = |l: &&RecordLine| l.source == "hook" && l.decision != "seen";
+    for v in lines.iter().filter(judged) {
         info.judged += 1;
         if let Some(mode) = &v.mode {
             info.mode = crate::term::shown(mode.as_bytes(), 20);
@@ -737,10 +803,13 @@ mod tests {
                 .iter()
                 .map(|g| g["matcher"].as_str().unwrap())
                 .collect();
-            assert_eq!(
-                matchers,
-                ["Bash|PowerShell", "Write|Edit|MultiEdit|NotebookEdit"]
-            );
+            // An MCP tool's call is only noted, before it is made.
+            let all = [
+                "Bash|PowerShell",
+                "Write|Edit|MultiEdit|NotebookEdit",
+                "mcp__.*",
+            ];
+            assert_eq!(matchers, all[..if block { 3 } else { 2 }]);
             for g in groups {
                 assert_eq!(g["hooks"][0]["command"], command);
                 assert_eq!(g["hooks"][0].get("onFailure").is_some(), block, "{event}");
@@ -819,6 +888,16 @@ mod tests {
             still_watched(&theirs, &env, &project, false, state),
             theirs,
             "not Odnu's"
+        );
+        // In a sandbox, with a termaxa of its own: only once it is turned off.
+        let run = ["sbx", "run", "--name", "box", "claude", ".", "--"];
+        let there = ["--settings", crate::sandbox::SETTINGS];
+        let boxed = argv(&[&run[..], &there, &["--resume"]].concat());
+        let nowhere = Path::new("/nowhere");
+        assert_eq!(still_watched(&boxed, &[], nowhere, true, state), boxed);
+        assert_eq!(
+            still_watched(&boxed, &[], nowhere, false, state),
+            argv(&[&run[..], &["--resume"]].concat())
         );
         // Termaxa's plugin turned on there by then: its hooks and Odnu's would both judge.
         fs::create_dir_all(project.join(".claude")).unwrap();
@@ -1083,6 +1162,13 @@ mod tests {
             ),
             // From a Termaxa that didn't say whether it enforced: it did.
             hook(1495, "rm -rf old", "deny", json!({})),
+            // An MCP tool's call, noted and not judged.
+            hook(
+                1497,
+                "mcp__github__create_issue",
+                "seen",
+                json!({"call_id": "t7"}),
+            ),
             hook(2100, "after the turn", "deny", json!({"enforced": true})),
             "termaxa: not JSON".into(),
         ]
@@ -1143,6 +1229,47 @@ mod tests {
             .collect();
         let t = turn_from_record(&text.join("\n"), "s1", 0, 5000).unwrap();
         assert_eq!((t.judged, t.calls.len(), t.more), (60, 50, 10));
+    }
+
+    #[test]
+    fn a_sandboxs_record_is_read_from_its_files_and_through_no_link() {
+        let home = std::env::temp_dir().join(format!("odnu-boxed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(record_in(&home), "", "nothing yet");
+        let line = |ts: u64, command: &str| {
+            json!({"ts_ms": ts, "source": "hook", "command": command, "decision": "deny",
+                "session": "s1", "mode": "watch", "enforced": false})
+            .to_string()
+        };
+        let keep = |project: &str, text: String| {
+            let logs = home.join("projects").join(project).join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join("audit.jsonl"), text).unwrap();
+        };
+        // The folder's, and a project's inside it with a policy of its own.
+        keep(
+            "app-1",
+            [line(10, "rm -rf a"), line(30, "rm -rf c")].join("\n"),
+        );
+        keep("web-2", line(20, "rm -rf b") + "\n");
+        // What the agent there could make to lead out of it.
+        let outside = home.join("outside");
+        fs::create_dir_all(outside.join("logs")).unwrap();
+        fs::write(outside.join("logs/audit.jsonl"), line(15, "outside")).unwrap();
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(outside.clone(), home.join("projects/linked")).unwrap();
+        fs::create_dir_all(home.join("projects/folder")).unwrap();
+        link(outside.join("logs"), home.join("projects/folder/logs")).unwrap();
+        fs::create_dir_all(home.join("projects/file/logs")).unwrap();
+        link(
+            outside.join("logs/audit.jsonl"),
+            home.join("projects/file/logs/audit.jsonl"),
+        )
+        .unwrap();
+        let t = turn_from_record(&record_in(&home), "s1", 0, 100).unwrap();
+        let commands: Vec<&str> = t.calls.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(commands, ["rm -rf a", "rm -rf b", "rm -rf c"], "in order");
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

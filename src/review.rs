@@ -126,7 +126,7 @@ pub fn turn_text(t: &TurnInfo, diff: &str) -> String {
             out.push_str(&format!("  → {e}\n"));
         }
     }
-    if let Some(g) = &t.termaxa {
+    if let Some(g) = t.termaxa.as_ref().filter(|g| g.why.is_none()) {
         out.push_str("\n## What Termaxa did with it\n");
         for line in g.lines() {
             out.push_str(&line);
