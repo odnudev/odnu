@@ -6396,23 +6396,20 @@ fn an_agent_in_a_docker_sandbox_gets_its_turns_and_what_they_ran() {
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = s
-        .cmd()
-        .env("PATH", &path)
-        .env("FAKE_SBX_RECORD", &record)
-        .env("FAKE_SBX_HOME", s.dir.join("sandboxes-inside"))
-        .env("FAKE_CLAUDE", FAKE_CLAUDE)
-        .args([
-            "run",
-            "--bg",
-            "--sandbox",
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--",
-            "claude",
-        ])
-        .output()
-        .unwrap();
+    let run = |args: &[&str]| {
+        s.cmd()
+            .env("PATH", &path)
+            .env("FAKE_SBX_RECORD", &record)
+            .env("FAKE_SBX_HOME", s.dir.join("sandboxes-inside"))
+            .env("FAKE_CLAUDE", FAKE_CLAUDE)
+            .args(["run", "--bg", "--sandbox", "--cwd"])
+            .arg(&repo)
+            .args(["--", "claude"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[]);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6504,6 +6501,52 @@ fn an_agent_in_a_docker_sandbox_gets_its_turns_and_what_they_ran() {
         .map(|f| f["path"].as_str().unwrap())
         .collect();
     assert_eq!(files, ["notes.txt"], "{turn}");
+
+    // A second run there goes back to the same sandbox, and so does starting that
+    // terminal again: named alone, as sbx refuses an existing sandbox its folders.
+    let again = run(&["--continue"]);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{said}");
+    assert!(
+        said.contains(&format!("runs in the Docker Sandbox {name}")),
+        "{said}"
+    );
+    let second = first_field(&String::from_utf8_lossy(&again.stdout));
+    let back = json!(["run", "--name", name, "--", "--continue"]);
+    let calls_since = |n: usize| {
+        let text = std::fs::read_to_string(&record).unwrap_or_default();
+        let got: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let all_back = got.iter().skip(1).all(|c| *c == back);
+        (got.len() != n || !all_back).then(|| format!("{got:?}"))
+    };
+    s.eventually("a second run", Duration::from_secs(5), || calls_since(2));
+    // Two sessions in it now, each with its log there: each turn has its own calls.
+    for (id, n, command) in [
+        (&second, 1, "echo ho > more.txt"),
+        (&id, 2, "echo ha > first.txt"),
+        (&second, 2, "echo hu > last.txt"),
+        (&second, 3, "echo hi > cleared.txt"),
+    ] {
+        if n == 3 {
+            // A new session in the same Claude Code, with a log of its own.
+            s.ok(&["send", id, "/clear"]);
+        }
+        let task = format!("more: `{command}`");
+        s.ok(&["send", id, &task, "--wait", "--timeout", "10"]);
+        s.eventually("its calls", Duration::from_secs(10), || {
+            let got = calls(&s.settled_turn(id, n));
+            (got != [(command.to_string(), json!(true))]).then(|| format!("{got:?}"))
+        });
+    }
+    s.ok(&["restart", &second]);
+    s.eventually("a restart", Duration::from_secs(10), || calls_since(3));
+    s.eventually("the agent, back", Duration::from_secs(10), || {
+        let v: Value = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        (v[1]["summary"] != "idle").then(|| v.to_string())
+    });
 }
 
 #[test]

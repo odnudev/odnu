@@ -37,9 +37,8 @@
   server stops is lost: ask again with `odnu ask`.
 - **Docker Sandboxes:** tried with `sbx` 0.57.0 and Claude Code on WSL only, by hand
   and with `odnu run --sandbox`: status, turns, undo and what each turn ran work.
-  What each turn ran comes through for Claude Code only, from the newest log in the
-  folder the sandbox shares, so two sessions at once in one sandbox can take each
-  other's. Termaxa doesn't watch an agent in a sandbox.
+  What each turn ran comes through for Claude Code only. Termaxa doesn't watch an
+  agent in a sandbox.
 - **Worktrees:** `odnu merge` only squashes: a merge commit or a rebase is yours to
   make, and so is a conflict to resolve.
 - **Termaxa:** only Claude Code that Odnu starts itself gets its hooks; a `claude`

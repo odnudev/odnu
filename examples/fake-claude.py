@@ -14,7 +14,7 @@ At [await PATH] it waits, calling nothing, until PATH exists: a test's way to ho
 at a point of its own choosing.
 In a task that mentions "deny" it asks before each command, and logs the refusal
 unless the answer is y. A task that mentions "subagent" also hands `ls` to a
-subagent, which keeps a log of its own.
+subagent, which keeps a log of its own. /clear starts a new session, in a new log.
 
 With FAKE_CLAUDE_SESSIONS=0 it keeps no sessions/<pid>.json, as Claude Code in a
 Docker Sandbox keeps its own inside the sandbox, out of reach.
@@ -128,7 +128,7 @@ def log(path, entry):
     stamp = t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
     entry = dict(entry, sessionId=SESSION, cwd=CWD, version="2.1.332", timestamp=stamp)
     with lock:
-        pending.append((time.time() + FLUSH, path, json.dumps(entry)))
+        pending.append((time.time() + FLUSH, path, json.dumps(entry, separators=(",", ":"))))
 
 
 def status(state, msg="", kind=""):
@@ -206,7 +206,10 @@ def subagent():
     result(LOG, tid, "Found the files.")
 
 
-def main():
+def name_session():
+    """Name the session in its file, as Claude Code does for its process."""
+    if not SESSION_FILE:
+        return
     # Linux's start time in clock ticks, as Claude Code writes it there. Elsewhere
     # (macOS) Odnu goes by startedAt instead.
     try:
@@ -214,12 +217,22 @@ def main():
             start = f.read().rsplit(")", 1)[1].split()[19]
     except OSError:
         start = "0"
-    if SESSION_FILE:
-        os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
-        with open(PIDFILE, "w") as f:
-            json.dump({"pid": os.getpid(), "sessionId": SESSION, "cwd": CWD,
-                       "startedAt": int(time.time() * 1000), "procStart": start,
-                       "version": "2.1.332", "kind": "interactive"}, f)
+    os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+    with open(PIDFILE, "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": SESSION, "cwd": CWD,
+                   "startedAt": int(time.time() * 1000), "procStart": start,
+                   "version": "2.1.332", "kind": "interactive"}, f)
+
+
+def clear():
+    global SESSION, LOG
+    SESSION = str(uuid.uuid4())
+    LOG = os.path.join(os.path.dirname(LOG), SESSION + ".jsonl")
+    name_session()
+
+
+def main():
+    name_session()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
     threading.Thread(target=writer, daemon=True).start()
@@ -237,6 +250,9 @@ def main():
                 break
             task = line.strip()
             if not task:
+                continue
+            if task == "/clear":
+                clear()
                 continue
             log(LOG, {"type": "user", "promptId": str(uuid.uuid4()),
                       "message": {"role": "user", "content": task}})
