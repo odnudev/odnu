@@ -44,6 +44,7 @@ pub const FEATURES: &[&str] = &[
     "sandbox.termaxa",
     "ui.show",
     "phone",
+    "resize.lend",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -96,8 +97,12 @@ pub const METHODS: &[(&str, &str)] = &[
         "Press named keys: enter, esc, tab, up, down, left, right, ctrl-c, ...",
     ),
     (
+        "terminal.scroll",
+        "Turn the mouse wheel over a program that asked for the mouse (by: notches, up is negative).",
+    ),
+    (
         "terminal.resize",
-        "Resize the terminal; attached viewers get a fresh snapshot.",
+        "Resize the terminal, or have it at a size while connected (lend_to); attached viewers get a fresh snapshot.",
     ),
     (
         "terminal.attach",
@@ -383,6 +388,10 @@ pub struct TerminalInfo {
     pub rows: u16,
     #[serde(default)]
     pub cols: u16,
+    /// The client that has it at this size for as long as it shows it, by name: a
+    /// paired phone. Then it goes back to the size it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent_to: Option<String>,
     #[serde(default)]
     pub title: String,
     /// The program ever sent an OSC 7501 report.

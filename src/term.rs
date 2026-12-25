@@ -982,6 +982,54 @@ impl Relaid {
     }
 }
 
+/// The mouse report a program asked for, by its mouse mode and encoding, of the button
+/// `code` (pressed, let go of, moved or turned) at `col`, `row` of its screen (1-based).
+/// None when its mode leaves this one out.
+pub fn mouse_bytes(
+    code: u16,
+    release: bool,
+    (col, row): (u16, u16),
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    use vt100::MouseProtocolEncoding as Enc;
+    use vt100::MouseProtocolMode as Mode;
+    let moved = code & 32 != 0;
+    let held = code & 3 != 3;
+    let wanted = match mode {
+        Mode::None => false,
+        Mode::Press => !release && !moved,
+        Mode::PressRelease => !moved,
+        Mode::ButtonMotion => !moved || held,
+        Mode::AnyMotion => true,
+    };
+    if !wanted {
+        return None;
+    }
+    let mut code = code;
+    if mode == Mode::Press {
+        // The oldest mode reports no modifier keys.
+        code &= !(4 | 8 | 16);
+    }
+    if encoding == Enc::Sgr {
+        let end = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{col};{row}{end}").into_bytes());
+    }
+    if release {
+        // The other encodings say only that a button went up.
+        code = (code & !3) | 3;
+    }
+    let mut out = b"\x1b[M".to_vec();
+    for v in [code, col, row] {
+        let v = u32::from(v) + 32;
+        match encoding {
+            Enc::Utf8 => out.extend(char::from_u32(v).filter(|_| v < 2048)?.to_string().bytes()),
+            _ => out.push(u8::try_from(v).ok()?),
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,5 +1953,37 @@ mod tests {
         let mut want = lines.clone();
         want.push("$".into());
         assert_eq!(all_rows(&mut back), want);
+    }
+
+    #[test]
+    fn programs_get_the_mouse_in_the_mode_and_encoding_they_asked_for() {
+        use vt100::MouseProtocolEncoding as Enc;
+        use vt100::MouseProtocolMode as Mode;
+        // The left button down and up, a drag with it, the wheel, a move with none held.
+        let (press, release) = ((0, false), (0, true));
+        let (drag, wheel, hover) = ((32, false), (64, false), (35, false));
+        let sgr = |(code, up): (u16, bool), mode| {
+            mouse_bytes(code, up, (10, 5), mode, Enc::Sgr).map(|b| String::from_utf8(b).unwrap())
+        };
+        assert_eq!(sgr(press, Mode::None), None);
+        assert_eq!(sgr(press, Mode::PressRelease).unwrap(), "\x1b[<0;10;5M");
+        assert_eq!(sgr(release, Mode::PressRelease).unwrap(), "\x1b[<0;10;5m");
+        assert_eq!(sgr(wheel, Mode::PressRelease).unwrap(), "\x1b[<64;10;5M");
+        assert_eq!(sgr(drag, Mode::PressRelease), None);
+        assert_eq!(sgr(drag, Mode::ButtonMotion).unwrap(), "\x1b[<32;10;5M");
+        assert_eq!(sgr(hover, Mode::ButtonMotion), None);
+        assert_eq!(sgr(hover, Mode::AnyMotion).unwrap(), "\x1b[<35;10;5M");
+        // The oldest mode: presses only, and no modifier keys.
+        assert_eq!(sgr(release, Mode::Press), None);
+        assert_eq!(sgr((4, false), Mode::Press).unwrap(), "\x1b[<0;10;5M");
+        // X10: bytes from 32, and a release is button 3.
+        let x10 = |(code, up): (u16, bool), col, enc| {
+            mouse_bytes(code, up, (col, 5), Mode::PressRelease, enc)
+        };
+        assert_eq!(x10(press, 10, Enc::Default).unwrap(), b"\x1b[M *%");
+        assert_eq!(x10(release, 10, Enc::Default).unwrap(), b"\x1b[M#*%");
+        // Past column 223 a byte can't say where; UTF-8 can.
+        assert_eq!(x10(press, 300, Enc::Default), None);
+        assert_eq!(x10(press, 300, Enc::Utf8).unwrap(), "\x1b[M Ō%".as_bytes());
     }
 }

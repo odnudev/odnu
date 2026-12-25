@@ -703,8 +703,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
             let client = open().await?;
             let params = match &id {
                 Some(id) => json!({"id": id}),
-                // The turns waiting, and the latest kept: undo stays a command away.
-                None => json!({"unreviewed": !all, "kept": proto::RECENT_KEPT}),
+                // The turns waiting, and the latest kept and undone: undo and redo stay a
+                // command away.
+                None => json!({"unreviewed": !all, "kept": proto::RECENT_KEPT,
+                               "undone": proto::RECENT_KEPT}),
             };
             // With --all here, every machine's turns in the config too, asked at once.
             let others = match all && id.is_none() && local {
@@ -781,7 +783,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 outln!(
                     "{}",
                     if id.is_none() && !all {
-                        "nothing waiting for review, and nothing kept yet"
+                        "nothing waiting for review, and nothing kept or undone yet"
                     } else {
                         "no turns yet"
                     }

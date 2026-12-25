@@ -60,11 +60,12 @@ should keep.
 | `terminal.list` | `labels?` (all must match), `all?` (include restored terminals) | `[TerminalInfo]` |
 | `terminal.get` | `id` | TerminalInfo |
 | `terminal.read` | `id`, `lines?` (scrollback lines to include) | `id, text, rows, cols, cursor: [row, col], alternate_screen` |
-| `terminal.history` | `id`, `lines?` (scrollback lines to include; default all, up to 5,000) | `id, rows, cols, lines[], cursor?: [row, col], alternate_screen`: the scrollback, oldest first, then every row of the screen, each drawn as it showed, colours included. `cursor` is where it is on the screen, absent while the program hides it and once it has ended. Each line starts from no attributes, and the cursor has to be placed before each one. A program in the alternate screen has no scrollback here. Feature `history`. |
+| `terminal.history` | `id`, `lines?` (scrollback lines to include; default all, up to 5,000) | `id, rows, cols, lines[], cursor?: [row, col], alternate_screen, mouse`: the scrollback, oldest first, then every row of the screen, each drawn as it showed, colours included. `cursor` is where it is on the screen, absent while the program hides it and once it has ended. Each line starts from no attributes, and the cursor has to be placed before each one. A program in the alternate screen has no scrollback here. `mouse` says it asked for the mouse, and so takes `terminal.scroll`. Feature `history`. |
 | `terminal.send` | `id`, `text?`, `data?` (base64 bytes), `enter?`, `paste?` (`auto` · `always` · `never`) | `turn, at_ms` |
 | `terminal.keys` | `id`, `keys[]` (`enter esc tab backtab backspace space up down left right home end pageup pagedown delete ctrl-a…ctrl-z`) | `sent` |
-| `terminal.resize` | `id`, `rows`, `cols` | `rows, cols`. A new width lays the text out again at that width, the scrollback's too, as a terminal window does: a line the program wrote runs on to as many rows as it needs. What a program draws in the alternate screen is its own to draw again. Every viewer gets a `terminal.snapshot`. |
-| `terminal.attach` | `id`, `rows?`, `cols?` | `id, rows, cols, snapshot` (base64), then notifications |
+| `terminal.scroll` | `id`, `by` (notches of the wheel; up is less than 0), `row?`, `col?` (the cell it is turned over, from 0; default: the middle) | `taken`: the program asked for the mouse, and got the notches, as many reports. Without it, nothing is sent |
+| `terminal.resize` | `id`, `rows`, `cols`, `lend_to?` (below) | `rows, cols`. A new width lays the text out again at that width, the scrollback's too, as a terminal window does: a line the program wrote runs on to as many rows as it needs. What a program draws in the alternate screen is its own to draw again. Every viewer gets a `terminal.snapshot`. |
+| `terminal.attach` | `id`, `rows?`, `cols?`, `lend_to?` (below) | `id, rows, cols, snapshot` (base64), then notifications |
 | `terminal.detach` | `id` | `detached` |
 | `terminal.snapshot` | `id` | `id, rows, cols, snapshot` |
 | `terminal.wait` | `id`, `until?` (`settled` · `attention` · `exit`), `timeout_ms?`, `quiet_ms?` (default 2000), `after_turn?`, `since_ms?` | `reason, terminal` |
@@ -88,6 +89,13 @@ Notes:
   just sent, pass `after_turn` and `since_ms` from the `send` result. A turn that has
   just ended counts as settled once it is recorded, its review no longer `open`, so
   what the client asks next finds its files (feature `wait.recorded`).
+- **`resize` and `attach` with `lend_to`** (feature `resize.lend`), the client's name,
+  lend the size to this connection: when it closes, or calls `resize` with `lend_to`
+  and no size, the terminal goes back to the size it had. A phone borrows it so for as
+  long as it shows the terminal. A size any other client gives it meanwhile ends the
+  loan and stays, and one lent to another client goes back to the size from before the
+  first. A program that ended on the alternate screen keeps its size: it can't draw
+  again what a smaller one would cut off.
 - **`run` with `worktree`** (feature `worktrees`) starts the program in a git worktree
   of its own, beside the checkout `cwd` is in: `REPO.worktrees/NAME`, on the branch
   `odnu/NAME`, made from the commit checked out there. `NAME` is the value given, or
@@ -298,7 +306,7 @@ typed and what it prints instead, and are marked `inferred`:
 
 | method | params | result |
 |---|---|---|
-| `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `kept?` (with `unreviewed`: the latest kept turns too, as many as this; feature `turns.keep`), `limit?` | `[TurnInfo]` |
+| `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `kept?`, `undone?` (with `unreviewed`: the latest kept turns too, as many as this, and the latest undone; feature `turns.keep`), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
 | `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[], busy[]` |
 | `turns.keep_fine` | (none) | `kept[]` (TurnInfo), `waiting[]` (`turn`: TurnInfo, `behind`: how many turns wait after it): in each checkout, every turn waiting with a ✓ kept, as far as the first that has to wait (feature `turns.keep`) |
@@ -591,9 +599,9 @@ is `{"refused": WHY}`.
 | request | what it does |
 |---|---|
 | `POST /pair` | `{code, name?}`: pairs the phone: `{id, name, key}`, `key` being the half for the header, with the other in a cookie. A phone that sends the key it has gets a new one, and stays the phone it was |
-| `POST /rpc` | `{method, params?}`: one call of this protocol, answered with `{result}` or `{error: {code, message}}`. Only what the page uses: `terminal.run` (its `env` left out), `send`, `keys`, `resize`, `ack`, `kill`, `restart`, `rm` and `merge`, `turns.list`, `diff` and `review`, `phone.status` and `unpair`. `turns.list` without a `turn` has `ran_count` in place of each turn's `ran` |
+| `POST /rpc` | `{method, params?}`: one call of this protocol, answered with `{result}` or `{error: {code, message}}`. Only what the page uses: `terminal.run` (its `env` left out), `send`, `keys`, `scroll`, `resize`, `ack`, `kill`, `restart`, `rm` and `merge`, `turns.list`, `diff` and `review`, `phone.status` and `unpair`. `resize` and `scroll` are for a terminal the phone has a `/screen` of: the size is lent to that stream, and without `rows` and `cols` it goes back. `turns.list` without a `turn` has `ran_count` in place of each turn's `ran` |
 | `GET /events` | a stream of notifications as `text/event-stream`: `phone.hello` (`id, name` of the phone, `machine, version, now_ms`), `events.resync` with every terminal, then `event`s. Each terminal has `board` too: its `group` on the board (`needs`, `working`, `review`, `idle`), the board's `words` for it and since when (`since_ms`), and whether it's an `agent`. It renews the cookie |
-| `GET /screen?id=ID&lines=N` | a stream of one terminal's lines (as `terminal.history`, `N` of scrollback, at most 1,000): each `phone.screen` has `rows, cols, cursor?, alternate_screen` and how to make the lines from those before: take `drop` off the front, make it `total` long, and put each `[index, line]` of `set` in its place. The first makes them from none. `phone.gone` (`message`) says there is no such terminal, and ends it |
+| `GET /screen?id=ID&lines=N` | a stream of one terminal's lines (as `terminal.history`, `N` of scrollback, at most 1,000). With `&rows=R&cols=C`, at that size, lent to the phone until the stream ends. Each `phone.screen` has `rows, cols, cursor?, alternate_screen, mouse` and how to make the lines from those before: take `drop` off the front, make it `total` long, and put each `[index, line]` of `set` in its place. The first makes them from none. `phone.gone` (`message`) says there is no such terminal, and ends it |
 
 Both streams say `phone.beat` (`now_ms`) every 15 seconds.
 
@@ -626,6 +634,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns
 | `pid`, `exit_code`, `exit_signal` | the process |
 | `restart`, `restarts`, `restart_at_ms` | the restart policy, how many restarts, and when the next one happens |
 | `rows`, `cols`, `title` | the terminal; `title` is the one the program set (OSC 0 or 2), without control characters, characters that reorder text or hidden characters, cut at 200 characters |
+| `lent_to` | the client that has that size on loan, by the name it gave in `lend_to`: a phone that shows the terminal (absent otherwise) |
 | `reported` | the program ever sent an OSC 7501 report |
 | `records[]` | `id, via, state, kind?, progress?, app?, title?, msg?, at_ms`. `via` is `osc` for in-band reports, otherwise the `status.report` source. `app` is inherited from the nearest ancestor. |
 | `activity` | `active` · `quiet`, inferred from output timing (quiet after 1.5 s) |

@@ -141,20 +141,21 @@ const sure = (title, words, yes, kind = "bad") =>
 let half = "";
 const withKey = () => ({ "Odnu-Key": remember("key") ?? half });
 
-const ask = (path, body, within) => fetch(path, {
+const ask = (path, body, within, more = {}) => fetch(path, {
   method: "POST",
   headers: { "Content-Type": "application/json", ...withKey() },
   body: JSON.stringify(body),
   signal: AbortSignal.timeout(within),
+  ...more,
 });
 
 /** What works on files can take a while; the rest answers at once or not at all. */
 const SLOW = /^turns\.|^terminal\.(run|rm|merge)$/;
 
-async function call(method, params = {}) {
+async function call(method, params = {}, more = {}) {
   let answer;
   try {
-    answer = await ask("/rpc", { method, params }, SLOW.test(method) ? 125_000 : 20_000);
+    answer = await ask("/rpc", { method, params }, SLOW.test(method) ? 125_000 : 20_000, more);
   } catch {
     throw new Error(`No answer from ${at.machine}. Look before you send it again.`);
   }
@@ -169,10 +170,11 @@ async function call(method, params = {}) {
 }
 
 /**
- * A stream of the server's that comes back by itself. `hear(method, params, first)` gets
- * each message; `first` marks the first one after it opened, which starts afresh.
+ * A stream of the server's that comes back by itself, from `where()` each time.
+ * `hear(method, params, first)` gets each message; `first` marks the first one after it
+ * opened, which starts afresh.
  */
-function stream(url, hear, up = () => {}) {
+function stream(where, hear, up = () => {}) {
   let going = null;
   let heard = 0;
   let wait = 250;
@@ -202,7 +204,7 @@ function stream(url, hear, up = () => {}) {
     };
     let status = 0;
     try {
-      const answer = await fetch(url, { headers: withKey(), cache: "no-store", signal: mine.signal });
+      const answer = await fetch(where(), { headers: withKey(), cache: "no-store", signal: mine.signal });
       status = answer.status;
       if (answer.ok) await read(answer.body, take, () => going === mine);
     } catch (e) {
@@ -277,7 +279,7 @@ function renew() {
 
 function listen() {
   stopListening?.();
-  stopListening = stream("/events", (method, p) => {
+  stopListening = stream(() => "/events", (method, p) => {
     if (method === "phone.hello") {
       stale = p.version === VERSION ? "" : p.version;
       renew();
@@ -513,6 +515,9 @@ function row(t) {
 
 const SIZES = [9, 10, 11, 12, 13, 14, 16, 18];
 const LINES = 400;
+/** Claude Code goes further for notches less than 40 ms apart, as for a wheel spun fast.
+    This far apart, and it goes as far as the finger does. */
+const NOTCHES_EVERY = 50;
 
 function bar(back, what, ...rest) {
   return h("header.bar", null,
@@ -523,8 +528,9 @@ function terminal(id) {
   const what = h("div.what");
   const turnsLink = h("a.act.small", { href: `#/turns/${encodeURIComponent(id)}`, hidden: true }, "Turns");
   const asks = h("div.asks", { hidden: true, role: "status" });
-  const lines = h("div");
-  const screen = h("div.screen", { tabindex: "0", "aria-label": "Its screen" }, lines);
+  const lines = h("div.lines");
+  const reel = h("div.reel", { "aria-hidden": "true" });
+  const screen = h("div.screen", { tabindex: "0", "aria-label": "Its screen" }, reel, lines);
   const keys = h("div.keys", { "aria-label": "Keys" });
   const text = h("textarea", { rows: 1, placeholder: "Message", enterkeyhint: "enter", "aria-label": "Message", autocapitalize: "sentences" });
   const send = h("button", { type: "button", "aria-label": "Press Enter" }, icon("enter"));
@@ -556,17 +562,76 @@ function terminal(id) {
   // there is for them: a question above, the keyboard below.
   let low = true;
   const toEnd = () => {
-    if (low) screen.scrollTop = screen.scrollHeight;
+    if (low && !wheel) screen.scrollTop = screen.scrollHeight;
   };
-  screen.addEventListener("scroll", () => {
-    low = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 60;
-  }, { passive: true });
   const room = new ResizeObserver(toEnd);
   room.observe(screen);
 
+  // ---- scrolling
+  //
+  // A program that fills the screen keeps what scrolled off it to itself, and shows it
+  // for the wheel of a mouse, if it asked for one: Claude Code does. A finger turns that
+  // wheel here, a notch for each line it goes. What it moves is an empty reel, longer
+  // than any throw, with the lines standing still before it: so it goes as everything
+  // else on this phone does.
+
+  /** Whether its program takes the wheel. */
+  let wheel = false;
+  let cell = { wide: 7, tall: 17 };
+  let reeled = 0;
+  let owed = 0;
+  let turning = false;
+  let over = {};
+  let still = 0;
+  const wind = () => {
+    screen.scrollTop = reel.offsetHeight / 2;
+    reeled = screen.scrollTop;
+  };
+  const takesWheel = (does) => {
+    if (does === wheel) return;
+    wheel = does;
+    screen.toggleAttribute("data-reel", wheel);
+    owed = 0;
+    low = true;
+    if (wheel) wind();
+  };
+  const turn = async () => {
+    if (turning) return;
+    turning = true;
+    while (Math.abs(owed) >= cell.tall) {
+      const by = Math.trunc(owed / cell.tall);
+      owed -= by * cell.tall;
+      const next = new Promise((go) => setTimeout(go, NOTCHES_EVERY));
+      await call("terminal.scroll", { id, by, ...over }).catch(() => (owed = 0));
+      await next;
+    }
+    turning = false;
+  };
+  screen.addEventListener("scroll", () => {
+    if (!wheel) {
+      low = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 60;
+      return;
+    }
+    owed += screen.scrollTop - reeled;
+    reeled = screen.scrollTop;
+    turn();
+    // Far from its middle once it stands still, the reel is wound back.
+    clearTimeout(still);
+    still = setTimeout(() => Math.abs(reeled - reel.offsetHeight / 2) > reel.offsetHeight / 4 && wind(), 600);
+  }, { passive: true });
+  for (const kind of ["pointerdown", "wheel"]) {
+    screen.addEventListener(kind, (e) => {
+      const from = (lines.firstChild ?? lines).getBoundingClientRect();
+      const [row, col] = [(e.clientY - from.top) / cell.tall, (e.clientX - from.left) / cell.wide];
+      over = { row: Math.max(0, Math.floor(row)), col: Math.max(0, Math.floor(col)) };
+      ours();
+    }, { passive: true });
+  }
+
   // ---- its lines
 
-  const stop = stream(`/screen?id=${encodeURIComponent(id)}&lines=${LINES}`, (method, p, first) => {
+  let stop = () => {};
+  const hear = (method, p, first) => {
     if (method === "phone.gone") {
       stop();
       lines.replaceChildren(h("p.note", null, sentence(p.message)));
@@ -606,34 +671,65 @@ function terminal(id) {
     let last = p.alternate_screen ? shown.length - 1 : cursor[0];
     for (let i = shown.length - 1; i > last; i--) if (shown[i]) last = i;
     lines.childNodes.forEach((line, i) => (line.hidden = i > last));
+    full = p.alternate_screen;
+    takesWheel(full && p.mouse);
     toEnd();
-  });
+  };
 
-  // ---- its size: this phone's, once you're here, as a window of the TUI does
+  // ---- its size
+  //
+  // This phone's, for as long as it is looked at here: the server has it on loan to this
+  // page, and the terminal goes back to the size it had once the page leaves it, is put
+  // away or is lost. Used on the computer meanwhile, it has that screen's size again,
+  // until it is used here.
 
-  let mine = 0;
-  function fit() {
-    const t = now();
-    if (!t || t.wrapped || t.life !== "running") return;
+  /** Its program fills the screen, and draws it itself. */
+  let full = false;
+  /** What there is room for: columns, rows. */
+  let mine = [46, 36];
+  function measure() {
     const ruler = h("div.line", null, "0".repeat(100));
     ruler.style.cssText = "position:absolute;visibility:hidden;width:max-content";
     lines.append(ruler);
     const { width, height } = ruler.getBoundingClientRect();
     ruler.remove();
-    const across = Math.floor((screen.clientWidth - 20) / (width / 100));
+    if (height === 0) return;
+    cell = { wide: width / 100, tall: height };
+    const across = Math.floor((screen.clientWidth - 20) / cell.wide);
     // As tall as with no keyboard up, so it isn't drawn again each time one opens.
-    const down = Math.floor((innerHeight - (el.clientHeight - screen.clientHeight) - 18) / height);
-    const [c, r] = [Math.min(200, Math.max(30, across)), Math.min(80, Math.max(16, down))];
-    mine = c;
-    if (c !== t.cols || r !== t.rows) attempt(() => call("terminal.resize", { id, cols: c, rows: r }));
+    const down = Math.floor((innerHeight - (el.clientHeight - screen.clientHeight) - 18) / cell.tall);
+    mine = [Math.min(200, Math.max(30, across)), Math.min(80, Math.max(16, down))];
   }
+  const inSight = () => document.visibilityState === "visible";
+  const where = () => {
+    measure();
+    const size = inSight() ? `&cols=${mine[0]}&rows=${mine[1]}` : "";
+    return `/screen?id=${encodeURIComponent(id)}&lines=${LINES}${size}`;
+  };
+  /** Have it at this phone's size, unless it is. */
+  function ours(sure = false) {
+    const t = now();
+    if (!t || !inSight() || t.wrapped || (full && t.life !== "running")) return;
+    const [cols, rows] = mine;
+    if (!sure && cols === t.cols && rows === t.rows && t.lent_to === at.me?.name) return;
+    // Not said when it fails: a stream that is on its way back takes it.
+    call("terminal.resize", { id, cols, rows }).catch(() => {});
+  }
+  function fit() {
+    measure();
+    ours();
+  }
+  const looked = () => {
+    if (inSight()) ours(true);
+    // It goes out even as the phone is locked.
+    else call("terminal.resize", { id }, { keepalive: true }).catch(() => {});
+  };
 
   // ---- typing
 
   let order = Promise.resolve();
   const inOrder = (work) => {
-    // Another window may have taken its size meanwhile: whoever types has it.
-    if (mine > 0 && now()?.cols !== mine) fit();
+    ours();
     order = order.then(() => attempt(work));
     return order;
   };
@@ -802,30 +898,26 @@ function terminal(id) {
   const turned = () => setTimeout(fit, 150);
   screen.addEventListener("click", () => getSelection().isCollapsed && text.blur());
   window.addEventListener("orientationchange", turned);
-  let fitted = false;
+  document.addEventListener("visibilitychange", looked);
   return {
     el,
     draw: draws,
-    heard: (which) => {
+    heard: (which, what) => {
       if (which && which !== id) return;
-      if (!fitted && now()) {
-        fitted = true;
-        fit();
-      }
+      if (what?.includes("life")) ours();
       seen();
     },
     close: () => {
       stop();
       room.disconnect();
+      clearTimeout(still);
       window.removeEventListener("orientationchange", turned);
+      document.removeEventListener("visibilitychange", looked);
     },
     begin: () => {
       grow();
-      if (now()) {
-        fitted = true;
-        requestAnimationFrame(fit);
-        seen();
-      }
+      stop = stream(where, hear);
+      seen();
     },
   };
 }
@@ -908,7 +1000,8 @@ function turnCard(t, after, whose = true) {
       n && t.review !== "undone" && verdict(n)),
     t.review === "unreviewed" && h("div.pair", null,
       h("button.act.undo", { onclick: act("undo") }, "Undo"),
-      h("button.act.keep", { onclick: act("keep") }, "Keep")));
+      h("button.act.keep", { onclick: act("keep") }, "Keep")),
+    t.review === "undone" && h("div.pair", null, h("button.act", { onclick: act("redo") }, "Redo")));
 }
 
 function queue(id) {
@@ -922,7 +1015,7 @@ function queue(id) {
       return;
     }
     asking = true;
-    const got = await attempt(() => call("turns.list", id ? { id } : { unreviewed: true, kept: 20 }));
+    const got = await attempt(() => call("turns.list", id ? { id } : { unreviewed: true, kept: 20, undone: 20 }));
     asking = false;
     if (got) turns = got;
     if (view?.el === el) view.draw();
@@ -934,7 +1027,11 @@ function queue(id) {
   const draws = () => {
     const t = id && at.terms.get(id);
     const waiting = (turns ?? []).filter((x) => x.review === "unreviewed");
-    const rest = (turns ?? []).filter((x) => x.review !== "unreviewed").toSorted((a, b) => (b.ended_ms ?? b.started_ms) - (a.ended_ms ?? a.started_ms));
+    const lately = (title, how) => {
+      const when = (x) => x.ended_ms ?? x.started_ms;
+      const those = (turns ?? []).filter((x) => x.review === how).toSorted((a, b) => when(b) - when(a));
+      return those.length > 0 && h("section.part", null, h("h2", null, title), h("ul", null, those.map((x) => turnCard(x, load))));
+    };
     if (id) {
       document.title = "Turns · Odnu";
       el.replaceChildren(
@@ -949,7 +1046,8 @@ function queue(id) {
       away(),
       h("h1", null, title),
       waiting.length > 0 && h("ul.part", null, waiting.map((x) => turnCard(x, load))),
-      rest.length > 0 && h("section.part", null, h("h2", null, "Kept lately"), h("ul", null, rest.map((x) => turnCard(x, load)))),
+      lately("Undone lately", "undone"),
+      lately("Kept lately", "kept"),
       turns?.length === 0 && h("p.empty", null, "Each time an agent finishes, what it changed shows here, to keep or undo."),
     ].filter(Boolean));
   };

@@ -19,6 +19,10 @@ t2 turn 1 undone: restored [NOTES.fake.md, fake-out/1.txt] deleted []
 backup of the files as they were: git restore --source=5b56e53f24… -- <path>
 ```
 
+Without an id, `odnu turns` lists the turns waiting for review and the latest kept and
+undone ones; with `--all`, every turn. An undone turn isn't lost: `odnu redo beta 1` puts
+its changes back, also after the agent has quit.
+
 In the TUI, **Ctrl-b v** (or `odnu review`) opens the queue: the turns waiting for
 review across all agents, then the latest kept ones, each with its prompt, its result
 and a colored diff.

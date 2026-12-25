@@ -266,7 +266,8 @@ pub enum Cmd {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Agent turns: what each changed. Without an id, the ones waiting for review.
+    /// Agent turns: what each changed. Without an id, the ones waiting for review, and
+    /// the latest kept and undone.
     Turns {
         id: Option<String>,
         /// Without an id: every turn, reviewed or not, and every machine's in the

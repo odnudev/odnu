@@ -51,16 +51,22 @@ keeps it there with no window open.
 - **A terminal** shows its screen as it is, live, and scrolls back. The row of keys has
   what agents ask for: `Esc`, `1` to `4`, the arrows, Enter, Tab and Ctrl-C. The box
   below is for messages: write one and send it, and with nothing in it the button
-  presses Enter. Opening a terminal gives it the phone's width, as a narrow window
-  would; type into it on the computer, and it takes its pane's size back. The menu has
-  the web addresses on the screen, whole, for when an agent wants you to sign in. One
-  whose program ended can be started again.
+  presses Enter. The menu has the web addresses on the screen, whole, for when an agent
+  wants you to sign in. One whose program ended can be started again.
 - **Turns** has the review queue: each turn that waits for you, with what a review said
-  of it, and the ones kept lately. Undo and Keep are there, and a turn's own page shows
-  what it changed, line by line, and what it ran. An undo that would go over later
-  changes says so, and asks first.
+  of it, then the ones undone and kept lately. Undo, Redo and Keep are there, and a
+  turn's own page shows what it changed, line by line, and what it ran. An undo that
+  would go over later changes says so, and asks first.
 - **New** starts an agent, or a shell, in a project that has something running or a
   folder you write, in a [worktree](worktrees.md) of its own if you like.
+
+**A terminal is one screen, wherever you look at it.** While the phone shows one, it has
+the phone's width, and its pane on the computer says so beside it. It goes back to the
+size it had as soon as you leave it on the phone, or lock the phone. Click, scroll or
+type in the pane on the computer, and it has its full size there at once; touch it on
+the phone, and it is the phone's again. An agent that fills the screen, as Claude Code
+does, keeps its conversation to itself, so a finger turns the mouse wheel for it: what
+you scroll to on the phone is what the computer shows too.
 
 ## Who can use it
 

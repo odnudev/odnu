@@ -62,9 +62,13 @@ const IDLE: Duration = Duration::from_secs(120);
 /// A stream says it is still there this often, so a page knows when it isn't.
 const BEAT: Duration = Duration::from_secs(15);
 /// A screen is sent at most this often, and this long after its first change, so one
-/// drawing of it goes as one.
+/// drawing of it goes as one. Under a finger that scrolls it, sooner.
 const SCREEN_EVERY: Duration = Duration::from_millis(150);
 const SCREEN_SETTLES: Duration = Duration::from_millis(30);
+const SCROLLED_EVERY: Duration = Duration::from_millis(30);
+const SCROLLED_SETTLES: Duration = Duration::from_millis(15);
+/// How long after it was last scrolled a screen counts as scrolling.
+const SCROLLED_FOR: Duration = Duration::from_millis(1000);
 /// Lines of scrollback a page may ask for.
 const LINES_MAX: usize = 1000;
 /// The record of what phones did starts again past this size, the last one kept.
@@ -77,6 +81,7 @@ const LOG_MAX: u64 = 512 * 1024;
 const MAY: &[(&str, bool)] = &[
     ("terminal.ack", false),
     ("terminal.resize", false),
+    ("terminal.scroll", false),
     ("turns.list", false),
     ("turns.diff", false),
     ("phone.status", false),
@@ -137,8 +142,26 @@ struct Inner {
     error: Option<String>,
     /// Streams open now, by phone.
     open: Vec<String>,
+    /// The terminals phones show now, the latest last.
+    views: Vec<Arc<View>>,
     /// When `seen_ms` was last written down.
     seen_saved_ms: u64,
+}
+
+/// A terminal a phone shows. The connection it is read through is the one its size is
+/// lent to: the terminal has the phone's size for as long as it is shown there.
+struct View {
+    phone: String,
+    id: String,
+    client: Client,
+    scrolled: Mutex<Option<Instant>>,
+}
+
+impl View {
+    fn scrolls(&self) -> bool {
+        let last = *self.scrolled.lock().unwrap_or_else(|e| e.into_inner());
+        last.is_some_and(|at| at.elapsed() < SCROLLED_FOR)
+    }
 }
 
 /// Said on the desktop when a phone is let in.
@@ -161,7 +184,15 @@ enum Answer {
     Whole(Response),
     /// With the cookie, good for another while.
     Events(Paired, String),
-    Screen(Paired, String, usize),
+    Screen(Paired, Shown),
+}
+
+/// What a phone asks to be shown of a terminal: so many lines, and at its own size
+/// (rows, columns) if it says one.
+struct Shown {
+    id: String,
+    lines: usize,
+    size: Option<(u16, u16)>,
 }
 
 impl Phone {
@@ -391,8 +422,8 @@ impl Phone {
                 Ok(Answer::Events(who, cookie)) => {
                     return self.events(who, &cookie, reader, w).await;
                 }
-                Ok(Answer::Screen(who, id, lines)) => {
-                    return self.screen(who, &id, lines, reader, w).await;
+                Ok(Answer::Screen(who, shown)) => {
+                    return self.screen(who, shown, reader, w).await;
                 }
                 Err(why) => {
                     if http::send(&mut w, &Response::refused(&why), true)
@@ -453,9 +484,14 @@ impl Phone {
                 Ok(Answer::Events(who, self.cookie(half, at)))
             }
             (false, "/screen") => {
-                let id = req.param("id").unwrap_or("").to_string();
+                let cells = |name| req.param(name).and_then(|n| n.parse::<u16>().ok());
                 let lines = req.param("lines").and_then(|n| n.parse().ok());
-                Ok(Answer::Screen(who, id, lines.unwrap_or(0).min(LINES_MAX)))
+                let shown = Shown {
+                    id: req.param("id").unwrap_or("").to_string(),
+                    lines: lines.unwrap_or(0).min(LINES_MAX),
+                    size: cells("rows").zip(cells("cols")),
+                };
+                Ok(Answer::Screen(who, shown))
             }
             _ => Err(Refused(404, "there is nothing there")),
         }
@@ -610,9 +646,15 @@ impl Phone {
             // A program it starts gets the environment any would.
             p.remove("env");
         }
-        let reply = match method.starts_with("phone.") {
-            true => self.call(&method, params.clone()),
-            false => self.ask(&method, params.clone()).await,
+        let reply = match method.as_str() {
+            m if m.starts_with("phone.") => self.call(m, params.clone()),
+            m @ ("terminal.resize" | "terminal.scroll") => {
+                self.on_view(who, m, params.clone()).await
+            }
+            m => match Client::connect(&self.socket).await {
+                Ok(client) => ask(&client, m, params.clone()).await,
+                Err(e) => Err((CLOSED, e.to_string())),
+            },
         };
         if *does {
             let failed = reply.as_ref().err().map(|(_, m)| m.as_str());
@@ -630,25 +672,22 @@ impl Phone {
         Ok(Response::json(200, &answer))
     }
 
-    async fn ask(&self, method: &str, params: Value) -> Reply {
-        // A merge or an undo runs git on the repository.
-        let within = match method {
-            "terminal.run" | "terminal.rm" | "terminal.merge" => 120,
-            m if m.starts_with("turns.") => 120,
-            _ => 15,
+    /// A size for a terminal the phone shows, or its wheel turned, asked for over the
+    /// connection it is shown through: the size is lent to that one. A phone that is put
+    /// away asks for no size, and the terminal's own is back.
+    async fn on_view(&self, who: &Paired, method: &str, mut params: Value) -> Reply {
+        let id = params["id"].as_str().unwrap_or("").to_string();
+        let its = |v: &&Arc<View>| v.phone == who.id && v.id == id;
+        let view = self.lock().views.iter().rev().find(its).cloned();
+        let Some(view) = view else {
+            return Err((code::NOT_FOUND, "this phone doesn't show that now".into()));
         };
-        let work = async {
-            let client = Client::connect(&self.socket).await?;
-            client.call(method, params).await
-        };
-        match tokio::time::timeout(Duration::from_secs(within), work).await {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(match e.downcast_ref::<RpcError>() {
-                Some(e) => (e.code, e.message.clone()),
-                None => (CLOSED, e.to_string()),
-            }),
-            Err(_) => Err((CLOSED, "Odnu took too long to answer".into())),
+        if method == "terminal.resize" {
+            params["lend_to"] = json!(who.name);
+        } else {
+            *view.scrolled.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
+        ask(&view.client, method, params).await
     }
 
     /// Every terminal now, then each change, as `events.subscribe` gives them, with what
@@ -675,7 +714,7 @@ impl Phone {
         if opened.is_err() || http::say(&mut w, &hello).await.is_err() {
             return;
         }
-        let _open = self.opened(&who);
+        let _open = self.opened(&who, None);
         let mut changed = self.changed.subscribe();
         let mut beat = tokio::time::interval(BEAT);
         let mut next = Some(("events.resync".to_string(), first));
@@ -713,8 +752,7 @@ impl Phone {
     async fn screen(
         self: Arc<Self>,
         who: Paired,
-        id: &str,
-        lines: usize,
+        Shown { id, lines, size }: Shown,
         mut reader: Reader<OwnedReadHalf>,
         mut w: OwnedWriteHalf,
     ) {
@@ -741,10 +779,22 @@ impl Phone {
                 ended.notify_one();
             });
         }
-        if let Err(e) = client.call("terminal.attach", json!({"id": id})).await {
+        let mut asked = json!({"id": id});
+        if let Some((rows, cols)) = size {
+            asked["rows"] = json!(rows);
+            asked["cols"] = json!(cols);
+            asked["lend_to"] = json!(who.name);
+        }
+        if let Err(e) = client.call("terminal.attach", asked).await {
             return drop(http::say(&mut w, &gone(e.to_string())).await);
         }
-        let _open = self.opened(&who);
+        let view = Arc::new(View {
+            phone: who.id.clone(),
+            id: id.clone(),
+            client,
+            scrolled: Mutex::new(None),
+        });
+        let _open = self.opened(&who, Some(view.clone()));
         let mut changed = self.changed.subscribe();
         let mut beat = tokio::time::interval(BEAT);
         let (mut shown, mut looks): (Vec<String>, Value) = (Vec::new(), Value::Null);
@@ -754,7 +804,7 @@ impl Phone {
                 _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                     due = None;
                     let asked = json!({"id": id, "lines": lines.max(1)});
-                    let mut now = match client.call("terminal.history", asked).await {
+                    let mut now = match view.client.call("terminal.history", asked).await {
                         Ok(now) => now,
                         Err(e) => return drop(http::say(&mut w, &gone(e.to_string())).await),
                     };
@@ -774,10 +824,12 @@ impl Phone {
                     }
                     (shown, looks) = (new, now);
                     // The next one not at once: what is drawn meanwhile goes with it.
-                    tokio::time::sleep(SCREEN_EVERY).await;
+                    let every = if view.scrolls() { SCROLLED_EVERY } else { SCREEN_EVERY };
+                    tokio::time::sleep(every).await;
                 }
                 _ = drew.notified(), if due.is_none() => {
-                    due = Some(Instant::now() + SCREEN_SETTLES);
+                    let settles = if view.scrolls() { SCROLLED_SETTLES } else { SCREEN_SETTLES };
+                    due = Some(Instant::now() + settles);
                 }
                 _ = ended.notified() => return,
                 _ = changed.changed() => if !self.still_paired(&who) { return },
@@ -792,19 +844,24 @@ impl Phone {
         }
     }
 
-    /// Counts a stream among `who`'s until the answer is dropped.
-    fn opened(self: &Arc<Self>, who: &Paired) -> impl Drop + use<> {
-        struct Open(Arc<Phone>, String);
+    /// Counts a stream among `who`'s, and what it shows, until the answer is dropped.
+    fn opened(self: &Arc<Self>, who: &Paired, view: Option<Arc<View>>) -> impl Drop + use<> {
+        struct Open(Arc<Phone>, String, Option<Arc<View>>);
         impl Drop for Open {
             fn drop(&mut self) {
                 let mut inner = self.0.lock();
                 if let Some(at) = inner.open.iter().position(|id| *id == self.1) {
                     inner.open.swap_remove(at);
                 }
+                if let Some(view) = &self.2 {
+                    inner.views.retain(|v| !Arc::ptr_eq(v, view));
+                }
             }
         }
-        self.lock().open.push(who.id.clone());
-        Open(self.clone(), who.id.clone())
+        let mut inner = self.lock();
+        inner.open.push(who.id.clone());
+        inner.views.extend(view.clone());
+        Open(self.clone(), who.id.clone(), view)
     }
 
     /// Write down what a phone did, and never what it typed.
@@ -853,6 +910,24 @@ impl Phone {
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
         entries[entries.len().saturating_sub(limit)..].to_vec()
+    }
+}
+
+async fn ask(client: &Client, method: &str, params: Value) -> Reply {
+    // A merge or an undo runs git on the repository.
+    let within = match method {
+        "terminal.run" | "terminal.rm" | "terminal.merge" => 120,
+        m if m.starts_with("turns.") => 120,
+        _ => 15,
+    };
+    let asked = client.call(method, params);
+    match tokio::time::timeout(Duration::from_secs(within), asked).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(match e.downcast_ref::<RpcError>() {
+            Some(e) => (e.code, e.message.clone()),
+            None => (CLOSED, e.to_string()),
+        }),
+        Err(_) => Err((CLOSED, "Odnu took too long to answer".into())),
     }
 }
 

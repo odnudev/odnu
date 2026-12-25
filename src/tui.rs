@@ -30,7 +30,7 @@
 use crate::client::{Client, Note};
 use crate::far;
 use crate::proto::{Event, TerminalInfo, TurnInfo, now_ms};
-use crate::term::{OscEnd, OscGuard};
+use crate::term::{OscEnd, OscGuard, mouse_bytes};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use ratatui::backend::CrosstermBackend;
@@ -639,6 +639,38 @@ fn draw_screen(buf: &mut Buffer, area: Rect, screen: &vt100::Screen) {
     }
 }
 
+/// Beside a screen another client has at its own size, or below it, why it is so and how
+/// to have it back.
+fn draw_lent(buf: &mut Buffer, area: Rect, (rows, cols): (NonZeroU16, NonZeroU16), to: &str) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let (rows, cols) = (rows.get().min(area.height), cols.get().min(area.width));
+    let beside = Rect {
+        x: area.x + cols + 2,
+        y: area.y + 1,
+        width: (area.width - cols).saturating_sub(3),
+        height: area.height.saturating_sub(1),
+    };
+    let below = Rect {
+        x: area.x + 1,
+        y: area.y + rows + 1,
+        width: area.width.saturating_sub(2),
+        height: (area.height - rows).saturating_sub(1),
+    };
+    if cols < area.width {
+        for y in area.y..area.y + rows {
+            buf.set_stringn(area.x + cols, y, "│", 1, dim);
+        }
+    }
+    let room = if beside.width >= 16 { beside } else { below };
+    let words = format!(
+        "Open on {to}, at the size of that screen. Click, scroll or type here to have it full size again."
+    );
+    let lines = board::wrap(&words, room.width as usize, usize::from(room.height));
+    for (y, line) in (room.y..room.y + room.height).zip(lines) {
+        buf.set_stringn(room.x, y, line, room.width as usize, dim);
+    }
+}
+
 fn fill(buf: &mut Buffer, area: Rect, style: Style) {
     for y in area.y..area.y + area.height {
         buf.set_stringn(
@@ -757,53 +789,6 @@ fn mouse_report(s: &[u8]) -> Report {
         }
         _ => Report::No,
     }
-}
-
-/// The report a program asked for (its mouse mode and encoding) of `m`, at `col`,
-/// `row` of its screen (1-based); None when its mode leaves this one out.
-fn mouse_for_program(
-    m: &Mouse,
-    col: u16,
-    row: u16,
-    mode: vt100::MouseProtocolMode,
-    encoding: vt100::MouseProtocolEncoding,
-) -> Option<Vec<u8>> {
-    use vt100::MouseProtocolEncoding as Enc;
-    use vt100::MouseProtocolMode as Mode;
-    let moved = m.code & 32 != 0;
-    let held = m.code & 3 != 3;
-    let wanted = match mode {
-        Mode::None => false,
-        Mode::Press => !m.release && !moved,
-        Mode::PressRelease => !moved,
-        Mode::ButtonMotion => !moved || held,
-        Mode::AnyMotion => true,
-    };
-    if !wanted {
-        return None;
-    }
-    let mut code = m.code;
-    if mode == Mode::Press {
-        // The oldest mode reports no modifier keys.
-        code &= !(4 | 8 | 16);
-    }
-    if encoding == Enc::Sgr {
-        let end = if m.release { 'm' } else { 'M' };
-        return Some(format!("\x1b[<{code};{col};{row}{end}").into_bytes());
-    }
-    if m.release {
-        // The other encodings say only that a button went up.
-        code = (code & !3) | 3;
-    }
-    let mut out = b"\x1b[M".to_vec();
-    for v in [code, col, row] {
-        let v = u32::from(v) + 32;
-        match encoding {
-            Enc::Utf8 => out.extend(char::from_u32(v).filter(|_| v < 2048)?.to_string().bytes()),
-            _ => out.push(u8::try_from(v).ok()?),
-        }
-    }
-    Some(out)
 }
 
 /// The key at `*i`: an escape sequence whole (CSI or SS3), else one byte. Moves `*i`
@@ -1759,6 +1744,7 @@ impl Ui {
             None => self.attach(&id).await?,
         }
         self.selected = Some(id.clone());
+        self.take_size(&id).await;
         if let Some(t) = self.terms.iter().find(|t| t.id == id).cloned()
             && t.attention.as_ref().is_some_and(|a| a.reason == "notice")
         {
@@ -2044,9 +2030,10 @@ impl Ui {
         }
     }
 
-    /// The terminal typed into takes the size of the pane it is typed in, when another
-    /// screen showing it (a phone's, say) has made it that screen's size: the screen in
-    /// use decides, and the server lays the text out again for it.
+    /// The terminal used here (picked, typed into, clicked, scrolled) takes the size of
+    /// its pane, when another screen showing it (a phone's, say) has made it that
+    /// screen's size: the screen in use decides, and the server lays the text out again
+    /// for it.
     async fn take_size(&mut self, id: &str) {
         let size = self.pane_size();
         let fits = |v: &View| {
@@ -2352,6 +2339,7 @@ impl Ui {
             self.flash("no scrollback from this server: it started before corral 0.8, and has it once it restarts");
             return Ok(false);
         }
+        self.take_size(&id).await;
         let r = self.call("terminal.history", json!({"id": id})).await?;
         if r["alternate_screen"].as_bool() == Some(true) {
             self.flash("this program draws a full screen of its own: its own keys scroll it");
@@ -2727,6 +2715,11 @@ impl Ui {
             }
             return Ok(());
         }
+        if (m.left_press() || m.wheel().is_some())
+            && let Some(id) = self.view().map(|v| v.id.clone())
+        {
+            self.take_size(&id).await;
+        }
         let Some(v) = self.view() else { return Ok(()) };
         let screen = v.parser.screen();
         let (mode, encoding) = (
@@ -2742,7 +2735,7 @@ impl Ui {
             if running
                 && col <= cols.get()
                 && row <= rows.get()
-                && let Some(mut bytes) = mouse_for_program(&m, col, row, mode, encoding)
+                && let Some(mut bytes) = mouse_bytes(m.code, m.release, (col, row), mode, encoding)
             {
                 self.send_input(&mut bytes).await;
             }
@@ -3976,6 +3969,10 @@ impl Ui {
                     (Some(v), None) => {
                         let screen = v.parser.screen();
                         draw_screen(buf, body, screen);
+                        let t = self.terms.iter().find(|t| t.id == v.id);
+                        if let Some(to) = t.and_then(|t| t.lent_to.as_deref()) {
+                            draw_lent(buf, body, screen.size(), to);
+                        }
                         let (r, c) = screen.cursor_position();
                         if focused && !screen.hide_cursor() && r < body.height && c < body.width {
                             cursor = Some((body.x + c, body.y + r));
@@ -4597,43 +4594,6 @@ mod tests {
             assert_eq!(split_input(&mut rest, not_a_report), [keys(not_a_report)]);
             assert!(rest.is_empty());
         }
-    }
-
-    #[test]
-    fn programs_get_the_mouse_in_the_mode_and_encoding_they_asked_for() {
-        let (press, release) = (mouse(0, 0, 0, false), mouse(0, 0, 0, true));
-        let (drag, wheel, hover) = (
-            mouse(32, 0, 0, false),
-            mouse(64, 0, 0, false),
-            mouse(35, 0, 0, false),
-        );
-        let sgr = |m: Mouse, mode| {
-            mouse_for_program(&m, 10, 5, mode, Enc::Sgr).map(|b| String::from_utf8(b).unwrap())
-        };
-        assert_eq!(sgr(press, Mode::None), None);
-        assert_eq!(sgr(press, Mode::PressRelease).unwrap(), "\x1b[<0;10;5M");
-        assert_eq!(sgr(release, Mode::PressRelease).unwrap(), "\x1b[<0;10;5m");
-        assert_eq!(sgr(wheel, Mode::PressRelease).unwrap(), "\x1b[<64;10;5M");
-        assert_eq!(sgr(drag, Mode::PressRelease), None);
-        assert_eq!(sgr(drag, Mode::ButtonMotion).unwrap(), "\x1b[<32;10;5M");
-        assert_eq!(sgr(hover, Mode::ButtonMotion), None);
-        assert_eq!(sgr(hover, Mode::AnyMotion).unwrap(), "\x1b[<35;10;5M");
-        // The oldest mode: presses only, and no modifier keys.
-        assert_eq!(sgr(release, Mode::Press), None);
-        assert_eq!(
-            sgr(mouse(4, 0, 0, false), Mode::Press).unwrap(),
-            "\x1b[<0;10;5M"
-        );
-        // X10: bytes from 32, and a release is button 3.
-        let x10 = |m: Mouse, col| mouse_for_program(&m, col, 5, Mode::PressRelease, Enc::Default);
-        assert_eq!(x10(press, 10).unwrap(), b"\x1b[M *%");
-        assert_eq!(x10(release, 10).unwrap(), b"\x1b[M#*%");
-        // Past column 223 a byte can't say where; UTF-8 can.
-        assert_eq!(x10(press, 300), None);
-        assert_eq!(
-            mouse_for_program(&press, 300, 5, Mode::PressRelease, Enc::Utf8).unwrap(),
-            "\x1b[M Ō%".as_bytes()
-        );
     }
 
     #[test]

@@ -107,14 +107,15 @@ notification's link) opens on that terminal instead, and leaves the panes it
 remembers as they were.
 
 **One terminal on two screens.** A terminal has one size at a time: that of the
-pane that last opened it or typed into it. Open it [on your phone](phone.md) and it
-takes the phone's size; type into it on the laptop and it takes the laptop pane's back. Each
-time its width changes, its text is laid out again at the new width, scrollback
-included, so a line printed at the phone's width reads whole on the laptop, as it
-would in a terminal window made wider. A program that draws its own screen (an
-editor, an agent's prompt) draws it again at the new size, as it does in any
-terminal. The scrollback keeps 5,000 rows at whatever width they are, so making a
-terminal narrower can let its oldest lines go.
+pane that last opened it, or where it was last typed into, clicked or scrolled. Open it
+[on your phone](phone.md) and it has the phone's size until you leave it there; use it
+on the laptop meanwhile and it takes the laptop pane's back. Each time its width
+changes, its text is laid out again at the new width, scrollback included, so a line
+printed at the phone's width reads whole on the laptop, as it would in a terminal
+window made wider. A program that draws its own screen (an editor, an agent's prompt)
+draws it again at the new size, as it does in any terminal. The scrollback keeps 5,000
+rows at whatever width they are, so making a terminal narrower can let its oldest lines
+go.
 
 **Scrollback.** The wheel, or Ctrl-b `[`, shows what scrolled off the top: a copy
 of the terminal's last 5,000 lines, taken when you start, in their colours. `j`/`k`

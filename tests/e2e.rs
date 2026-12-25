@@ -978,6 +978,55 @@ fn text_printed_at_a_phones_width_reads_whole_wider_and_typing_takes_the_size_ba
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
+/// While a phone shows a terminal it has the phone's size, and its pane says so beside
+/// it. A click there (as the wheel does, or a key) takes it back, and the phone going
+/// then changes nothing. Found on Dec 25, 2026: a terminal looked at on a phone once
+/// stayed as narrow as the phone on the laptop.
+#[test]
+fn a_pane_says_a_phone_has_its_terminal_and_a_click_or_the_wheel_takes_it_back() {
+    let s = Server::start("");
+    let inner = |args: &[&str]| {
+        let mut all = vec!["--session", "inner"];
+        all.extend_from_slice(args);
+        s.ok(&all)
+    };
+    let shell = first_field(&inner(&["run", "--bg", "--name", "shell", "--", "sh"]));
+    let tui = tui_on_inner(&s);
+    let sized = |want: (u64, u64), lent_to: Value| {
+        s.eventually("its size", Duration::from_secs(5), || {
+            let t: Value = serde_json::from_str(&inner(&["get", &shell])).unwrap();
+            let got = (t["rows"].as_u64().unwrap(), t["cols"].as_u64().unwrap());
+            (got != want || t["lent_to"] != lent_to).then(|| t.to_string())
+        });
+    };
+    let shows = |what: &str, there: bool| {
+        s.eventually(what, Duration::from_secs(5), || {
+            let text = s.ok(&["read", &tui]);
+            (text.contains(what) != there).then_some(text)
+        });
+    };
+    sized((22, 69), Value::Null);
+    let lend = json!({"id": shell, "rows": 20, "cols": 30, "lend_to": "Pixel"});
+    // A click, then the wheel, over the part of the pane the phone's screen leaves free.
+    for used in ["\x1b[<0;95;12M\x1b[<0;95;12m", "\x1b[<65;95;12M"] {
+        let mut phone = Rpc::connect_to(&s.dir.join("inner.sock"));
+        phone.call("terminal.resize", lend.clone());
+        sized((20, 30), json!("Pixel"));
+        shows("Open on Pixel", true);
+        s.ok(&["send", &tui, "--no-enter", used]);
+        sized((22, 69), Value::Null);
+        shows("Open on Pixel", false);
+    }
+    // Left on the phone instead, it is back at the pane's size by itself.
+    let mut phone = Rpc::connect_to(&s.dir.join("inner.sock"));
+    phone.call("terminal.resize", lend);
+    shows("Open on Pixel", true);
+    drop(phone);
+    sized((22, 69), Value::Null);
+    shows("Open on Pixel", false);
+    let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
+}
+
 /// A window too narrow to keep 69 columns for the panes beside the sidebar, such as a
 /// phone's, starts without it, and the pane takes the whole width. Ctrl-b s shows it
 /// there and hides it on a wide one, and that holds as the window changes size.
@@ -5780,6 +5829,10 @@ fn turns_and_their_snapshots_survive_a_server_restart() {
     assert!(s.ok(&["diff", &restored, "2"]).contains("+fn parse() {}"));
     s.ok(&["undo", &restored, "2"]);
     assert!(!repo.join("parser.rs").exists());
+    // Undone, it is listed still, to find it by and redo it.
+    let listed = s.turns(&[]);
+    let reviews: Vec<&Value> = listed.iter().map(|t| &t["review"]).collect();
+    assert_eq!(reviews, ["kept", "undone"]);
     s.ok(&["redo", &restored, "2"]);
     assert_eq!(
         std::fs::read_to_string(repo.join("parser.rs")).unwrap(),
@@ -10293,6 +10346,138 @@ fn a_terminals_history_says_where_its_cursor_is() {
     until("none for a program that ended", Value::Null);
 }
 
+/// A terminal's size and who has it on loan.
+fn size_of(s: &Server, id: &str) -> Value {
+    let t = s.get(id);
+    json!([t["rows"], t["cols"], t["lent_to"]])
+}
+
+fn sized(s: &Server, id: &str, want: Value) {
+    s.eventually("its size", Duration::from_secs(5), || {
+        let got = size_of(s, id);
+        (got != want).then(|| got.to_string())
+    });
+}
+
+#[test]
+fn a_size_on_loan_goes_back_when_its_client_goes_unless_another_took_it() {
+    let s = Server::start("");
+    let run = || first_field(&s.ok(&["run", "--bg", "--", "cat"]));
+    let (a, b) = (run(), run());
+    let lend = |c: &mut Rpc, id: &str, rows: u16, cols: u16, to: &str| {
+        c.call(
+            "terminal.resize",
+            json!({"id": id, "rows": rows, "cols": cols, "lend_to": to}),
+        )
+    };
+    let mut one = Rpc::connect(&s);
+    lend(&mut one, &a, 20, 30, "one");
+    lend(&mut one, &b, 20, 30, "one");
+    assert_eq!(size_of(&s, &a), json!([20, 30, "one"]));
+    let mut two = Rpc::connect(&s);
+    lend(&mut two, &a, 10, 50, "two");
+    // The first one goes: what it still had goes back, and what the second took doesn't.
+    drop(one);
+    sized(&s, &b, json!([24, 80, null]));
+    assert_eq!(size_of(&s, &a), json!([10, 50, "two"]));
+    // The second one gives it back itself: to the size before either of them.
+    two.call("terminal.resize", json!({"id": a, "lend_to": "two"}));
+    assert_eq!(size_of(&s, &a), json!([24, 80, null]));
+    // A size someone else gives it meanwhile is there to stay.
+    lend(&mut two, &a, 10, 50, "two");
+    lend(&mut two, &b, 10, 50, "two");
+    Rpc::connect(&s).call("terminal.resize", json!({"id": a, "rows": 40, "cols": 100}));
+    assert_eq!(size_of(&s, &a), json!([40, 100, null]));
+    drop(two);
+    sized(&s, &b, json!([24, 80, null]));
+    assert_eq!(size_of(&s, &a), json!([40, 100, null]));
+    // Attaching can borrow it too.
+    let mut three = Rpc::connect(&s);
+    let shown = three.call(
+        "terminal.attach",
+        json!({"id": a, "rows": 12, "cols": 34, "lend_to": "three"}),
+    );
+    assert_eq!(shown["result"]["cols"], 34, "{shown}");
+    assert_eq!(size_of(&s, &a), json!([12, 34, "three"]));
+    // The next server has it at its own size.
+    s.ok(&["server", "stop"]);
+    drop(three);
+    s.ok(&["server", "start"]);
+    assert_eq!(size_of(&s, &a), json!([40, 100, null]));
+}
+
+/// A program that ended on the alternate screen can't draw what it left there again: a
+/// narrower screen would cut it off, and going back wouldn't bring it back.
+#[test]
+fn what_a_program_left_on_a_full_screen_is_not_cut_off_for_a_loan() {
+    let s = Server::start("");
+    let words = "all of this line is still there, up to its very end";
+    let script = format!("printf '\\033[?1049h{words}'; exit 3");
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", &script]));
+    s.eventually("its end", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    Rpc::connect(&s).call(
+        "terminal.resize",
+        json!({"id": id, "rows": 20, "cols": 30, "lend_to": "Pixel"}),
+    );
+    assert_eq!(size_of(&s, &id), json!([24, 80, null]));
+    assert!(s.ok(&["read", &id]).contains(words));
+}
+
+/// A program that wants the mouse, and writes down what it reads.
+fn mouse_reader(s: &Server, file: &str) -> String {
+    let script = format!(
+        "stty raw -echo; printf '\\033[?1049h\\033[?1000h\\033[?1006hready'; exec cat > {file}"
+    );
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", &script]));
+    s.eventually("it to be ready", Duration::from_secs(5), || {
+        let text = s.ok(&["read", &id]);
+        (!text.contains("ready")).then_some(text)
+    });
+    id
+}
+
+#[test]
+fn the_wheel_goes_to_a_program_that_asked_for_the_mouse_and_to_no_other() {
+    let s = Server::start("");
+    let id = mouse_reader(&s, "wheel");
+    let mut rpc = Rpc::connect(&s);
+    let mut scroll = |params: Value| rpc.call("terminal.scroll", params)["result"]["taken"].clone();
+    // Two notches up at a cell, one down over the middle, one down past the corner.
+    let at = json!({"id": id, "by": -2, "row": 4, "col": 9});
+    assert_eq!(scroll(at), true);
+    assert_eq!(scroll(json!({"id": id, "by": 1})), true);
+    assert_eq!(
+        scroll(json!({"id": id, "by": 1, "row": 500, "col": 500})),
+        true
+    );
+    let want = "\x1b[<64;10;5M\x1b[<64;10;5M\x1b[<65;41;13M\x1b[<65;80;24M";
+    s.eventually("the notches", Duration::from_secs(5), || {
+        let got = std::fs::read_to_string(s.dir.join("wheel")).unwrap_or_default();
+        (got != want).then(|| format!("{got:?}"))
+    });
+    // One that didn't ask hears nothing of it, and is typed into as ever.
+    let plain = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", "exec cat > plain"]));
+    assert_eq!(scroll(json!({"id": plain, "by": -3})), false);
+    s.ok(&["send", &plain, "typed"]);
+    s.eventually("what was typed", Duration::from_secs(5), || {
+        let got = std::fs::read_to_string(s.dir.join("plain")).unwrap_or_default();
+        (got != "typed\n").then(|| format!("{got:?}"))
+    });
+    let looks = |id: &str| {
+        let h = Rpc::connect(&s).call("terminal.history", json!({"id": id, "lines": 1}));
+        h["result"]["mouse"].clone()
+    };
+    assert_eq!((looks(&id), looks(&plain)), (json!(true), json!(false)));
+    s.ok(&["kill", &id]);
+    s.eventually("its end", Duration::from_secs(10), || {
+        (s.get(&id)["life"] != "exited").then(|| s.get(&id).to_string())
+    });
+    assert_eq!(looks(&id), json!(false), "nobody is there to take it");
+}
+
 // The page for a phone (`odnu phone`): who gets in, and what they can do there.
 
 /// A phone's browser with Odnu's page in it, as far as Odnu can tell: a request at a
@@ -10734,6 +10919,67 @@ fn a_phone_shows_a_terminal_and_types_into_it_and_only_its_length_is_kept() {
         (e["method"] == "phone.gone").then_some(())
     });
     assert!(gone.next().is_none());
+}
+
+#[test]
+fn a_terminal_has_a_phones_size_only_while_the_phone_shows_it() {
+    let s = Server::start("");
+    let b = paired_phone(&s);
+    let id = mouse_reader(&s, "wheel");
+    let ask = |method: &str, params: Value| b.call(method, params).json();
+    // Not shown on the phone, it isn't the phone's to size or to scroll.
+    let size = json!({"id": id, "rows": 30, "cols": 40});
+    for (method, params) in [
+        ("terminal.resize", size.clone()),
+        ("terminal.scroll", json!({"id": id, "by": -1})),
+    ] {
+        let refused = ask(method, params);
+        let why = refused["error"]["message"].as_str().unwrap_or("");
+        assert!(why.contains("doesn't show that"), "{method}: {refused}");
+    }
+    assert_eq!(size_of(&s, &id), json!([24, 80, null]));
+    // The first thing it is shown is at its size already.
+    let open = |rows: u16, cols: u16| {
+        let mut screen = b.listen(&format!("/screen?id={id}&lines=50&rows={rows}&cols={cols}"));
+        let first = screen.until("a screen", |e| {
+            (e["method"] == "phone.screen").then(|| e["params"].clone())
+        });
+        assert_eq!(
+            (&first["rows"], &first["cols"]),
+            (&json!(rows), &json!(cols))
+        );
+        assert_eq!(
+            (&first["mouse"], &first["alternate_screen"]),
+            (&json!(true), &json!(true))
+        );
+        screen
+    };
+    let screen = open(30, 40);
+    assert_eq!(size_of(&s, &id), json!([30, 40, "Pixel"]));
+    // Turned on its side, then put away, then taken up again.
+    ask("terminal.resize", json!({"id": id, "rows": 16, "cols": 90}));
+    assert_eq!(size_of(&s, &id), json!([16, 90, "Pixel"]));
+    ask("terminal.resize", json!({"id": id}));
+    assert_eq!(size_of(&s, &id), json!([24, 80, null]));
+    ask("terminal.resize", size);
+    assert_eq!(size_of(&s, &id), json!([30, 40, "Pixel"]));
+    let turned = ask(
+        "terminal.scroll",
+        json!({"id": id, "by": -1, "row": 0, "col": 0}),
+    );
+    assert_eq!(turned["result"]["taken"], true, "{turned}");
+    s.eventually("a notch", Duration::from_secs(5), || {
+        let got = std::fs::read_to_string(s.dir.join("wheel")).unwrap_or_default();
+        (got != "\x1b[<64;1;1M").then(|| format!("{got:?}"))
+    });
+    // Its connection comes back before the old one is given up; then it leaves.
+    let again = open(31, 41);
+    drop(screen);
+    drop(again);
+    sized(&s, &id, json!([24, 80, null]));
+    // None of that is worth writing down.
+    let log = s.ok(&["phone", "log"]);
+    assert!(!log.contains("resize") && !log.contains("scroll"), "{log}");
 }
 
 #[test]
