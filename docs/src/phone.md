@@ -30,7 +30,8 @@ browser's menu. On an iPhone do that first, and type the code in the app it make
 Safari keeps, an app on the Home Screen can't see.
 
 - The first time, Tailscale may show a link to open once: it turns on HTTPS for your
-  network. With HTTPS on, your computer's name in that network
+  network. That page offers Funnel with it, ticked: untick it, as Funnel is for showing
+  things to the whole internet. With HTTPS on, your computer's name in that network
   (`box.tail1234.ts.net`) is in the public list every certificate goes into. The name,
   and nothing else: only your own devices can open it.
 - On Linux, Tailscale wants `sudo`, or `sudo tailscale set --operator=$USER` once. It

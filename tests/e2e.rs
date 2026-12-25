@@ -10881,7 +10881,7 @@ fn stand_in_tailscale(s: &Server) {
 dir=${0%/*}/..
 echo "$*" >> "$dir/tailscale-told"
 case "$*" in
-  "status --json") echo '{"BackendState": "Running", "Self": {"DNSName": "box.tail1234.ts.net."}}' ;;
+  "status --json") echo '{"BackendState": "Running", "Self": {"DNSName": "box.tail1234.ts.net.", "CapMap": {"https": null}}}' ;;
   "serve status --json") cat "$dir/tailscale-serves" 2>/dev/null || echo '{}' ;;
   "serve --bg --https=443 http://127.0.0.1:"*)
     echo "{\"TCP\": {\"443\": {\"HTTPS\": true}}, \"Web\": {\"box.tail1234.ts.net:443\": {\"Handlers\": {\"/\": {\"Proxy\": \"$4\"}}}}}" > "$dir/tailscale-serves"
@@ -10925,6 +10925,7 @@ fn odnu_phone_sets_tailscale_up_shows_a_code_and_waits_for_the_phone() {
     let status = "serve status --json";
     assert_eq!(told, ["status --json", status, &serve, status]);
     assert!(said.contains(&format!("tailscale {serve}")), "{said}");
+    assert!(!said.contains("Funnel"), "its network has HTTPS: {said}");
     assert_eq!(s.lines_of("curl-told"), ["https://box.tail1234.ts.net"]);
     let words = "Or open https://box.tail1234.ts.net on the phone and type ";
     let code = said.split_once(words).map(|(_, rest)| &rest[..9]);
@@ -11037,10 +11038,16 @@ fn odnu_phone_says_what_is_missing_and_leaves_nothing_behind() {
         "\"serve --bg \"*) echo 'To enable, visit: https://login.example'; exit 0;; none)",
     );
     assert_ne!(asks, stand_in);
+    // Its network has no HTTPS yet, which is what the page is for.
+    let asks = asks.replace(", \"CapMap\": {\"https\": null}", "");
     script(&program, &asks);
     script(&s.dir.join("desktop/curl"), "#!/bin/sh\nprintf 502\n");
     let said = phone_gives_up(&s, &["--yes"]);
     assert!(said.contains("https://login.example"), "{said}");
+    assert!(
+        said.contains("It offers Funnel too: leave that off"),
+        "{said}"
+    );
     assert!(said.contains("Tailscale doesn't carry it yet"), "{said}");
     off(&s);
     // One that carries it, but can't get to Odnu from where it runs: no code to scan.

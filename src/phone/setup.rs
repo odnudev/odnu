@@ -285,6 +285,12 @@ async fn tailscale(status: &Value, was: &Value, yes: bool) -> Result<Option<Stri
         outln!("Nothing changed there. Run it yourself, then `odnu phone` again.");
         return Ok(None);
     }
+    if !has_https(&about) {
+        outln!(
+            "\nYour Tailscale network has no HTTPS yet, so a link comes next. Open it and turn\n\
+             HTTPS on. It offers Funnel too: leave that off, it is for the whole internet."
+        );
+    }
     // At the terminal: it may ask for something, such as a page to open once.
     let ran = Command::new(&program).args(args).status().await;
     if !ran.is_ok_and(|s| s.success()) {
@@ -303,6 +309,14 @@ async fn tailscale(status: &Value, was: &Value, yes: bool) -> Result<Option<Stri
         return Ok(None);
     }
     Ok(Some(address(*port)))
+}
+
+/// Whether this network has HTTPS turned on. Without it `tailscale serve` gives a link to
+/// the page that does, and waits or leaves.
+fn has_https(about: &Value) -> bool {
+    let me = &about["Self"];
+    let named = me["Capabilities"].as_array().into_iter().flatten();
+    me["CapMap"].get("https").is_some() || named.into_iter().any(|c| c == "https")
 }
 
 /// What Tailscale serves on this machine, as it says it.
