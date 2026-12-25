@@ -11175,7 +11175,8 @@ fn agent_that(s: &Server, name: &str) -> impl Fn(Value) -> String + use<> {
 
 #[test]
 fn a_phone_that_asked_is_told_what_needs_you_and_only_it_can_read_that() {
-    let s = Server::start("[notify]\nphone_after = 0\n");
+    // The phone is the only one told: a Mac always has a desktop to tell too.
+    let s = Server::start("[notify]\ndesktop = false\nphone_after = 0\n");
     let b = paired_phone(&s);
     let service = PushService::start(&["201 Created"]);
     let ask = |more: Value| b.post("/notify", &more).json();
