@@ -24,16 +24,16 @@ undone ones; with `--all`, every turn. An undone turn isn't lost: `odnu redo bet
 its changes back, also after the agent has quit.
 
 In the TUI, **Ctrl-b v** (or `odnu review`) opens the queue: the turns waiting for
-review across all agents, then the latest kept ones, each with its prompt, its result
-and a colored diff.
+review across all agents, then the latest kept and undone ones, each with its prompt,
+its result and a colored diff.
 
 | Key | Action |
 |---|---|
-| `y` | keep |
+| `y` | keep, or redo an undone turn |
 | `u` | undo, a kept turn too (refuses files you edited since; nothing is touched) |
 | `R` | rewind: undo this turn and every later one in its checkout (press it twice) |
 | `Y` | keep every ✓ turn, as far as the first that waits |
-| `U` | undo anyway (your edits go to a backup snapshot first) |
+| `U` | undo, or redo, anyway (your edits go to a backup snapshot first) |
 | `j` / `k` | move |
 | `J` / `K` | scroll the diff |
 | `o` | open that agent's terminal |

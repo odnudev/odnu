@@ -658,8 +658,8 @@ pub struct TurnRef {
     pub verdict: Option<String>,
 }
 
-/// How many of the latest kept turns the review queue lists below the waiting ones,
-/// so that undoing one stays a key away.
+/// How many of the latest kept turns, and of the latest undone, the review queue lists
+/// below the waiting ones, so that undoing or redoing one stays a key away.
 pub const RECENT_KEPT: usize = 20;
 
 /// A note on a turn: what a review found, by whoever wrote it.

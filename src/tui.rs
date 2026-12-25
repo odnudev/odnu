@@ -394,18 +394,28 @@ enum Report {
     No,
 }
 
-/// The review queue: the turns waiting for review, then the latest kept ones, and the
-/// diff of the selected one.
+/// What the review queue shows of a turn beside its diff: a change in any draws it again.
+#[derive(PartialEq)]
+struct ShownTurn {
+    terminal: String,
+    turn: u32,
+    review: String,
+    notes: usize,
+    reviewing: bool,
+    ran: usize,
+    judged: Option<u32>,
+}
+
+/// The review queue: the turns waiting for review, then the latest kept and undone ones,
+/// and the diff of the selected one.
 struct ReviewView {
     items: Vec<TurnInfo>,
     sel: usize,
     /// The first turn in the list's window, so it stays put while the selection moves
     /// inside it.
     first: usize,
-    /// Which (terminal, turn) `lines` shows, how many notes it had then, whether it
-    /// was being reviewed, how many calls it listed and how many Termaxa had judged:
-    /// a new note, a review starting, or calls and verdicts read later draw it again.
-    shown: Option<(String, u32, usize, bool, usize, Option<u32>)>,
+    /// What `lines` was drawn from.
+    shown: Option<ShownTurn>,
     lines: Vec<String>,
     scroll: usize,
     /// R pressed once on this turn, at this time: a second R soon after rewinds from it.
@@ -804,6 +814,12 @@ fn next_key<'a>(bytes: &'a [u8], i: &mut usize) -> &'a [u8] {
     };
     *i = end + 1;
     &bytes[start..=end]
+}
+
+/// Whether a turn in the review queue waits there, rather than being listed below the
+/// ones that do, kept or undone.
+fn waits(t: &TurnInfo) -> bool {
+    !matches!(t.review.as_str(), "kept" | "undone")
 }
 
 /// A verdict's colour: green for fine, yellow for worth a look, red for a problem.
@@ -1609,10 +1625,11 @@ impl Ui {
     }
 
     /// The turns waiting for review, this machine's then each other machine's that
-    /// answers; then the latest kept turns, newest first, so that undoing one stays a
-    /// key away.
+    /// answers; then the latest kept and undone turns, newest first, so that undoing or
+    /// redoing one stays a key away.
     async fn unreviewed(&self) -> Result<Vec<TurnInfo>> {
-        let ask = json!({"unreviewed": true, "kept": crate::proto::RECENT_KEPT});
+        let ask = json!({"unreviewed": true, "kept": crate::proto::RECENT_KEPT,
+                         "undone": crate::proto::RECENT_KEPT});
         let mut items: Vec<TurnInfo> =
             serde_json::from_value(self.client.call("turns.list", ask.clone()).await?)?;
         for m in &self.machines {
@@ -1623,11 +1640,11 @@ impl Ui {
                 items.extend(more);
             }
         }
-        let (mut waiting, mut kept): (Vec<TurnInfo>, Vec<TurnInfo>) =
-            items.into_iter().partition(|t| t.review != "kept");
-        kept.sort_by_key(|t| std::cmp::Reverse(t.ended_ms));
-        kept.truncate(crate::proto::RECENT_KEPT);
-        waiting.extend(kept);
+        let (mut waiting, mut done): (Vec<TurnInfo>, Vec<TurnInfo>) =
+            items.into_iter().partition(waits);
+        done.sort_by_key(|t| std::cmp::Reverse(t.ended_ms));
+        done.truncate(crate::proto::RECENT_KEPT);
+        waiting.extend(done);
         Ok(waiting)
     }
 
@@ -3286,15 +3303,16 @@ impl Ui {
             }
             return Ok(());
         };
-        // Drawn again when what it ran, or Termaxa's verdicts, come in later.
-        let key = (
-            t.terminal.clone(),
-            t.turn,
-            t.notes.len(),
-            t.reviewing,
-            t.ran.len(),
-            t.termaxa.as_ref().map(|g| g.judged),
-        );
+        // What it ran, and Termaxa's verdicts, can come in later.
+        let key = ShownTurn {
+            terminal: t.terminal.clone(),
+            turn: t.turn,
+            review: t.review.clone(),
+            notes: t.notes.len(),
+            reviewing: t.reviewing,
+            ran: t.ran.len(),
+            judged: t.termaxa.as_ref().map(|g| g.judged),
+        };
         if r.shown.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -3318,6 +3336,8 @@ impl Ui {
                 (true, false) => "kept automatically: no review was coming · u undoes it".into(),
                 (false, _) => "kept · u undoes it".into(),
             });
+        } else if t.review == "undone" {
+            lines.push("undone · y redoes it".into());
         }
         if let Some(a) = &t.after {
             lines.push(format!(
@@ -3448,6 +3468,24 @@ impl Ui {
         }
     }
 
+    /// y, u and U: keep or undo the selected turn, or redo it if it was undone.
+    async fn review_key(&mut self, key: u8) -> Result<()> {
+        let review = self
+            .review
+            .as_ref()
+            .and_then(|r| r.items.get(r.sel))
+            .map(|t| t.review.clone());
+        match (key, review.as_deref()) {
+            (b'y', Some("kept")) => self.flash("already kept · u undoes it"),
+            (b'u', Some("undone")) => self.flash("already undone · y redoes it"),
+            (b'y', Some("undone")) => self.review_action("redo", false).await?,
+            (b'U', Some("undone")) => self.review_action("redo", true).await?,
+            (b'y', _) => self.review_action("keep", false).await?,
+            _ => self.review_action("undo", key == b'U').await?,
+        }
+        Ok(())
+    }
+
     async fn review_action(&mut self, action: &str, force: bool) -> Result<()> {
         let Some(t) = self
             .review
@@ -3455,6 +3493,10 @@ impl Ui {
             .and_then(|r| r.items.get(r.sel).cloned())
         else {
             return Ok(());
+        };
+        let (did, does) = match action {
+            "redo" => ("redid", "redoes"),
+            _ => ("undid", "undoes"),
         };
         let res = self
             .call(
@@ -3474,36 +3516,40 @@ impl Ui {
                 self.flash(match action {
                     "keep" => format!("kept {} turn {}", t.name, t.turn),
                     _ if !left.is_empty() => format!(
-                        "undid {} turn {} · left another agent's {} · backup {backup}",
+                        "{did} {} turn {} · left another agent's {} · backup {backup}",
                         t.name,
                         t.turn,
                         left.join(", ")
                     ),
-                    _ => format!("undid {} turn {} · backup {backup}", t.name, t.turn),
+                    _ => format!("{did} {} turn {} · backup {backup}", t.name, t.turn),
                 });
-                if let Some(r) = self.review.as_mut() {
-                    r.items
-                        .retain(|x| !(x.terminal == t.terminal && x.turn == t.turn));
-                    r.sel = r.sel.min(r.items.len().saturating_sub(1));
-                    r.shown = None;
+                // On to the next one that waits. With none left, or among those done with,
+                // it stays on this one, a key from taking it back.
+                if let Some(r) = self.review.as_mut()
+                    && waits(&t)
+                    && let Some(next) = (r.sel + 1..r.items.len())
+                        .chain(0..r.sel)
+                        .find(|i| waits(&r.items[*i]))
+                {
+                    r.sel = next;
                 }
-                self.load_diff().await?;
+                self.refresh_review().await?;
             }
             Ok(v) if !strings(&v["busy"]).is_empty() => {
                 self.flash(format!(
-                    "{} working in this checkout: wait for its turn to end · U undoes anyway (its turn would count the undo as its own change)",
+                    "{} working in this checkout: wait for its turn to end · U {does} it anyway (its turn would count that as its own change)",
                     strings(&v["busy"]).join(", ")
                 ));
             }
             Ok(v) if !strings(&v["shared"]).is_empty() => {
                 self.flash(format!(
-                    "another agent wrote these too: {} · U undoes anyway (what it wrote goes to a backup)",
+                    "another agent wrote these too: {} · U {does} it anyway (what it wrote goes to a backup)",
                     strings(&v["shared"]).join(", ")
                 ));
             }
             Ok(v) => {
                 self.flash(format!(
-                    "edited since the turn: {} · U undoes anyway (your edits go to a backup)",
+                    "edited since the turn: {} · U {does} it anyway (your edits go to a backup)",
                     strings(&v["conflicts"]).join(", ")
                 ));
             }
@@ -3667,21 +3713,9 @@ impl Ui {
                 b"k" | b"\x1b[A" => self.move_review(-1).await?,
                 b"J" | b" " | b"\x1b[6~" => self.scroll_review(page),
                 b"K" | b"b" | b"\x1b[5~" => self.scroll_review(-page),
-                b"y" => {
-                    let kept = self
-                        .review
-                        .as_ref()
-                        .and_then(|r| r.items.get(r.sel))
-                        .is_some_and(|t| t.review == "kept");
-                    match kept {
-                        true => self.flash("already kept · u undoes it"),
-                        false => self.review_action("keep", false).await?,
-                    }
-                }
+                [k @ (b'y' | b'u' | b'U')] => self.review_key(*k).await?,
                 b"Y" => self.keep_fine().await?,
                 b"R" => self.rewind().await?,
-                b"u" => self.review_action("undo", false).await?,
-                b"U" => self.review_action("undo", true).await?,
                 b"r" => self.refresh_review().await?,
                 b"a" => self.ask_review().await,
                 b"o" | b"\r" => {
@@ -3698,7 +3732,7 @@ impl Ui {
                         return Ok(Flow::Continue);
                     }
                 }
-                _ => self.flash("review: y keep · u undo · R rewind · Y keep all ✓ · U undo anyway · a ask for a review · j/k move · J/K scroll · o open · q back"),
+                _ => self.flash("review: y keep or redo · u undo · R rewind · Y keep all ✓ · U undo anyway · a ask for a review · j/k move · J/K scroll · o open · q back"),
             }
         }
         Ok(Flow::Continue)
@@ -3719,8 +3753,9 @@ impl Ui {
             },
             head,
         );
-        let kept = r.items.iter().filter(|t| t.review == "kept").count();
-        let n = r.items.len() - kept;
+        let count = |review: &str| r.items.iter().filter(|t| t.review == review).count();
+        let (kept, undone) = (count("kept"), count("undone"));
+        let n = r.items.len() - kept - undone;
         // Who reviews them, when agents were marked as reviewers (one per project), and
         // whether they can: one that isn't running takes nothing.
         let marked: Vec<String> = self
@@ -3742,14 +3777,16 @@ impl Ui {
             1 => "1 turn waiting".to_string(),
             n => format!("{n} turns waiting"),
         };
-        let kept = match kept {
-            0 => String::new(),
-            k => format!(" · {k} kept lately"),
+        let lately = match (kept, undone) {
+            (0, 0) => String::new(),
+            (k, 0) => format!(" · {k} kept lately"),
+            (0, u) => format!(" · {u} undone lately"),
+            (k, u) => format!(" · {k} kept and {u} undone lately"),
         };
-        let title = format!(" Review · {waiting}{kept}{by}");
+        let title = format!(" Review · {waiting}{lately}{by}");
         buf.set_stringn(0, 0, &title, w as usize, head.add_modifier(Modifier::BOLD));
         if r.items.is_empty() {
-            let msg = "Nothing waiting, and nothing kept lately. Finished agent turns that change files show up here, and u undoes one. q goes back.";
+            let msg = "Nothing waiting, and nothing kept or undone lately. Finished agent turns that change files show up here, and u undoes one. q goes back.";
             buf.set_stringn(2, 2, msg, w.saturating_sub(2) as usize, dim);
             return;
         }
@@ -3828,9 +3865,9 @@ impl Ui {
             let warn = if t.overlaps.is_empty() { "" } else { "⚠ " };
             // The latest review's verdict leads, in its colour.
             let mut x = 2;
-            // Kept, it says so first; behind a turn with ⚑ or ✗, it says which.
-            let lead = if t.review == "kept" {
-                Some(("kept ·".to_string(), Color::DarkGray))
+            // Kept or undone, it says so first; behind a turn with ⚑ or ✗, it says which.
+            let lead = if !waits(t) {
+                Some((format!("{} ·", t.review), Color::DarkGray))
             } else {
                 t.after.as_ref().map(|a| {
                     let mark = crate::proto::verdict_mark(a.verdict.as_deref());
@@ -4122,7 +4159,7 @@ impl Ui {
                 return;
             }
             _ if self.review.is_some() => {
-                "y keep · u undo · R rewind · Y keep all ✓ · U undo anyway · a ask for a review · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
+                "y keep or redo · u undo · R rewind · Y keep all ✓ · U undo anyway · a ask for a review · j/k move · J/K scroll · o open terminal · r refresh · q back".to_string()
             }
             _ if self.board.is_some() => BOARD_KEYS.to_string(),
             _ if self.reading().is_some() => {

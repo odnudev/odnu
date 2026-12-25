@@ -2853,23 +2853,47 @@ fn the_review_queue_in_the_tui_keeps_and_undoes_turns() {
         let text = s.ok(&["read", &tui]);
         (!text.contains("Review · 1 turn waiting")).then_some(text)
     });
+    let notes = || std::fs::read_to_string(repo.join("NOTES.fake.md")).unwrap();
+    let reviews = || -> Vec<String> {
+        serde_json::from_str::<Vec<Value>>(&inner(&["turns", "--json", &a]))
+            .unwrap()
+            .iter()
+            .map(|t| t["review"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let shows = |what: &str, lines: &[&str]| {
+        s.eventually(what, Duration::from_secs(5), || {
+            let text = s.ok(&["read", &tui]);
+            (!lines.iter().all(|l| text.contains(l))).then_some(text)
+        });
+    };
     s.ok(&["send", &tui, "--no-enter", "u"]); // undo turn 2
-    // Nothing waits now; the kept turn stays listed below, a key from undo.
-    s.eventually("nothing waiting", Duration::from_secs(5), || {
-        let text = s.ok(&["read", &tui]);
-        (!(text.contains("Review · nothing waiting · 1 kept lately") && text.contains("kept · ")))
-            .then_some(text)
-    });
-    assert_eq!(
-        std::fs::read_to_string(repo.join("NOTES.fake.md")).unwrap(),
-        "- one\n"
+    // Nothing waits now; both stay listed, and the queue stays on the undone one, a key
+    // from having it back.
+    shows(
+        "nothing waiting",
+        &[
+            "Review · nothing waiting · 1 kept and 1 undone lately",
+            "undone · 2 files",
+            "kept · ✗ 2 files",
+            "undone · y redoes it",
+        ],
     );
-    let reviews: Vec<String> = serde_json::from_str::<Vec<Value>>(&inner(&["turns", "--json", &a]))
-        .unwrap()
-        .iter()
-        .map(|t| t["review"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(reviews, vec!["kept", "undone"]);
+    assert_eq!(notes(), "- one\n");
+    assert_eq!(reviews(), ["kept", "undone"]);
+    // Undone by mistake: u says what does it, and y puts it back.
+    s.ok(&["send", &tui, "--no-enter", "u"]);
+    shows("what redoes it", &["already undone · y redoes it"]);
+    s.ok(&["send", &tui, "--no-enter", "y"]);
+    shows(
+        "both kept",
+        &[
+            "Review · nothing waiting · 2 kept lately",
+            "redid alpha turn 2",
+        ],
+    );
+    assert_eq!(notes(), "- one\n- two\n");
+    assert_eq!(reviews(), ["kept", "kept"]);
     let _ = s.cli(&["--session", "inner", "server", "stop", "--kill"]);
 }
 
