@@ -14,8 +14,9 @@
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which the Herdr TUI goes by on Linux. Windows is not
   supported natively; the Docker image runs it there. What `odnu server autostart` sets up is
-  tested without a real systemd, launchd or Windows: none of it has yet started a
-  server at a real login. Clicking a notification shows its terminal on WSL only,
+  tested without a real systemd or launchd. On WSL its Windows task has started a server
+  on a real Windows 11, run by hand on Dec 20, 2026; none of it has yet been seen to
+  start one at a login. Clicking a notification shows its terminal on WSL only,
   tried on a real Windows 11 with Windows Terminal 1.25 on Dec 25, 2026.
 - **Herdr:** Claude Code has been tried with the Herdr TUI 0.9.5 only, in Docker, and
   the stand-in with 0.9.5 and the TUI's Dec 5, 2026 preview; all on Linux, with the TUI
@@ -31,10 +32,13 @@
   and Windows' notifications from WSL on a real Windows machine; osascript only with
   a stand-in so far. A machine added to the config is followed for notifications
   once the server restarts.
-- **Reviews:** the review command and the reviewer agent are tested with stand-ins,
-  not yet with Claude Code itself (`claude -p` as the command, an interactive
-  Claude Code as the reviewer). A review the review command hasn't finished when the
-  server stops is lost: ask again with `odnu ask`.
+- **The phone's page:** in use on an Android phone, in Chrome, from WSL through Windows'
+  Tailscale (Dec 25, 2026). For an iPhone, tried only in WebKit, Safari's engine, at a
+  phone's size. It sends no notifications of its own.
+- **Reviews:** Claude Code has reviewed another's turns by itself in a real project, as
+  the reviewer agent (Dec 16, 2026). The review command is tested with stand-ins, not
+  yet with Claude Code itself (`claude -p`). A review it hasn't finished when the server
+  stops is lost: ask again with `odnu ask`.
 - **Docker Sandboxes:** tried with `sbx` 0.57.0 and Claude Code on WSL only, by hand
   and with `odnu run --sandbox`: status, turns, undo and what each turn ran work.
   What each turn ran comes through for Claude Code only. Termaxa watches there from

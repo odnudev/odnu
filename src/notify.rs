@@ -744,6 +744,20 @@ impl Notifier {
         let _ = self.tx.send(n);
     }
 
+    /// A phone was let in (`odnu phone`): worth seeing here when it wasn't you.
+    pub fn phone_paired(&self, name: &str) {
+        let _ = self.tx.send(Note {
+            title: format!("{name} can use Odnu now"),
+            body: "Not you? Put it out: odnu phone unpair --all".into(),
+            reason: "phone".into(),
+            kind: None,
+            id: String::new(),
+            name: name.into(),
+            machine: None,
+            link: None,
+        });
+    }
+
     fn machine_is(&self, name: &str, state: &str) {
         if let Ok(mut m) = self.machines.lock() {
             m.insert(name.to_string(), state.to_string());

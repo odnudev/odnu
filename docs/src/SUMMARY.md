@@ -17,6 +17,7 @@
   - [An agent skill](agent-skill.md)
   - [Building on the API](api.md)
 - [Notifications](notifications.md)
+- [On your phone](phone.md)
 - [Services](services.md)
 - [Other machines](other-machines.md)
 

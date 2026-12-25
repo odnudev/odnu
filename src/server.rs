@@ -9,6 +9,7 @@ use crate::click;
 use crate::hold;
 use crate::ledger;
 use crate::paths;
+use crate::phone::Phone;
 use crate::proto::{
     self, Attention, Event, NoteInfo, NoticeInfo, ProjectInfo, RanInfo, RecordInfo, Request,
     SharedFile, TermaxaInfo, TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code,
@@ -18,8 +19,9 @@ use crate::review::Keep;
 use crate::sandbox;
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
-use crate::term::{Effect, Emulator};
+use crate::term::{Effect, Emulator, mouse_bytes};
 use crate::termaxa;
+use crate::visible;
 use crate::worktree;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
@@ -30,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -712,6 +714,16 @@ fn clean_input(s: &str) -> String {
     sent.rsplit(SENT).next().unwrap_or(sent).trim().to_string()
 }
 
+/// A terminal's size while a client has it on loan (`lend_to`): a phone does, for as
+/// long as it shows the terminal.
+struct Lent {
+    /// The connection it is lent to ([`Conn::id`]), and that client's name.
+    conn: u64,
+    to: String,
+    /// The size the terminal goes back to.
+    back: (u16, u16),
+}
+
 struct Term {
     id: u64,
     name: String,
@@ -730,6 +742,8 @@ struct Term {
     stop_requested: bool,
     generation: u64,
     emu: Emulator,
+    /// Set while its size is on loan.
+    lent: Option<Lent>,
     status: Table,
     /// status.report records, keyed by (source, record id).
     external: BTreeMap<(String, String), Ext>,
@@ -855,6 +869,7 @@ impl Term {
             stop_requested: false,
             generation: 0,
             emu: Emulator::new(rows, cols),
+            lent: None,
             status: Table::default(),
             external: BTreeMap::new(),
             last_output_ms: 0,
@@ -921,6 +936,14 @@ impl Term {
             (Life::Running { pid }, None) if *pid > 0 => Some(*pid as i32),
             _ => None,
         }
+    }
+
+    /// Whether an agent runs in it now: as its own program, or typed into its shell.
+    fn runs_agent(&self) -> bool {
+        let front = self
+            .front()
+            .and_then(|pid| crate::agentlog::proc_argv(pid as u32));
+        is_agent(&self.spec.argv) || front.is_some_and(|argv| is_agent(&argv))
     }
 
     /// The folder its turns are taken in: the one the program in front works in, as its
@@ -1142,6 +1165,7 @@ impl Term {
             restart_at_ms,
             rows,
             cols,
+            lent_to: self.lent.as_ref().map(|l| l.to.clone()),
             title: self.title.clone(),
             reported: self.status.reported,
             records: self.records(),
@@ -1254,6 +1278,13 @@ impl Term {
         let data: Arc<[u8]> = self.emu.snapshot().into();
         let _ = self.output.send(Out::Snapshot { rows, cols, data });
     }
+
+    /// A size on loan goes back: the terminal has the one from before again.
+    fn give_back(&mut self) {
+        if let Some(Lent { back, .. }) = self.lent.take() {
+            self.resize(back.0, back.1);
+        }
+    }
 }
 
 pub struct Core {
@@ -1281,6 +1312,8 @@ pub struct Core {
     bye: tokio::sync::watch::Sender<Option<Value>>,
     /// The windows clicked notifications open in.
     windows: click::Windows,
+    /// The page for your phone.
+    phone: Arc<Phone>,
     /// Holder links being read. A stop that ends every terminal waits for each holder
     /// to hear its program's end is recorded, so none waits for a server after.
     links: Arc<std::sync::atomic::AtomicUsize>,
@@ -1453,6 +1486,43 @@ impl Core {
                 })
                 .collect(),
             again,
+        }
+    }
+
+    /// The size a client asks for a terminal to have: for good, or on loan (`lend_to`)
+    /// until its connection `conn` ends or gives it back. Any other client that gives
+    /// the terminal a size meanwhile ends the loan, and that size stays.
+    fn size_for(&mut self, id: u64, conn: u64, (rows, cols): (u16, u16), lend_to: Option<&str>) {
+        let t = self.terms.get_mut(&id).unwrap();
+        let running = matches!(t.life, Life::Running { .. });
+        // A wrapped terminal is as big as the terminal its program runs in. What a
+        // program that ended left on the alternate screen can't be drawn again: a loan
+        // would cut it off for good.
+        if t.wrapped || lend_to.is_some() && !running && t.emu.screen().alternate_screen() {
+            return;
+        }
+        let back = t.lent.take().map_or(t.emu.size(), |l| l.back);
+        t.lent = lend_to.map(|to| Lent {
+            conn,
+            to: proto::first_line(&visible::printed(to.as_bytes()), 40),
+            back,
+        });
+        t.resize(rows, cols);
+        self.emit(id, "updated", vec!["size"]);
+    }
+
+    /// What was lent to the connection `conn` goes back: every terminal's size, or one's.
+    fn give_back(&mut self, conn: u64, only: Option<u64>) {
+        let lent = |t: &&mut Term| {
+            only.is_none_or(|id| t.id == id) && t.lent.as_ref().is_some_and(|l| l.conn == conn)
+        };
+        let mut back = Vec::new();
+        for t in self.terms.values_mut().filter(lent) {
+            t.give_back();
+            back.push(t.id);
+        }
+        for id in back {
+            self.emit(id, "updated", vec!["size"]);
         }
     }
 
@@ -2183,6 +2253,8 @@ fn kill_term(core: &mut Core, id: u64) {
 // ---------------------------------------------------------------------------
 
 struct Conn {
+    /// Its number, for what lasts only as long as it does ([`Lent`]).
+    id: u64,
     out: mpsc::Sender<String>,
     attached: HashMap<u64, tokio::task::JoinHandle<()>>,
     subscription: Option<tokio::task::JoinHandle<()>>,
@@ -2258,7 +2330,22 @@ struct SizeParams {
     id: String,
     rows: Option<u16>,
     cols: Option<u16>,
+    /// Lend it to the client of this name, for as long as its connection lasts.
+    lend_to: Option<String>,
 }
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ScrollParams {
+    id: String,
+    /// Notches of the wheel: up is less than 0.
+    by: i32,
+    row: Option<u16>,
+    col: Option<u16>,
+}
+
+/// Notches one call may turn the wheel by.
+const NOTCHES_MAX: u32 = 200;
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
@@ -2309,8 +2396,10 @@ struct TurnsParams {
     id: Option<String>,
     turn: Option<u32>,
     unreviewed: bool,
-    /// With `unreviewed`: the latest kept turns too, as many as this.
+    /// With `unreviewed`: the latest kept turns too, as many as this, and the latest
+    /// undone ones.
     kept: usize,
+    undone: usize,
     /// turns.rewind: list what it would undo, and undo nothing.
     dry: bool,
     limit: Option<usize>,
@@ -2495,8 +2584,17 @@ async fn dispatch(
             let max = if q.lines == 0 { crate::term::SCROLLBACK } else { q.lines };
             let lines = t.emu.history(max);
             let (rows, cols) = t.emu.size();
-            Ok(json!({"id": t.label(), "rows": rows, "cols": cols, "lines": lines,
-                      "alternate_screen": t.emu.screen().alternate_screen()}))
+            let screen = t.emu.screen();
+            let running = matches!(t.life, Life::Running { .. });
+            let mouse = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+            let mut now = json!({"id": t.label(), "rows": rows, "cols": cols, "lines": lines,
+                                 "alternate_screen": screen.alternate_screen(),
+                                 "mouse": running && mouse});
+            if running && !screen.hide_cursor() {
+                let (r, c) = screen.cursor_position();
+                now["cursor"] = json!([r, c]);
+            }
+            Ok(now)
         }),
         "terminal.send" => send(shared, p).await,
         "terminal.keys" => params::<KeysParams>(p).and_then(|q| {
@@ -2519,14 +2617,38 @@ async fn dispatch(
         "terminal.resize" => params::<SizeParams>(p).and_then(|q| {
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
-            let (rows, cols) = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
-            // A wrapped terminal is as big as the terminal its program runs in.
-            if !core.terms[&id].wrapped {
-                core.terms.get_mut(&id).unwrap().resize(rows, cols);
-                core.emit(id, "updated", vec!["size"]);
+            if q.lend_to.is_some() && q.rows.is_none() && q.cols.is_none() {
+                core.give_back(conn.id, Some(id));
+            } else {
+                let size = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
+                core.size_for(id, conn.id, size, q.lend_to.as_deref());
             }
             let (rows, cols) = core.terms[&id].emu.size();
             Ok(json!({"rows": rows, "cols": cols}))
+        }),
+        "terminal.scroll" => params::<ScrollParams>(p).and_then(|q| {
+            let mut core = lock(shared);
+            let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            let t = &core.terms[&id];
+            let tx = t.input.clone().ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))?;
+            let ((rows, cols), screen) = (t.emu.size(), t.emu.screen());
+            // Over the middle, unless it says where. A report counts cells from 1.
+            let at = |n: Option<u16>, of: u16| n.unwrap_or(of / 2).min(of - 1) + 1;
+            let report = mouse_bytes(
+                if q.by < 0 { 64 } else { 65 },
+                false,
+                (at(q.col, cols), at(q.row, rows)),
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+            );
+            let Some(report) = report else {
+                return Ok(json!({"taken": false}));
+            };
+            let bytes = report.repeat(q.by.unsigned_abs().min(NOTCHES_MAX) as usize);
+            let _ = tx.send(bytes.clone());
+            let jobs = core.jobs.clone();
+            typed(core.terms.get_mut(&id).unwrap(), &jobs, id, &bytes, now_ms());
+            Ok(json!({"taken": true}))
         }),
         "terminal.snapshot" => params::<IdParams>(p).and_then(|q| {
             let core = lock(shared);
@@ -2545,12 +2667,12 @@ async fn dispatch(
                 match core.find(&q.id) {
                     None => Err(not_found(&q.id)),
                     Some(id) => {
+                        let t = &core.terms[&id];
                         if let (Some(r), Some(c)) = (q.rows, q.cols)
-                            && !core.terms[&id].wrapped
-                            && core.terms[&id].emu.size() != (r.max(2), c.max(2)) {
-                                core.terms.get_mut(&id).unwrap().resize(r, c);
-                                core.emit(id, "updated", vec!["size"]);
-                            }
+                            && (t.emu.size() != (r.max(2), c.max(2)) || t.lent.is_some() || q.lend_to.is_some())
+                        {
+                            core.size_for(id, conn.id, (r, c), q.lend_to.as_deref());
+                        }
                         let t = &core.terms[&id];
                         let (rows, cols) = t.emu.size();
                         Ok((id, t.label(), rows, cols, t.emu.snapshot(), t.output.subscribe()))
@@ -2699,25 +2821,31 @@ async fn dispatch(
                 None => None,
             };
             let mut out: Vec<TurnInfo> = Vec::new();
-            let mut kept: Vec<TurnInfo> = Vec::new();
+            let (mut kept, mut undone): (Vec<TurnInfo>, Vec<TurnInfo>) = Default::default();
             for t in core.terms.values().filter(|t| only.is_none_or(|o| o == t.id)) {
                 for turn in &t.turns {
                     if q.turn.is_some_and(|n| n != turn.n) {
                         continue;
                     }
                     if q.unreviewed && turn.review != Review::Unreviewed {
-                        if q.kept > 0 && turn.review == Review::Kept {
-                            kept.push(turn.info(&t.label(), &t.name));
+                        let info = || turn.info(&t.label(), &t.name);
+                        match turn.review {
+                            Review::Kept if q.kept > 0 => kept.push(info()),
+                            Review::Undone if q.undone > 0 => undone.push(info()),
+                            _ => {}
                         }
                         continue;
                     }
                     out.push(turn.info(&t.label(), &t.name));
                 }
             }
-            // The latest kept turns, so that undoing one stays as near as the queue.
-            kept.sort_by_key(|x| std::cmp::Reverse(x.ended_ms));
-            kept.truncate(q.kept);
-            out.extend(kept);
+            // The latest kept turns, so that undoing one stays as near as the queue, and
+            // the latest undone, so that redoing one does.
+            for (mut done, most) in [(kept, q.kept), (undone, q.undone)] {
+                done.sort_by_key(|x| std::cmp::Reverse(x.ended_ms));
+                done.truncate(most);
+                out.extend(done);
+            }
             let mut after = afters(&core);
             for x in &mut out {
                 x.after = after.remove(&(x.terminal.clone(), x.turn));
@@ -2940,6 +3068,24 @@ async fn dispatch(
                 click::Window::Opening => "opening",
                 click::Window::None => "none",
             }}))
+        }
+        method if method.starts_with("phone.") => {
+            let (phone, from_agent) = {
+                let core = lock(shared);
+                let from = p["parent"].as_str().and_then(|key| core.find(key));
+                let agent = from.is_some_and(|id| core.terms[&id].runs_agent());
+                (core.phone.clone(), agent)
+            };
+            match method {
+                // It would let a phone in without you: the code shows on its screen.
+                "phone.on" | "phone.pair" if from_agent => Err((
+                    code::PARAMS,
+                    "an agent runs in this terminal, and only you let a phone in: \
+                     run `odnu phone` in a shell of your own"
+                        .into(),
+                )),
+                _ => phone.call(method, p),
+            }
         }
         other => Err((code::NO_METHOD, format!("unknown method {other:?}"))),
     };
@@ -4202,7 +4348,9 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
             }
         }
     });
+    static CONNS: AtomicU64 = AtomicU64::new(0);
     let mut conn = Conn {
+        id: CONNS.fetch_add(1, Ordering::Relaxed),
         out: tx,
         attached: HashMap::new(),
         subscription: None,
@@ -4261,6 +4409,7 @@ async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) 
     if let Some(h) = conn.subscription.take() {
         h.abort();
     }
+    lock(&shared).give_back(conn.id, None);
     // Every other way to write here has to go too, for the writer to end.
     lock(&shared).windows.closed(&conn.out);
     // A wrapper that went away without reporting an exit took the program's terminal
@@ -7320,6 +7469,8 @@ async fn let_go(shared: &Shared) -> usize {
         if (t.holder.is_none() && !t.wrapped) || !matches!(t.life, Life::Running { .. }) {
             continue;
         }
+        // Whoever had its size on loan asks the next server for it again.
+        t.give_back();
         let kept = Kept {
             screen: t.emu.carry(),
             status: t.status.save(),
@@ -7731,6 +7882,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         layout_path: paths::state_dir().join(format!("{stem}.layout.json")),
         bye: tokio::sync::watch::channel(None).0,
         windows: click::Windows::default(),
+        phone: Phone::load(&socket, &stem, &paths::state_dir()),
         links: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_ms: now_ms(),
         instance: new_instance(),
@@ -7786,6 +7938,16 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         socket.display()
     );
     lock(&shared).start_notifying();
+    {
+        let (phone, told) = (lock(&shared).phone.clone(), Arc::downgrade(&shared));
+        phone.start(move |name| {
+            if let Some(shared) = told.upgrade()
+                && let Some(notifier) = &lock(&shared).notifier
+            {
+                notifier.phone_paired(name);
+            }
+        });
+    }
     start_services(&shared);
 
     // The inferred fallback: active → quiet after QUIET_AFTER_MS without output.

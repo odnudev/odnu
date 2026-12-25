@@ -4,7 +4,7 @@ use crate::client::Client;
 use crate::far::{self, FarEvent};
 use crate::machines;
 use crate::proto::{self, TerminalInfo};
-use crate::{Cli, Cmd, ServerCmd, paths, server, tui};
+use crate::{Cli, Cmd, PhoneCmd, ServerCmd, paths, server, tui};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -69,7 +69,7 @@ fn one_line(s: &str, max: usize) -> String {
 }
 
 /// How long ago, in words: "just now", "5m ago", "3h ago", "2d ago".
-fn ago(at_ms: u64, now_ms: u64) -> String {
+pub(crate) fn ago(at_ms: u64, now_ms: u64) -> String {
     let s = now_ms.saturating_sub(at_ms) / 1000;
     match s {
         0..60 => "just now".into(),
@@ -703,8 +703,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
             let client = open().await?;
             let params = match &id {
                 Some(id) => json!({"id": id}),
-                // The turns waiting, and the latest kept: undo stays a command away.
-                None => json!({"unreviewed": !all, "kept": proto::RECENT_KEPT}),
+                // The turns waiting, and the latest kept and undone: undo and redo stay a
+                // command away.
+                None => json!({"unreviewed": !all, "kept": proto::RECENT_KEPT,
+                               "undone": proto::RECENT_KEPT}),
             };
             // With --all here, every machine's turns in the config too, asked at once.
             let others = match all && id.is_none() && local {
@@ -781,7 +783,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 outln!(
                     "{}",
                     if id.is_none() && !all {
-                        "nothing waiting for review, and nothing kept yet"
+                        "nothing waiting for review, and nothing kept or undone yet"
                     } else {
                         "no turns yet"
                     }
@@ -1368,6 +1370,35 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 outln!("{m:<20} {s}");
             }
             Ok(0)
+        }
+        Cmd::Phone {
+            action,
+            url,
+            port,
+            yes,
+        } => {
+            if !local && action.is_none() {
+                bail!(
+                    "`odnu phone` sets up the machine it runs on: run it there, not with --via or --machine"
+                );
+            }
+            let client = open().await?;
+            use crate::phone::setup;
+            match action {
+                None => {
+                    let options = setup::Options {
+                        port,
+                        url,
+                        yes,
+                        parent: parent(),
+                    };
+                    setup::pair(&client, options).await
+                }
+                Some(PhoneCmd::Ls { json }) => setup::ls(&client, json).await,
+                Some(PhoneCmd::Unpair { phone, all }) => setup::unpair(&client, phone, all).await,
+                Some(PhoneCmd::Log { limit, json }) => setup::log(&client, limit, json).await,
+                Some(PhoneCmd::Off) => setup::off(&client).await,
+            }
         }
         Cmd::Server { action } => match action {
             ServerCmd::Run => {

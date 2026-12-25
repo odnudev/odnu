@@ -17,6 +17,8 @@ check and undo its turns or to run other agents, has a skill for that:
 - `src/proto.rs`: the wire types, and the lists of methods and features. The CLI
   (`src/cli.rs`) and the TUI (`src/tui.rs`) share the client in `src/client.rs`.
 - `tests/e2e.rs`: end-to-end tests against a real server. Unit tests sit in each module.
+- `src/phone.rs` and `src/phone/`: the page for a phone (`odnu phone`), a client of the
+  server like the others, and in `src/phone/page/` its files, which go into the program.
 - `examples/`: stand-in agents for tests and trials. `fake-claude.py` keeps a session
   log like Claude Code's.
 - `docs/src`: the docs at <https://odnu.dev/docs>. `docs/PROTOCOL.md`: the API.
@@ -32,6 +34,7 @@ check and undo its turns or to run other agents, has a skill for that:
   `python3` and `tmux`. Three act as another user, which needs root; without it they
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
+- `node --test tests/phone/lines.test.mjs` tests how the phone's page draws a terminal.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -133,7 +136,8 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
 | `src/click.rs` | Clicking a notification on WSL: what Windows is given to run, and the one window it shows in |
-| `src/client.rs` | Client used by the CLI and the TUI |
+| `src/phone.rs`, `src/phone/` | The page for a phone: who gets in (`phone.rs`), requests (`http.rs`), which lines of a screen changed (`screen.rs`), and `odnu phone` with Tailscale and the code to scan (`setup.rs`). In `page/`, what the phone runs: nothing a terminal, a file or an agent says goes on it but as text, and a test reads it for that |
+| `src/client.rs` | Client used by the CLI, the TUI and the phone's page |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |
 | `src/worktree.rs` | A git worktree of its own for an agent: made beside the repository or found again, merged back as one commit, removed once merged |

@@ -52,6 +52,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **すべてのエージェントに 1 つのレビューキュー。** Claude Code、Codex、Gemini CLI の各ターンを、プロンプト、diff、実行内容、あなたの判定とともに表示します。
 - **動き続けるエージェント。** ウィンドウを閉じても、Odnu 自体が再起動、アップグレード、クラッシュしても止まりません。
 - **状態はエージェント自身から。** Claude Code と Codex は OSC 7501 で状態を報告し、報告しないエージェントの状態は Odnu が推定します。どれがあなたを待っているかがわかります。
+- **スマートフォンでも。** `odnu phone` は、あなたを待っているもの、すべてのターミナル、各ターンを残すか元に戻すかのボタンを、自分だけのプライベートネットワーク経由でスマートフォンに表示します。[使い方](https://odnu.dev/docs/phone.html)。
 - **tmux や Herdr を使っているなら、そのままで。** どのペインでも `odnu wrap -- claude` でそのエージェントのターンを記録でき、画面はそのままです。[使い方](https://odnu.dev/docs/wrap.html)。
 - **必要ならサンドボックスで。** `odnu run --sandbox -- claude` は、エージェントを [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) で動かし、ターンも記録します。
 - **リポジトリには手を触れません。** スナップショットは Odnu 専用の 1 つの ref の下にある git tree です。ブランチ、インデックス、HEAD、`git status` は元のままです。

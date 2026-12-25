@@ -16,7 +16,7 @@ const MIN_COL: u16 = 22;
 const CARD_H: u16 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Group {
+pub(crate) enum Group {
     NeedsYou,
     Working,
     ToReview,
@@ -31,6 +31,16 @@ pub(super) const GROUPS: [Group; 4] = [
 ];
 
 impl Group {
+    /// Its name for a client that draws a board of its own (the phone's page).
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Group::NeedsYou => "needs",
+            Group::Working => "working",
+            Group::ToReview => "review",
+            Group::Idle => "idle",
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Group::NeedsYou => "NEEDS YOU",
@@ -52,7 +62,7 @@ impl Group {
 
 /// Its program works in turns: it reports its status, its turns are inferred, it runs
 /// through `odnu wrap`, or it has had a turn.
-fn is_agent(t: &TerminalInfo) -> bool {
+pub(crate) fn is_agent(t: &TerminalInfo) -> bool {
     t.reported || t.infer_turns || t.wrapped || t.brief.is_some()
 }
 
@@ -68,7 +78,7 @@ fn need(t: &TerminalInfo) -> u8 {
     }
 }
 
-pub(super) fn group(t: &TerminalInfo) -> Group {
+pub(crate) fn group(t: &TerminalInfo) -> Group {
     if need(t) > 0 || t.summary == "blocked" {
         return Group::NeedsYou;
     }
@@ -186,7 +196,7 @@ fn ended(t: &TerminalInfo) -> String {
 }
 
 /// What a card says about a terminal, and since when (ms, the server's clock).
-pub(super) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
+pub(crate) fn words(t: &TerminalInfo) -> (String, Option<u64>) {
     let (text, since) = plain_words(t);
     match t.reviewer {
         true => (format!("reviewer · {text}"), since),

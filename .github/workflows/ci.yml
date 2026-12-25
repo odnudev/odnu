@@ -65,6 +65,16 @@ jobs:
           ODNU_INSTALL_DIR="$RUNNER_TEMP/latest" sh < install.sh
           "$RUNNER_TEMP/latest/odnu" --version
 
+  # How the page for a phone draws a terminal: its scripts run in a browser, and here in
+  # the Node the runner has.
+  page:
+    name: the phone's page
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: node --test tests/phone/lines.test.mjs
+
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
   site:

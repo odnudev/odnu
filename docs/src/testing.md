@@ -256,7 +256,12 @@ publishes. What they check:
 - **One terminal on two screens:** a shell in a TUI's pane of 22x69, made 30 columns
   wide by another connection (as a phone's would), prints a line of 60 characters in
   two rows of 30. A key typed in the TUI takes the shell back to 22x69, and the line
-  is one row, in the TUI too. Unit tests cover laying text out again at a new width:
+  is one row, in the TUI too. A size on loan, as a phone has one: the pane says who has
+  it, a click or the wheel over the pane takes it back, and once the client goes, so
+  does the size, unless another client gave the terminal one meanwhile. Two that borrow
+  it one after the other leave the size from before the first, the next server has it at
+  that size too, and what a program that ended left on the alternate screen isn't cut
+  off for one. Unit tests cover laying text out again at a new width:
   a line the program wrote runs on to as many rows as it needs and back, one it ended
   stays apart (even one as wide as the screen), colours and wide characters go with
   their text, the scrollback is laid out too, a screen full to its bottom row keeps
@@ -293,6 +298,37 @@ publishes. What they check:
   with no sidebar, "line 40" starting its row and the footer saying "copy view · q
   back"; the TUI hands the mouse back (`?1000l`), `g` shows line 1 at the top, and `q`
   brings the sidebar back and takes the mouse again (`?1000h`).
+  `terminal.history` says where the cursor is, but not while the program hides it, nor
+  once it has ended.
+- **The phone's page:** a stand-in browser, over a real connection. Pairing: a code, in
+  any case and with its dash, pairs one phone and is spent; a wrong one is refused, the
+  fifth ends the right one too, a new code ends the one before, and one past its ten
+  minutes pairs nobody. A phone that is in already gets a new key and stays the phone it
+  was; its old key, and what that opened, are out. What Odnu keeps hasn't the phone's
+  key in it, and is its owner's alone. Half a key opens nothing, nor do halves of two
+  phones' keys, nor the key of a phone unseen for ninety days. Who may ask: only the
+  page at its own address, so not without its `Origin`, from another site or another
+  port, under another `Host`, nor over Tailscale's Funnel, which doesn't get the page
+  either. An unpaired phone's streams end and its next call is refused, on the
+  computer's word or another phone's. The page is there again with the next server, or
+  stays off. A phone starts a program and types into it, and what it sees is what the
+  terminal shows, from the changed lines alone; the record has how much was typed, not
+  what. A terminal has the phone's size from the first lines the phone is sent until it
+  is left or put away there, and the wheel turned on the phone reaches a program that
+  asked for the mouse, at its cell, and no other. It can't call what the page doesn't
+  use, and an agent's terminal can't pair one.
+  `odnu phone` with a stand-in Tailscale: what it runs, that it asks first, the code,
+  the wait and its ends; that it leaves nothing on when Tailscale isn't signed in, needs
+  something first, or isn't told yes; and that it shows no code when what answers at the
+  address can't get to Odnu. Unit tests cover reading requests (any that reads two ways
+  is refused), the address `--url` takes, a port of Tailscale's that is free, taken,
+  ours or open to the internet, the QR code's shape, and which lines of a screen
+  changed, over 3,000 random changes. Others read the page's own source: it calls only
+  what a phone may, puts nothing on the page as HTML, and every file it names is served.
+  How it draws a terminal's line has tests of its own, in Node
+  (`tests/phone/lines.test.mjs`). Clicking and scrolling through the page is by hand, in
+  Chrome and in WebKit, Safari's engine, at a phone's size, as is `odnu phone` with a
+  real Tailscale: two of them on one machine, with Tailscale's own test control server.
 - **Notes:** a note from you and one from an agent in another terminal, its colours
   taken out and its terminal named; the latest in `odnu turns`, every one in full in
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,

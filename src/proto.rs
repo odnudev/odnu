@@ -43,6 +43,8 @@ pub const FEATURES: &[&str] = &[
     "sandbox",
     "sandbox.termaxa",
     "ui.show",
+    "phone",
+    "resize.lend",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -95,8 +97,12 @@ pub const METHODS: &[(&str, &str)] = &[
         "Press named keys: enter, esc, tab, up, down, left, right, ctrl-c, ...",
     ),
     (
+        "terminal.scroll",
+        "Turn the mouse wheel over a program that asked for the mouse (by: notches, up is negative).",
+    ),
+    (
         "terminal.resize",
-        "Resize the terminal; attached viewers get a fresh snapshot.",
+        "Resize the terminal, or have it at a size while connected (lend_to); attached viewers get a fresh snapshot.",
     ),
     (
         "terminal.attach",
@@ -210,6 +216,24 @@ pub const METHODS: &[(&str, &str)] = &[
         "turns.reviewer",
         "Mark a terminal as the reviewer, or none, and see its queue: the agent there gets a review task for every other agent's turn that changed files, and answers with notes.",
     ),
+    (
+        "phone.status",
+        "The page for your phone: whether it's on, its address, and the paired phones.",
+    ),
+    (
+        "phone.on",
+        "Serve the page on this machine only (port), for the private network that carries it to a phone (url: its address there).",
+    ),
+    ("phone.off", "Stop serving it; the phones stay paired."),
+    (
+        "phone.pair",
+        "A code that pairs one phone, good for ten minutes.",
+    ),
+    (
+        "phone.unpair",
+        "Unpair a phone, at once (id: its id or name; all: every one).",
+    ),
+    ("phone.log", "What phones did, latest last (limit)."),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -364,6 +388,10 @@ pub struct TerminalInfo {
     pub rows: u16,
     #[serde(default)]
     pub cols: u16,
+    /// The client that has it at this size for as long as it shows it, by name: a
+    /// paired phone. Then it goes back to the size it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent_to: Option<String>,
     #[serde(default)]
     pub title: String,
     /// The program ever sent an OSC 7501 report.
@@ -630,8 +658,8 @@ pub struct TurnRef {
     pub verdict: Option<String>,
 }
 
-/// How many of the latest kept turns the review queue lists below the waiting ones,
-/// so that undoing one stays a key away.
+/// How many of the latest kept turns, and of the latest undone, the review queue lists
+/// below the waiting ones, so that undoing or redoing one stays a key away.
 pub const RECENT_KEPT: usize = 20;
 
 /// A note on a turn: what a review found, by whoever wrote it.
