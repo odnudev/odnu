@@ -13,8 +13,9 @@ That starts Claude Code in an Odnu terminal named `reviewer`, in a worktree of i
 beside the repository, made to read and to run the project's own checks only (below),
 and marks it as the project's reviewer. Claude Code asks a question or two the first
 time: answer them in its terminal, and from then on it takes turns. Run again, it says
-which one reviews the project already. A program after `--` runs instead of Claude
-Code (`odnu reviewer --start -- codex ...`). By hand, the same is:
+which one reviews the project already, and starts it again if it had stopped. A program
+after `--` runs instead of Claude Code (`odnu reviewer --start -- codex ...`). By hand,
+the same is:
 
 ```sh
 odnu run --bg --name reviewer --cwd ~/code/app --worktree -- claude \

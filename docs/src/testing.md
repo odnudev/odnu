@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 260 unit tests and 125 end-to-end tests against a real server process.
+`cargo test` runs 285 unit tests and 145 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -365,9 +365,9 @@ publishes. What they check:
   project takes its place while the other's stays, `--off` with an id lets one go,
   and asking about a turn in a project with none says how to get one.
   `odnu reviewer --start`, from a folder of a repository, starts one in a worktree
-  named `reviewer` and marks it, says so again when run twice, reviews the next turn
-  with a task that names what its `--allowedTools` let it run, and refuses outside
-  any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
+  named `reviewer` and marks it, says so again when run twice, starts it again when it
+  had stopped, reviews the next turn with a task that names what its `--allowedTools`
+  let it run, and refuses outside any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
   make projects (a build among them, with any arguments), Claude Code's flags,
   reading those rules back from a reviewer's command line, and the task's words for
   them. Each task names the

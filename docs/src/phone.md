@@ -56,7 +56,8 @@ keeps it there with no window open.
 - **Turns** has the review queue: each turn that waits for you, with what a review said
   of it, then the ones undone and kept lately. Undo, Redo and Keep are there, and a
   turn's own page shows what it changed, line by line, and what it ran. An undo that
-  would go over later changes says so, and asks first.
+  would go over later changes says so, and asks first. When a project's
+  [reviewer](reviewer-agent.md) has stopped, it says so there, and starts it again.
 - **New** starts an agent, or a shell, in a project that has something running or a
   folder you write, in a [worktree](worktrees.md) of its own if you like.
 
