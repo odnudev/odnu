@@ -3916,6 +3916,19 @@ fn reviewer_start_starts_one_for_the_project_here_in_a_worktree() {
         ),
         "{task}"
     );
+    // Stopped, it is the one that starts again.
+    s.ok(&["kill", &id]);
+    s.eventually("its end", Duration::from_secs(10), || {
+        (s.get(&id)["life"] != "exited").then(|| s.get(&id).to_string())
+    });
+    let out = start(&repo);
+    assert_eq!(first_field(&String::from_utf8_lossy(&out.stdout)), id);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("started again, and reviews app."),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(s.get(&id)["life"], "running");
     // Outside every repository there is nothing to start.
     let out = start(&s.dir);
     assert!(!out.status.success());

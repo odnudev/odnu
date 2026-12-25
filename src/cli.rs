@@ -1924,17 +1924,19 @@ async fn start_reviewer(client: &Client, local: bool, argv: Vec<String>) -> Resu
             .find(|rv| rv["project"]["root"].as_str() == Some(&root.display().to_string()))
     });
     if let Some(rv) = mine {
-        outln!(
-            "{}\t{}",
-            rv["id"].as_str().unwrap_or(""),
-            rv["name"].as_str().unwrap_or("")
-        );
-        eprintln!(
-            "{} {} reviews {} already",
-            rv["name"].as_str().unwrap_or(""),
-            rv["id"].as_str().unwrap_or(""),
-            rv["project"]["name"].as_str().unwrap_or("")
-        );
+        let said = |v: &Value| v.as_str().unwrap_or("").to_string();
+        let (id, name) = (said(&rv["id"]), said(&rv["name"]));
+        let project = said(&rv["project"]["name"]);
+        let stopped = rv["running"] == false;
+        if stopped {
+            client.call("terminal.restart", json!({"id": id})).await?;
+        }
+        outln!("{id}\t{name}");
+        if stopped {
+            eprintln!("{name} {id} had stopped. It is started again, and reviews {project}.");
+        } else {
+            eprintln!("{name} {id} reviews {project} already");
+        }
         return Ok(0);
     }
     let claude = argv.is_empty();

@@ -243,6 +243,8 @@ code { font-family: var(--mono); font-size: 0.86em; color: var(--bright); }
 .verdict[data-is="look"] b { color: var(--amber); }
 .verdict[data-is="problem"] b { color: var(--red); }
 .turn .verdict { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.off { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 20px; padding: 12px 14px; border: 1px solid var(--rule-2); border-radius: 9px; font-size: 15px; }
+.off .act { flex: none; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
 .part { margin-top: 32px; }
 .part > h2 { padding-bottom: 8px; border-bottom: 1px solid var(--rule-2); }

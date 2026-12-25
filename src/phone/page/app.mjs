@@ -1041,10 +1041,15 @@ function queue(id) {
       return;
     }
     document.title = "Turns · Odnu";
+    // Turns go on without a review while the reviewer isn't running.
+    const off = [...at.terms.values()].filter((x) => x.reviewer && !["running", "restarting"].includes(x.life));
     const title = turns === null ? "Turns" : waiting.length > 0 ? `${some(waiting.length, "turn waits", "turns wait")} for you` : "No turn waits for you";
     el.replaceChildren(...[
       away(),
       h("h1", null, title),
+      ...off.map((x) => h("div.off", null,
+        h("p", null, `${x.name === "reviewer" ? "The reviewer" : `${x.name}, the reviewer,`} isn't running, so nothing in ${project(x)} is reviewed.`),
+        h("button.act.small", { onclick: () => attempt(() => call("terminal.restart", { id: x.id })) }, "Start it again"))),
       waiting.length > 0 && h("ul.part", null, waiting.map((x) => turnCard(x, load))),
       lately("Undone lately", "undone"),
       lately("Kept lately", "kept"),
