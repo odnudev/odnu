@@ -295,6 +295,32 @@ publishes. What they check:
   brings the sidebar back and takes the mouse again (`?1000h`).
   `terminal.history` says where the cursor is, but not while the program hides it, nor
   once it has ended.
+- **The phone's page:** a stand-in browser, over a real connection. Pairing: a code, in
+  any case and with its dash, pairs one phone and is spent; a wrong one is refused, the
+  fifth ends the right one too, a new code ends the one before, and one past its ten
+  minutes pairs nobody. A phone that is in already gets a new key and stays the phone it
+  was; its old key, and what that opened, are out. What Odnu keeps hasn't the phone's
+  key in it, and is its owner's alone. Half a key opens nothing, nor do halves of two
+  phones' keys, nor the key of a phone unseen for ninety days. Who may ask: only the
+  page at its own address, so not without its `Origin`, from another site or another
+  port, under another `Host`, nor over Tailscale's Funnel, which doesn't get the page
+  either. An unpaired phone's streams end and its next call is refused, on the
+  computer's word or another phone's. The page is there again with the next server, or
+  stays off. A phone starts a program and types into it, and what it sees is what the
+  terminal shows, from the changed lines alone; the record has how much was typed, not
+  what. It can't call what the page doesn't use, and an agent's terminal can't pair one.
+  `odnu phone` with a stand-in Tailscale: what it runs, that it asks first, the code,
+  the wait and its ends; that it leaves nothing on when Tailscale isn't signed in, needs
+  something first, or isn't told yes; and that it shows no code when what answers at the
+  address can't get to Odnu. Unit tests cover reading requests (any that reads two ways
+  is refused), the address `--url` takes, a port of Tailscale's that is free, taken,
+  ours or open to the internet, the QR code's shape, and which lines of a screen
+  changed, over 3,000 random changes. Others read the page's own source: it calls only
+  what a phone may, puts nothing on the page as HTML, and every file it names is served.
+  How it draws a terminal's line has tests of its own, in Node
+  (`tests/phone/lines.test.mjs`). Clicking through the page is by hand, in Chrome and
+  in WebKit, Safari's engine, at a phone's size, as is `odnu phone` with a real
+  Tailscale: two of them on one machine, with Tailscale's own test control server.
 - **Notes:** a note from you and one from an agent in another terminal, its colours
   taken out and its terminal named; the latest in `odnu turns`, every one in full in
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,

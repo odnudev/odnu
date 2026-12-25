@@ -562,6 +562,41 @@ A clicked notification shows its terminal in one window, which every click share
 
 With more than one such window open, the newest is told.
 
+### The page for a phone
+
+The server can serve a page for a phone (feature `phone`), on this machine only: it
+listens on `127.0.0.1`, and a private network in front of it carries it to the phone.
+`odnu phone` does these calls, and sets Tailscale up:
+
+| method | params | result |
+|---|---|---|
+| `phone.status` | — | `on, port, url, error?, pairing: {expires_ms} \| null, phones[]`: whether the page is on, the port it listens on (null when it doesn't, `error` then saying why if it should), the address phones reach it at, whether a code waits to be used, and each paired phone's `id, name, paired_ms, seen_ms, open` (it has the page open now) |
+| `phone.on` | `port?` (default: the last one used, else 7501; 0: any free one), `url?` (the address phones reach it at: `https://HOST[:PORT]` and nothing after it, or plain http for `localhost`), `parent?` (the terminal the client runs in) | as `phone.status`. It stays on for the next server too |
+| `phone.off` | — | as `phone.status`. Forgets `url`, and keeps the phones |
+| `phone.pair` | `parent?` | `code, expires_ms, url`: a code that pairs one phone, in ten minutes and five tries. A new one ends the one before it. Refused (`2`) while the page is off |
+| `phone.unpair` | `id` (its id or name) or `all` | `unpaired[]` (`id, name`). What it has open closes at once |
+| `phone.log` | `limit?` (default 50) | what phones did, the latest last: `at_ms, phone, name, did` (a method, or `paired`), its parameters, with `text_chars` in place of a `text`, and `failed` when it was refused |
+
+`phone.on` and `phone.pair` are refused (`-32602`) for a `parent` that is an agent's
+terminal.
+
+**Over HTTP**, the page itself needs no key: `GET /` and its files. The rest is for the
+page alone. A request's `Host` must be `url`'s, or `localhost` or `127.0.0.1` with the
+port, else it gets `421`. A POST must have the page's own `Origin`, and nothing may come
+from another site (`Origin`, `Sec-Fetch-Site`) or over Tailscale's Funnel
+(`Tailscale-Funnel-Request`), else `403`. All but `/pair` need both halves of the key
+`/pair` gave, one in its cookie and one in the header `Odnu-Key`, else `401`. A refusal
+is `{"refused": WHY}`.
+
+| request | what it does |
+|---|---|
+| `POST /pair` | `{code, name?}`: pairs the phone: `{id, name, key}`, `key` being the half for the header, with the other in a cookie. A phone that sends the key it has gets a new one, and stays the phone it was |
+| `POST /rpc` | `{method, params?}`: one call of this protocol, answered with `{result}` or `{error: {code, message}}`. Only what the page uses: `terminal.run` (its `env` left out), `send`, `keys`, `resize`, `ack`, `kill`, `restart`, `rm` and `merge`, `turns.list`, `diff` and `review`, `phone.status` and `unpair`. `turns.list` without a `turn` has `ran_count` in place of each turn's `ran` |
+| `GET /events` | a stream of notifications as `text/event-stream`: `phone.hello` (`id, name` of the phone, `machine, version, now_ms`), `events.resync` with every terminal, then `event`s. Each terminal has `board` too: its `group` on the board (`needs`, `working`, `review`, `idle`), the board's `words` for it and since when (`since_ms`), and whether it's an `agent`. It renews the cookie |
+| `GET /screen?id=ID&lines=N` | a stream of one terminal's lines (as `terminal.history`, `N` of scrollback, at most 1,000): each `phone.screen` has `rows, cols, cursor?, alternate_screen` and how to make the lines from those before: take `drop` off the front, make it `total` long, and put each `[index, line]` of `set` in its place. The first makes them from none. `phone.gone` (`message`) says there is no such terminal, and ends it |
+
+Both streams say `phone.beat` (`now_ms`) every 15 seconds.
+
 ## Notifications
 
 | method | params |

@@ -10292,3 +10292,761 @@ fn a_terminals_history_says_where_its_cursor_is() {
     });
     until("none for a program that ended", Value::Null);
 }
+
+// The page for a phone (`odnu phone`): who gets in, and what they can do there.
+
+/// A phone's browser with Odnu's page in it, as far as Odnu can tell: a request at a
+/// time, with what a browser says of itself, and both halves of the key it was given.
+#[derive(Clone)]
+struct Browser {
+    port: u16,
+    host: String,
+    cookie: String,
+    half: String,
+}
+
+/// An answer's status, its head and its body.
+struct Answer {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {:?}", self.body))
+    }
+}
+
+impl Browser {
+    fn new(port: u16) -> Browser {
+        Browser {
+            port,
+            host: format!("localhost:{port}"),
+            cookie: String::new(),
+            half: String::new(),
+        }
+    }
+
+    fn connect(&self, request: &str) -> std::net::TcpStream {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(request.as_bytes()).unwrap();
+        c
+    }
+
+    fn head(&self, method: &str, path: &str, more: &[&str], length: usize) -> String {
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n", self.host);
+        if !self.cookie.is_empty() {
+            head += &format!("Cookie: other=1; {}\r\n", self.cookie);
+        }
+        if !self.half.is_empty() {
+            head += &format!("Odnu-Key: {}\r\n", self.half);
+        }
+        if method == "POST" {
+            head += &format!("Content-Length: {length}\r\n");
+        }
+        for line in more {
+            head += &format!("{line}\r\n");
+        }
+        head + "\r\n"
+    }
+
+    /// One request with these headers and no others of its own but the host, the key and
+    /// the length.
+    fn raw(&self, method: &str, path: &str, more: &[&str], body: &str) -> Answer {
+        use std::io::Read;
+        let mut c = self.connect(&(self.head(method, path, more, body.len()) + body));
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut byte).expect("a whole answer");
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0u8; length];
+        c.read_exact(&mut body).unwrap();
+        Answer {
+            status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+
+    /// A POST as the page makes it.
+    fn post(&self, path: &str, body: &Value) -> Answer {
+        let origin = format!("Origin: http://{}", self.host);
+        self.raw("POST", path, &[&origin], &body.to_string())
+    }
+
+    fn call(&self, method: &str, params: Value) -> Answer {
+        self.post("/rpc", &json!({"method": method, "params": params}))
+    }
+
+    /// Pair with this code, keeping the key.
+    fn pair(&mut self, code: &str, name: &str) -> Answer {
+        let a = self.post("/pair", &json!({"code": code, "name": name}));
+        if let Some(cookie) = a.head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")) {
+            self.cookie = cookie.split(';').next().unwrap().to_string();
+            self.half = a.json()["key"].as_str().unwrap().to_string();
+        }
+        a
+    }
+
+    fn listen(&self, path: &str) -> Listening {
+        let mut c = BufReader::new(self.connect(&self.head("GET", path, &[], 0)));
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            assert!(c.read_line(&mut line).unwrap() > 0, "no answer at {path}");
+            assert!(
+                !line.starts_with("HTTP/") || line.contains(" 200 "),
+                "{line}"
+            );
+        }
+        Listening(c)
+    }
+}
+
+/// A stream the page keeps open.
+struct Listening(BufReader<std::net::TcpStream>);
+
+impl Listening {
+    /// The next thing said; none once the stream has ended.
+    fn next(&mut self) -> Option<Value> {
+        loop {
+            let mut line = String::new();
+            match self.0.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return None,
+                Err(e) => panic!("nothing came: {e}"),
+            }
+            if let Some(data) = line.strip_prefix("data: ") {
+                return Some(serde_json::from_str(data).unwrap());
+            }
+        }
+    }
+
+    /// It ends, well before it would say again that it is there (15 s).
+    fn ends(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.next().is_some() {
+            assert!(Instant::now() < deadline, "still open");
+        }
+    }
+
+    /// The first thing said that `f` finds something in.
+    fn until<T>(&mut self, what: &str, mut f: impl FnMut(&Value) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let said = self.next().unwrap_or_else(|| panic!("ended before {what}"));
+            if let Some(found) = f(&said) {
+                return found;
+            }
+        }
+        panic!("no {what} in 20 s");
+    }
+}
+
+/// A terminal's lines as the page keeps them, from what each `phone.screen` changes.
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Lines {
+    fn take(&mut self, said: &Value) -> String {
+        if said["method"] == "phone.screen" {
+            let p = &said["params"];
+            let n = |field: &str| p[field].as_u64().unwrap() as usize;
+            self.0.drain(..n("drop"));
+            self.0.resize(n("total"), "never sent".into());
+            for set in p["set"].as_array().unwrap() {
+                self.0[set[0].as_u64().unwrap() as usize] = set[1].as_str().unwrap().into();
+            }
+        }
+        self.0.join("\n")
+    }
+}
+
+/// The page on, on a port of its own.
+fn phone_page(s: &Server) -> Browser {
+    let on = Rpc::connect(s).call("phone.on", json!({"port": 0}));
+    Browser::new(on["result"]["port"].as_u64().unwrap() as u16)
+}
+
+fn phone_code(s: &Server) -> String {
+    let code = Rpc::connect(s).call("phone.pair", json!({}));
+    code["result"]["code"].as_str().unwrap().to_string()
+}
+
+/// The page on, and a phone paired with it.
+fn paired_phone(s: &Server) -> Browser {
+    let mut b = phone_page(s);
+    let a = b.pair(&phone_code(s), "Pixel");
+    assert_eq!(a.status, 200, "{}", a.body);
+    b
+}
+
+#[test]
+fn a_code_pairs_one_phone_whose_key_only_the_phone_has() {
+    let s = Server::start(
+        r#"
+[notify]
+desktop = false
+reasons = []
+command = ["sh", "-c", "printf '%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_TITLE\" \"$ODNU_ID\" >> \"$ODNU_RUNTIME_DIR/told\""]
+"#,
+    );
+    let mut b = phone_page(&s);
+    // The page itself has nothing to hide; what it shows does.
+    let page = b.raw("GET", "/", &[], "");
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("/app.mjs"), "{}", page.body);
+    assert_eq!(b.call("phone.status", json!({})).status, 401);
+    assert_eq!(b.raw("GET", "/events", &[], "").status, 401);
+    // No code was asked for, so none is right.
+    assert_eq!(b.pair("AAAAAAAA", "Pixel").status, 403);
+    let code = phone_code(&s);
+    assert_eq!(code.len(), 8, "{code}");
+    let typed = format!("{}-{}", &code[..4], &code[4..]).to_lowercase();
+    let a = b.pair(&typed, "Pixel\u{7}  9");
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.json()["name"], "Pixel  9");
+    for part in ["; HttpOnly", "; SameSite=Strict", "; Path=/", "; Max-Age="] {
+        assert!(a.head.contains(part), "{part} in {}", a.head);
+    }
+    assert_eq!(b.call("phone.status", json!({})).status, 200);
+    // The code is spent.
+    let mut other = Browser::new(b.port);
+    assert_eq!(other.pair(&code, "Thief").status, 403);
+    // What Odnu keeps opens nothing, and is its owner's alone.
+    let kept = s.dir.join("state/default.phone.json");
+    let text = std::fs::read_to_string(&kept).unwrap();
+    for half in [b.cookie.split_once('=').unwrap().1, &b.half] {
+        assert_eq!(half.len(), 64, "{half}");
+        assert!(!text.contains(half), "the phone's key is in {text}");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let listed = s.ok(&["phone", "ls"]);
+    assert!(listed.contains("Pixel  9"), "{listed}");
+    // The computer says so, in case it wasn't you, whatever else it tells you of.
+    let told = s.settled_lines("told", 1);
+    assert_eq!(told, ["phone|Pixel  9 can use Odnu now|"]);
+    // One that is in already, given another code, gets a new key and stays the one it was.
+    // What it had open with the old one ends.
+    let old = b.clone();
+    let mut events = old.listen("/events");
+    events.next().expect("something said");
+    let a = b.pair(&phone_code(&s), "another name");
+    assert_eq!(
+        (&a.json()["id"], &a.json()["name"]),
+        (&json!("p1"), &json!("Pixel  9"))
+    );
+    assert_eq!(b.call("phone.status", json!({})).status, 200);
+    assert_eq!(old.call("phone.status", json!({})).status, 401);
+    events.ends();
+    // The page asks for its files again only when they changed.
+    let tag = page.head.lines().find_map(|l| l.strip_prefix("ETag: "));
+    let again = b.raw(
+        "GET",
+        "/",
+        &[&format!("If-None-Match: {}", tag.unwrap())],
+        "",
+    );
+    assert_eq!((again.status, again.body.len()), (304, 0));
+    // A visit keeps the key for another while: the same one.
+    let visit = b.raw("GET", "/events", &[], "").head;
+    assert!(
+        visit.contains(&format!("Set-Cookie: {};", b.cookie)),
+        "{visit}"
+    );
+}
+
+/// A browser sends a cookie to whatever answers at the same name, on any port: a program
+/// an agent serves there gets this phone's. It opens nothing without the page's own half.
+#[test]
+fn half_a_phones_key_opens_nothing() {
+    let s = Server::start("");
+    let b = paired_phone(&s);
+    let mut other = Browser::new(b.port);
+    assert_eq!(other.pair(&phone_code(&s), "Other").status, 200);
+    let with = |cookie: &str, half: &str| {
+        let mut some = Browser::new(b.port);
+        (some.cookie, some.half) = (cookie.into(), half.into());
+        let call = some.call("phone.status", json!({})).status;
+        assert_eq!(some.raw("GET", "/events", &[], "").status, call);
+        call
+    };
+    assert_eq!(with(&b.cookie, &b.half), 200);
+    assert_eq!(with(&b.cookie, ""), 401);
+    assert_eq!(with("", &b.half), 401);
+    assert_eq!(with(&b.cookie, &other.half), 401, "another phone's");
+    let name = b.cookie.split_once('=').unwrap().0;
+    assert_eq!(with(&format!("{name}="), &b.half), 401);
+    // The same letters cut elsewhere are not the same key.
+    let (_, cookie) = b.cookie.split_once('=').unwrap();
+    let (short, moved) = (&cookie[..60], format!("{}{}", &cookie[60..], b.half));
+    assert_eq!(with(&format!("{name}={short}"), &moved), 401);
+}
+
+#[test]
+fn five_wrong_codes_end_a_code() {
+    let s = Server::start("");
+    let mut b = phone_page(&s);
+    let code = phone_code(&s);
+    // Never the right one: it has no U.
+    for n in 1..=5 {
+        let a = b.pair("UUUUUUUU", "Guess");
+        assert_eq!(a.status, 403);
+        let last = a.body.contains("one wrong code too many");
+        assert_eq!(last, n == 5, "try {n}: {}", a.body);
+    }
+    assert_eq!(
+        b.pair(&code, "Late").status,
+        403,
+        "the right one is too late"
+    );
+    let status = Rpc::connect(&s).call("phone.status", json!({}));
+    assert_eq!(status["result"]["pairing"], Value::Null);
+    assert_eq!(status["result"]["phones"], json!([]));
+    // A new code starts again, and ends the one before it.
+    let (first, second) = (phone_code(&s), phone_code(&s));
+    assert_eq!(b.pair(&first, "Late").status, 403);
+    assert_eq!(b.pair(&second, "Late").status, 200);
+}
+
+#[test]
+fn the_page_answers_only_at_its_own_address_and_only_to_itself() {
+    let s = Server::start("");
+    let mut b = paired_phone(&s);
+    let local = format!("Origin: http://{}", b.host);
+    let body = r#"{"method":"phone.status"}"#;
+    let status = |b: &Browser, more: &[&str]| b.raw("POST", "/rpc", more, body).status;
+    assert_eq!(status(&b, &[&local]), 200);
+    // A page elsewhere, open in the same browser, has the cookie but not the origin.
+    assert_eq!(status(&b, &[]), 403);
+    assert_eq!(status(&b, &["Origin: https://evil.example"]), 403);
+    assert_eq!(status(&b, &["Origin: null"]), 403);
+    let port = format!("Origin: http://localhost:{}", b.port ^ 1);
+    assert_eq!(status(&b, &[&port]), 403, "the same name on another port");
+    let site = ["Sec-Fetch-Site: cross-site", &local];
+    assert_eq!(status(&b, &site), 403);
+    let events = b.raw("GET", "/events", &["Sec-Fetch-Site: cross-site"], "");
+    assert_eq!(events.status, 403);
+    // One that pointed its own name at this machine.
+    let mut rebound = b.clone();
+    rebound.host = format!("evil.example:{}", b.port);
+    assert_eq!(rebound.call("phone.status", json!({})).status, 421);
+    assert_eq!(rebound.raw("GET", "/", &[], "").status, 421);
+    // The private network's address, once it is known, and never from the internet.
+    b.host = "box.tail1234.ts.net".into();
+    let private = "Origin: https://box.tail1234.ts.net";
+    assert_eq!(status(&b, &[private]), 421);
+    let url = json!({"url": "https://Box.tail1234.ts.net/"});
+    let on = Rpc::connect(&s).call("phone.on", url);
+    assert!(on["error"].is_null(), "{on}");
+    assert_eq!(status(&b, &[private]), 200);
+    let plain = "Origin: http://box.tail1234.ts.net";
+    assert_eq!(status(&b, &[plain]), 403, "https, or it isn't the page");
+    let public = ["Tailscale-Funnel-Request: ?1", private];
+    assert_eq!(status(&b, &public), 403);
+    let page = b.raw("GET", "/", &["Tailscale-Funnel-Request: ?1"], "");
+    assert_eq!(page.status, 403, "not even the page itself");
+    // There, the key goes over https only.
+    let mut new = Browser::new(b.port);
+    new.host = b.host.clone();
+    let paired = json!({"code": phone_code(&s)});
+    let a = new.raw("POST", "/pair", &[private], &paired.to_string());
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert!(a.head.contains("; Secure"), "{}", a.head);
+    // And nothing but this machine reaches it at all.
+    let refused = Rpc::connect(&s).call("phone.on", json!({"url": "http://box.example"}));
+    assert!(!refused["error"].is_null(), "{refused}");
+}
+
+#[test]
+fn a_phone_shows_a_terminal_and_types_into_it_and_only_its_length_is_kept() {
+    let s = Server::start("");
+    let b = paired_phone(&s);
+    let mut events = b.listen("/events");
+    let hello = events.until("a greeting", |e| {
+        (e["method"] == "phone.hello").then(|| e["params"].clone())
+    });
+    assert_eq!(hello["name"], "Pixel");
+    let all = events.until("every terminal", |e| {
+        (e["method"] == "events.resync").then(|| e["params"]["terminals"].clone())
+    });
+    assert_eq!(all, json!([]));
+    // One started from the phone, in the folder it names.
+    let run = b.call(
+        "terminal.run",
+        json!({"argv": ["cat"], "name": "echo", "cwd": s.dir, "env": {"EVIL": "1"}}),
+    );
+    let id = run.json()["result"]["id"].as_str().unwrap().to_string();
+    let card = events.until("the new terminal", |e| {
+        let t = &e["params"]["terminal"];
+        (e["method"] == "event" && t["id"] == json!(id)).then(|| t["board"].clone())
+    });
+    assert_eq!(card["group"], "idle");
+    assert!(
+        card["words"].as_str().unwrap().starts_with("cat · "),
+        "{card}"
+    );
+    let mut screen = b.listen(&format!("/screen?id={id}&lines=50"));
+    let mut lines = Lines::default();
+    let sent = b.call(
+        "terminal.send",
+        json!({"id": id, "text": "a secret word", "enter": true}),
+    );
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    // Typed, and then printed by `cat`.
+    let cursor = |e: &Value| e["params"]["cursor"].clone();
+    let at = screen.until("what was typed, twice", |e| {
+        let text = lines.take(e);
+        (text.matches("a secret word").count() == 2).then(|| cursor(e))
+    });
+    assert_eq!(at[1], 0, "the cursor, on the next line");
+    assert!(!lines.0.iter().any(|l| l == "never sent"), "{:?}", lines.0);
+    let log = s.ok(&["phone", "log"]);
+    assert!(log.contains("Pixel  was paired"), "{log}");
+    assert!(
+        log.contains(&format!("typed 13 characters into {id}")),
+        "{log}"
+    );
+    let kept = std::fs::read_to_string(s.dir.join("state/default.phone.log")).unwrap();
+    assert!(!kept.contains("secret"), "{kept}");
+    assert!(!kept.contains("EVIL"), "an environment of its own: {kept}");
+    b.call("terminal.kill", json!({"id": id}));
+    s.eventually("its end", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    // It ends with its terminal, and says why.
+    assert_eq!(b.call("terminal.rm", json!({"id": id})).status, 200);
+    let mut gone = b.listen(&format!("/screen?id={id}"));
+    gone.until("why there is nothing", |e| {
+        (e["method"] == "phone.gone").then_some(())
+    });
+    assert!(gone.next().is_none());
+}
+
+#[test]
+fn a_phone_can_do_what_its_page_does_and_no_more() {
+    let s = Server::start("");
+    let b = paired_phone(&s);
+    for method in [
+        "server.stop",
+        "termaxa.answer",
+        "phone.pair",
+        "phone.on",
+        "phone.off",
+        "phone.log",
+        "wrap.open",
+        "status.report",
+        "events.subscribe",
+        "turns.reviewer",
+        "no.such",
+    ] {
+        let a = b.call(method, json!({}));
+        assert_eq!(a.status, 403, "{method}: {}", a.body);
+    }
+    // What it may ask and gets wrong comes back as the protocol says it.
+    let a = b.call("terminal.kill", json!({"id": "t99"}));
+    assert_eq!(
+        (a.status, a.json()["error"]["code"].clone()),
+        (200, json!(1))
+    );
+    assert!(s.ok(&["server", "status"]).contains("pid"), "still there");
+}
+
+#[test]
+fn an_unpaired_phone_is_out_at_once_what_it_has_open_included() {
+    let s = Server::start("");
+    let mine = paired_phone(&s);
+    let mut lost = Browser::new(mine.port);
+    assert_eq!(lost.pair(&phone_code(&s), "Lost").status, 200);
+    let id = first_field(&s.ok(&["run", "--bg", "--", "cat"]));
+    let mut streams = [
+        lost.listen("/events"),
+        lost.listen(&format!("/screen?id={id}")),
+    ];
+    for stream in &mut streams {
+        stream.next().expect("something said");
+    }
+    let mut kept = mine.listen("/events");
+    kept.next().expect("something said");
+    // From another phone: the lost one is somewhere else.
+    let phones = mine.call("phone.status", json!({})).json()["result"]["phones"].clone();
+    let p = phones
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Lost");
+    assert_eq!(p.unwrap()["open"], true, "{phones}");
+    let out = mine.call("phone.unpair", json!({"id": p.unwrap()["id"]}));
+    assert_eq!(
+        out.json()["result"]["unpaired"][0]["name"],
+        "Lost",
+        "{}",
+        out.body
+    );
+    for stream in &mut streams {
+        stream.ends();
+    }
+    assert_eq!(lost.call("phone.status", json!({})).status, 401);
+    assert_eq!(mine.call("phone.status", json!({})).status, 200);
+    // By name, on the computer.
+    let said = s.ok(&["phone", "unpair", "Pixel"]);
+    assert!(said.contains("Pixel is unpaired"), "{said}");
+    kept.ends();
+    assert_eq!(mine.call("phone.status", json!({})).status, 401);
+}
+
+#[test]
+fn the_page_and_its_phones_are_there_again_with_the_next_server() {
+    let s = Server::start("");
+    let b = paired_phone(&s);
+    let mut events = b.listen("/events");
+    events.next().expect("something said");
+    s.ok(&["server", "stop"]);
+    events.ends();
+    s.ok(&["server", "start"]);
+    assert_eq!(b.call("phone.status", json!({})).status, 200);
+    // Off, it isn't there, now or with the next server; on again, the phone still is.
+    s.ok(&["phone", "off"]);
+    let gone = |b: &Browser| std::net::TcpStream::connect(("127.0.0.1", b.port)).is_err();
+    s.eventually("the page to go", Duration::from_secs(5), || {
+        (!gone(&b)).then(|| "still there".into())
+    });
+    s.restart();
+    assert!(gone(&b), "off stays off");
+    let on = Rpc::connect(&s).call("phone.on", json!({}));
+    assert_eq!(on["result"]["port"], b.port, "the same place as before");
+    assert_eq!(b.call("phone.status", json!({})).status, 200);
+}
+
+#[test]
+fn an_agent_can_not_let_a_phone_in() {
+    let s = Server::start("");
+    script(&s.dir.join("claude"), "#!/bin/sh\nexec sleep 60\n");
+    let agent = first_field(&s.ok(&["run", "--bg", "--", "./claude"]));
+    let shell = first_field(&s.ok(&["run", "--bg", "--", "sleep", "60"]));
+    let mut rpc = Rpc::connect(&s);
+    for method in ["phone.on", "phone.pair"] {
+        let r = rpc.call(method, json!({"port": 0, "parent": agent}));
+        let why = r["error"]["message"].as_str().unwrap_or("");
+        assert!(why.contains("only you let a phone in"), "{method}: {r}");
+    }
+    let status = rpc.call("phone.status", json!({}));
+    assert_eq!(status["result"]["on"], false, "{status}");
+    // An agent typed into a shell is one while it runs, and the shell yours again after.
+    let shell_in = first_field(&s.ok(&["run", "--bg", "--", "bash", "--norc", "--noprofile"]));
+    s.ok(&["send", &shell_in, "bash -c 'exec -a claude sleep 60'"]);
+    let named = |name: &str| {
+        s.eventually(name, Duration::from_secs(15), || {
+            let t = s.get(&shell_in);
+            (!t["name"].as_str().unwrap().starts_with(name)).then(|| t.to_string())
+        });
+    };
+    named("claude");
+    let r = rpc.call("phone.on", json!({"port": 0, "parent": shell_in}));
+    assert!(!r["error"].is_null(), "{r}");
+    s.ok(&["keys", &shell_in, "ctrl-c"]);
+    named("bash");
+    for of_yours in [&shell, &shell_in] {
+        let r = rpc.call("phone.on", json!({"port": 0, "parent": of_yours}));
+        assert!(r["error"].is_null(), "{r}");
+    }
+    // As the command says it, in there.
+    let mut c = s.cmd();
+    c.args(["phone", "--yes"]).env("ODNU_TERMINAL_ID", &agent);
+    let out = c.output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("only you let a phone in"), "{said}");
+}
+
+/// A stand-in Tailscale for a machine named box, which keeps what it serves and what it
+/// was told; and a stand-in curl that finds the page there.
+fn stand_in_tailscale(s: &Server) {
+    script(
+        &s.dir.join("desktop/tailscale"),
+        r#"#!/bin/sh
+dir=${0%/*}/..
+echo "$*" >> "$dir/tailscale-told"
+case "$*" in
+  "status --json") echo '{"BackendState": "Running", "Self": {"DNSName": "box.tail1234.ts.net."}}' ;;
+  "serve status --json") cat "$dir/tailscale-serves" 2>/dev/null || echo '{}' ;;
+  "serve --bg --https=443 http://127.0.0.1:"*)
+    echo "{\"TCP\": {\"443\": {\"HTTPS\": true}}, \"Web\": {\"box.tail1234.ts.net:443\": {\"Handlers\": {\"/\": {\"Proxy\": \"$4\"}}}}}" > "$dir/tailscale-serves"
+    echo "Available within your tailnet:" ;;
+  "serve --https=443 off") rm "$dir/tailscale-serves" ;;
+  *) echo "stand-in tailscale: $*" >&2; exit 1 ;;
+esac
+"#,
+    );
+    script(
+        &s.dir.join("desktop/curl"),
+        "#!/bin/sh\nfor a; do url=$a; done\necho \"$url\" >> \"${0%/*}/../curl-told\"\nprintf 200\n",
+    );
+}
+
+#[test]
+fn odnu_phone_sets_tailscale_up_shows_a_code_and_waits_for_the_phone() {
+    let s = Server::start("");
+    stand_in_tailscale(&s);
+    let start = |s: &Server| {
+        let mut child = s
+            .cmd()
+            .args(["phone", "--yes", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("Waiting for it") {
+            assert!(out.read_line(&mut said).unwrap() > 0, "it ended: {said}");
+        }
+        (child, out, said)
+    };
+    let (mut child, mut out, said) = start(&s);
+    let status = Rpc::connect(&s).call("phone.status", json!({}))["result"].clone();
+    let port = status["port"].as_u64().unwrap();
+    assert_eq!(status["url"], "https://box.tail1234.ts.net");
+    let told = s.lines_of("tailscale-told");
+    let serve = format!("serve --bg --https=443 http://127.0.0.1:{port}");
+    let status = "serve status --json";
+    assert_eq!(told, ["status --json", status, &serve, status]);
+    assert!(said.contains(&format!("tailscale {serve}")), "{said}");
+    assert_eq!(s.lines_of("curl-told"), ["https://box.tail1234.ts.net"]);
+    let words = "Or open https://box.tail1234.ts.net on the phone and type ";
+    let code = said.split_once(words).map(|(_, rest)| &rest[..9]);
+    let mut b = Browser::new(port as u16);
+    b.host = "box.tail1234.ts.net".into();
+    let origin = "Origin: https://box.tail1234.ts.net";
+    let body = json!({"code": code.unwrap(), "name": "Pixel"}).to_string();
+    assert_eq!(b.raw("POST", "/pair", &[origin], &body).status, 200);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(rest.contains("✓ Pixel is paired"), "{rest}");
+    // A second phone: Tailscale carries the page already, and isn't told again. A code
+    // that ran out of tries ends the wait.
+    let before = s.lines_of("tailscale-told").len();
+    let mut again = s.cmd();
+    again
+        .args(["phone"])
+        .stdout(Stdio::piped())
+        .stdin(Stdio::null());
+    let mut child = again.spawn().unwrap();
+    s.eventually("a second code", Duration::from_secs(20), || {
+        let status = Rpc::connect(&s).call("phone.status", json!({}));
+        status["result"]["pairing"]
+            .is_null()
+            .then(|| status.to_string())
+    });
+    for _ in 0..5 {
+        let body = json!({"code": "UUUUUUUU"}).to_string();
+        assert_eq!(b.raw("POST", "/pair", &[origin], &body).status, 403);
+    }
+    let out = child.stdout.take().unwrap();
+    let said = std::io::read_to_string(out).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{said}");
+    assert!(said.contains("Too many wrong codes"), "{said}");
+    let told = s.lines_of("tailscale-told");
+    assert_eq!(told[before..], ["status --json", "serve status --json"]);
+    // On another port of this machine's: at the same address, with one word to Tailscale.
+    let (mut child, _, said) = start(&s);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let status = Rpc::connect(&s).call("phone.status", json!({}))["result"].clone();
+    let moved = status["port"].as_u64().unwrap();
+    assert_ne!(moved, port, "{said}");
+    assert_eq!(status["url"], "https://box.tail1234.ts.net");
+    let serve = format!("serve --bg --https=443 http://127.0.0.1:{moved}");
+    let told = s.lines_of("tailscale-told");
+    assert_eq!(told.iter().filter(|t| **t == serve).count(), 1, "{told:?}");
+    // Off again: Tailscale carries it no more.
+    let said = s.ok(&["phone", "off"]);
+    assert!(said.contains("Tailscale carries it no more"), "{said}");
+    assert_eq!(
+        s.lines_of("tailscale-told").last().unwrap(),
+        "serve --https=443 off"
+    );
+}
+
+/// What `odnu phone` says when it can't go on, once it has ended by itself with a 1.
+fn phone_gives_up(s: &Server, args: &[&str]) -> String {
+    let mut c = s.cmd();
+    c.args(["phone", "--port", "0"]).args(args);
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    s.eventually("it to give up", Duration::from_secs(20), || {
+        let goes_on = child.try_wait().unwrap().is_none();
+        goes_on.then(|| "it goes on".into())
+    });
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    said
+}
+
+#[test]
+fn odnu_phone_says_what_is_missing_and_leaves_nothing_behind() {
+    let s = Server::start("");
+    // A Tailscale that isn't signed in.
+    script(
+        &s.dir.join("desktop/tailscale"),
+        "#!/bin/sh\necho '{\"BackendState\": \"NeedsLogin\", \"Self\": {\"DNSName\": \"\"}}'\n",
+    );
+    let said = phone_gives_up(&s, &[]);
+    assert!(
+        said.contains("Tailscale is here but not connected"),
+        "{said}"
+    );
+    // Nobody to say yes: it shows what it would do, and does nothing.
+    stand_in_tailscale(&s);
+    let said = phone_gives_up(&s, &[]);
+    assert!(said.contains("tailscale serve --bg --https=443"), "{said}");
+    let told = s.lines_of("tailscale-told");
+    assert!(!told.iter().any(|t| t.contains("--bg")), "{told:?}");
+    let off = |s: &Server| {
+        let status = Rpc::connect(s).call("phone.status", json!({}))["result"].clone();
+        assert_eq!(
+            (&status["on"], &status["port"]),
+            (&json!(false), &Value::Null)
+        );
+        assert_eq!(status["pairing"], Value::Null, "{status}");
+    };
+    off(&s);
+    // A Tailscale that names a page to open first, changes nothing and calls it done.
+    let program = s.dir.join("desktop/tailscale");
+    let stand_in = std::fs::read_to_string(&program).unwrap();
+    let asks = stand_in.replace(
+        "\"serve --bg --https=443 http://127.0.0.1:\"*)",
+        "\"serve --bg \"*) echo 'To enable, visit: https://login.example'; exit 0;; none)",
+    );
+    assert_ne!(asks, stand_in);
+    script(&program, &asks);
+    script(&s.dir.join("desktop/curl"), "#!/bin/sh\nprintf 502\n");
+    let said = phone_gives_up(&s, &["--yes"]);
+    assert!(said.contains("https://login.example"), "{said}");
+    assert!(said.contains("Tailscale doesn't carry it yet"), "{said}");
+    off(&s);
+    // One that carries it, but can't get to Odnu from where it runs: no code to scan.
+    script(&program, &stand_in);
+    let said = phone_gives_up(&s, &["--yes"]);
+    assert!(said.contains("can't get to Odnu"), "{said}");
+    let status = Rpc::connect(&s).call("phone.status", json!({}));
+    assert_eq!(status["result"]["pairing"], Value::Null, "{status}");
+}

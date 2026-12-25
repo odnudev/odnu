@@ -31,6 +31,10 @@
   and Windows' notifications from WSL on a real Windows machine; osascript only with
   a stand-in so far. A machine added to the config is followed for notifications
   once the server restarts.
+- **The phone's page:** tried in Chrome and in WebKit, Safari's engine, at a phone's
+  size, with Claude Code 2.1.358 against a stand-in model, and over a real Tailscale
+  between two of its nodes on one Linux machine; not yet on a phone, or from WSL through
+  Windows' Tailscale. It sends no notifications of its own.
 - **Reviews:** the review command and the reviewer agent are tested with stand-ins,
   not yet with Claude Code itself (`claude -p` as the command, an interactive
   Claude Code as the reviewer). A review the review command hasn't finished when the

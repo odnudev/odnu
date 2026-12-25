@@ -43,6 +43,7 @@ pub const FEATURES: &[&str] = &[
     "sandbox",
     "sandbox.termaxa",
     "ui.show",
+    "phone",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -210,6 +211,24 @@ pub const METHODS: &[(&str, &str)] = &[
         "turns.reviewer",
         "Mark a terminal as the reviewer, or none, and see its queue: the agent there gets a review task for every other agent's turn that changed files, and answers with notes.",
     ),
+    (
+        "phone.status",
+        "The page for your phone: whether it's on, its address, and the paired phones.",
+    ),
+    (
+        "phone.on",
+        "Serve the page on this machine only (port), for the private network that carries it to a phone (url: its address there).",
+    ),
+    ("phone.off", "Stop serving it; the phones stay paired."),
+    (
+        "phone.pair",
+        "A code that pairs one phone, good for ten minutes.",
+    ),
+    (
+        "phone.unpair",
+        "Unpair a phone, at once (id: its id or name; all: every one).",
+    ),
+    ("phone.log", "What phones did, latest last (limit)."),
 ];
 
 #[derive(Debug, Deserialize)]

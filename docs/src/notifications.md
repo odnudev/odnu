@@ -32,6 +32,9 @@ knows a topic's name there can read it, so pick one no one would guess, or run y
 own. The words reach a command, and the desktop, as arguments or in the environment,
 never inside a script: nothing a program says can make them run anything.
 
+A phone that is [paired with Odnu](phone.md) sends one too, whatever `reasons` says, so
+you know when it wasn't you. Its `ODNU_REASON` is `phone`, and it names no terminal.
+
 The server reads this when it starts: after a change, `odnu server stop`, and the next
 `odnu` starts one that has it, your terminals still running. `odnu server status` says
 where notifications go (`"notify": ["notify-send"]`). To see one:

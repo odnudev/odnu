@@ -51,6 +51,41 @@ not, when a Claude Code turn that ran a command or wrote a file ends, Odnu runs
 repository, to show Termaxa's verdicts on the turn: the same `termaxa` it would find,
 and only reading Termaxa's record.
 
+**A paired phone is one more way in.** Off until you run
+[`odnu phone`](https://odnu.dev/docs/phone.html), the page it opens can do what you can do
+at the computer: read every terminal, type into any, a shell included, start programs,
+keep and undo turns. Odnu serves it on `127.0.0.1` only, so another device reaches it
+through what you put in front of it: Tailscale, set up by `odnu phone` once you agree, or
+a proxy of your own. These keep others out:
+
+- A phone gets in with a code shown on the computer (40 random bits, ten minutes, one
+  phone, five tries), and then has a key of its own, of which Odnu keeps the SHA-256.
+  Unpairing ends the key and closes what the phone has open. A phone not seen for 90 days
+  is forgotten.
+- The key is in two halves of 256 random bits, and a request needs both. One is in a
+  cookie that is `HttpOnly`, `SameSite=Strict` and, away from the computer itself,
+  `Secure`; no script can read it. But a browser sends a cookie to whatever answers at
+  the same name, on any port, such as a site an agent serves there for you to look at. So
+  the other half is in the page's own storage, which another port's page can't read, and
+  goes in a header.
+- A request must name the page's own address (`Host`), so a site that points its name at
+  your machine gets nothing, and must come from the page itself (`Origin`,
+  `Sec-Fetch-Site`). One that came through Tailscale's Funnel, from the internet, is
+  refused whatever it carries.
+- The page has a strict Content-Security-Policy: it runs only its own files, reaches
+  only its own address, and can't be framed. What terminals, files and agents say is put
+  on it as text.
+- A phone may call only what its page uses: not stopping the server, turning Termaxa off
+  or pairing another phone. That is against mistakes, not against someone with the
+  phone, who has a shell.
+
+It can't tell you from whoever holds your phone unlocked. Other users of the computer,
+and other people in your Tailscale network, can open the page and get no further than
+its door. But while Odnu isn't running, its port is anyone's on that computer, and what
+takes it is what your phone then finds at that address: on a computer you share, run
+`odnu phone off` before you stop Odnu for long. With a proxy of your own, keeping the
+page off the internet is up to you.
+
 **Notifications carry what programs say.** A notification's title and text come from
 a terminal's name and what its program reported, so a program can put words of its
 own in front of you. They reach the desktop, and the `command` under `[notify]` in the
@@ -91,6 +126,11 @@ and undo work, not to prove what happened.
   there, written again before each session that gets them. Termaxa keeps its own
   record under `~/.termaxa`; the verdicts Odnu shows on a turn are saved with it in
   the ledger, commands and reasons as Termaxa wrote them.
+- **Phones.** Once you use `odnu phone`: whether the page is on, its address, and each
+  paired phone's name, times and the SHA-256 of its key, in `SESSION.phone.json` in the
+  state folder; and what phones did, in `SESSION.phone.log` there: when, which phone,
+  what, and which terminal or turn. A message's length is there, not its words. The log
+  starts again at 512 KB, the one before it kept. Only you can read either.
 - **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
   each shows, in a file only you can read in the same state folder.
 - **What programs print** goes through Odnu's terminal emulator. A status report that

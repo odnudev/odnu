@@ -28,6 +28,7 @@ mod ledger;
 mod machines;
 mod notify;
 mod paths;
+mod phone;
 #[cfg(any(target_os = "macos", test))]
 mod procs;
 mod proto;
@@ -393,6 +394,23 @@ pub enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         action: Option<String>,
     },
+    /// Odnu on your phone: what needs you, each terminal, and every turn to keep or undo.
+    /// With no word, pairs a phone: a code to scan, once Tailscale carries the page to
+    /// your own devices (it asks first).
+    Phone {
+        #[command(subcommand)]
+        action: Option<PhoneCmd>,
+        /// The page's address on another private network than Tailscale, which you have
+        /// put in front of it.
+        #[arg(long, value_name = "https://NAME")]
+        url: Option<String>,
+        /// The page's port on this machine, which nothing else reaches (default: 7501).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Set Tailscale up without asking.
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// The TUI's review queue: every unreviewed turn, with its diff.
     Review,
     /// The TUI's board: every terminal, grouped by what it needs from you.
@@ -483,6 +501,32 @@ pub enum ServerCmd {
         #[arg(long)]
         off: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum PhoneCmd {
+    /// The page's address, and the phones that may use it.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unpair a phone, at once: by its name or id, or every one with --all.
+    Unpair {
+        #[arg(required_unless_present = "all")]
+        phone: Option<String>,
+        #[arg(long, conflicts_with = "phone")]
+        all: bool,
+    },
+    /// What phones did: typed, answered, kept, undid. What was typed isn't kept.
+    Log {
+        /// The latest this many.
+        #[arg(short = 'n', default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn the page off. Paired phones stay paired.
+    Off,
 }
 
 fn main() {

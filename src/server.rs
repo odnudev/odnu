@@ -9,6 +9,7 @@ use crate::click;
 use crate::hold;
 use crate::ledger;
 use crate::paths;
+use crate::phone::Phone;
 use crate::proto::{
     self, Attention, Event, NoteInfo, NoticeInfo, ProjectInfo, RanInfo, RecordInfo, Request,
     SharedFile, TermaxaInfo, TerminalInfo, TurnBrief, TurnInfo, TurnRef, WorktreeInfo, code,
@@ -923,6 +924,14 @@ impl Term {
         }
     }
 
+    /// Whether an agent runs in it now: as its own program, or typed into its shell.
+    fn runs_agent(&self) -> bool {
+        let front = self
+            .front()
+            .and_then(|pid| crate::agentlog::proc_argv(pid as u32));
+        is_agent(&self.spec.argv) || front.is_some_and(|argv| is_agent(&argv))
+    }
+
     /// The folder its turns are taken in: the one the program in front works in, as its
     /// project follows (an agent started in a shell after a `cd`, say), or else the one
     /// it started in.
@@ -1281,6 +1290,8 @@ pub struct Core {
     bye: tokio::sync::watch::Sender<Option<Value>>,
     /// The windows clicked notifications open in.
     windows: click::Windows,
+    /// The page for your phone.
+    phone: Arc<Phone>,
     /// Holder links being read. A stop that ends every terminal waits for each holder
     /// to hear its program's end is recorded, so none waits for a server after.
     links: Arc<std::sync::atomic::AtomicUsize>,
@@ -2946,6 +2957,24 @@ async fn dispatch(
                 click::Window::Opening => "opening",
                 click::Window::None => "none",
             }}))
+        }
+        method if method.starts_with("phone.") => {
+            let (phone, from_agent) = {
+                let core = lock(shared);
+                let from = p["parent"].as_str().and_then(|key| core.find(key));
+                let agent = from.is_some_and(|id| core.terms[&id].runs_agent());
+                (core.phone.clone(), agent)
+            };
+            match method {
+                // It would let a phone in without you: the code shows on its screen.
+                "phone.on" | "phone.pair" if from_agent => Err((
+                    code::PARAMS,
+                    "an agent runs in this terminal, and only you let a phone in: \
+                     run `odnu phone` in a shell of your own"
+                        .into(),
+                )),
+                _ => phone.call(method, p),
+            }
         }
         other => Err((code::NO_METHOD, format!("unknown method {other:?}"))),
     };
@@ -7737,6 +7766,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         layout_path: paths::state_dir().join(format!("{stem}.layout.json")),
         bye: tokio::sync::watch::channel(None).0,
         windows: click::Windows::default(),
+        phone: Phone::load(&socket, &stem, &paths::state_dir()),
         links: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_ms: now_ms(),
         instance: new_instance(),
@@ -7792,6 +7822,16 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
         socket.display()
     );
     lock(&shared).start_notifying();
+    {
+        let (phone, told) = (lock(&shared).phone.clone(), Arc::downgrade(&shared));
+        phone.start(move |name| {
+            if let Some(shared) = told.upgrade()
+                && let Some(notifier) = &lock(&shared).notifier
+            {
+                notifier.phone_paired(name);
+            }
+        });
+    }
     start_services(&shared);
 
     // The inferred fallback: active → quiet after QUIET_AFTER_MS without output.

@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
-mod board;
+pub(crate) mod board;
 mod panes;
 
 pub struct Options {
