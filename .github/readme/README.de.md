@@ -52,6 +52,7 @@ Ein Coding-Agent arbeitet ein paar Turns lang gut, dann macht einer etwas kaputt
 - **Eine Review-Warteschlange für alle Agenten.** Claude Code, Codex und Gemini CLI: jeder Turn mit Prompt, Diff, ausgeführten Befehlen und deinem Urteil.
 - **Agenten, die weiterlaufen,** wenn du das Fenster schließt, und auch, wenn Odnu selbst neu startet, aktualisiert wird oder abstürzt.
 - **Der Status kommt von den Agenten selbst.** Claude Code und Codex melden ihren über OSC 7501, bei allen anderen leitet Odnu ihn ab. So siehst du, wer dich braucht.
+- **Auch auf dem Handy.** `odnu phone` zeigt dir auf dem Handy, was dich braucht, jedes Terminal und die Knöpfe, mit denen du jeden Turn behältst oder rückgängig machst, über dein eigenes privates Netz. [So geht’s](https://odnu.dev/docs/phone.html).
 - **Du nutzt schon tmux oder Herdr? Bleib dabei.** `odnu wrap -- claude` zeichnet in jedem Pane die Turns dieses Agenten auf und lässt seinen Bildschirm unverändert. [So geht’s](https://odnu.dev/docs/wrap.html).
 - **Eine Sandbox, wenn du sie willst.** `odnu run --sandbox -- claude` startet den Agenten in einer [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) und zeichnet seine Turns auf.
 - **Dein Repository bleibt unberührt.** Snapshots sind Git-Trees unter einer einzigen, Odnu eigenen Ref: Branches, Index, HEAD und `git status` bleiben, wie sie waren.
