@@ -293,6 +293,8 @@ publishes. What they check:
   with no sidebar, "line 40" starting its row and the footer saying "copy view · q
   back"; the TUI hands the mouse back (`?1000l`), `g` shows line 1 at the top, and `q`
   brings the sidebar back and takes the mouse again (`?1000h`).
+  `terminal.history` says where the cursor is, but not while the program hides it, nor
+  once it has ended.
 - **Notes:** a note from you and one from an agent in another terminal, its colours
   taken out and its terminal named; the latest in `odnu turns`, every one in full in
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,

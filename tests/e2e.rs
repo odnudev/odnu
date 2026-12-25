@@ -10267,3 +10267,28 @@ fn rewind_undoes_a_turn_and_every_later_one_in_its_checkout_newest_first() {
     let reviews: Vec<Value> = kept_states(&s, &id).into_iter().map(|k| k.0).collect();
     assert_eq!(reviews, vec![json!("undone"); 3]);
 }
+
+/// Where the cursor is comes with a terminal's lines, and only while there is one to see:
+/// not while the program hides it, nor once it has ended.
+#[test]
+fn a_terminals_history_says_where_its_cursor_is() {
+    let s = Server::start("");
+    let program = "printf 'one\\ntwo'; read a; printf '\\033[?25l'; read b; printf '\\033[?25h'";
+    let id = first_field(&s.ok(&["run", "--bg", "--", "sh", "-c", program]));
+    let mut rpc = Rpc::connect(&s);
+    let mut until = |what: &str, at: Value| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let now = rpc.call("terminal.history", json!({"id": id}))["result"].clone();
+            (now["id"] != json!(id) || now["cursor"] != at).then(|| now.to_string())
+        });
+    };
+    until("the cursor after two", json!([1, 3]));
+    s.ok(&["keys", &id, "enter"]);
+    until("it hidden", Value::Null);
+    s.ok(&["keys", &id, "enter"]);
+    s.eventually("its end", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["life"] != "exited").then(|| t.to_string())
+    });
+    until("none for a program that ended", Value::Null);
+}

@@ -2495,8 +2495,14 @@ async fn dispatch(
             let max = if q.lines == 0 { crate::term::SCROLLBACK } else { q.lines };
             let lines = t.emu.history(max);
             let (rows, cols) = t.emu.size();
-            Ok(json!({"id": t.label(), "rows": rows, "cols": cols, "lines": lines,
-                      "alternate_screen": t.emu.screen().alternate_screen()}))
+            let screen = t.emu.screen();
+            let mut now = json!({"id": t.label(), "rows": rows, "cols": cols, "lines": lines,
+                                 "alternate_screen": screen.alternate_screen()});
+            if matches!(t.life, Life::Running { .. }) && !screen.hide_cursor() {
+                let (r, c) = screen.cursor_position();
+                now["cursor"] = json!([r, c]);
+            }
+            Ok(now)
         }),
         "terminal.send" => send(shared, p).await,
         "terminal.keys" => params::<KeysParams>(p).and_then(|q| {
