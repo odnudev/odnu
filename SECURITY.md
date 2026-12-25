@@ -94,6 +94,14 @@ either run anything. A command that passes them on, say to a phone, sends them
 wherever it sends them: through a public service such as ntfy.sh, to anyone who knows
 the topic. Desktops keep them in their notification history too.
 
+A paired phone that asked for them gets them through the push service of its browser's
+maker (Google, Apple or Mozilla). Each is encrypted for that browser on your computer
+(RFC 8291), and all are of one length: the service sees that one goes to that phone, when,
+and whether it is about the same terminal as another, not which terminal or what it says.
+Odnu signs them with a key of its own, so nobody else can send to that address. Only the
+phone itself can say where it is told. A phone shows them on its lock screen as it shows
+others: its settings can hide what they say until it is unlocked.
+
 **The ledger is a record, not an audit log.** It is an ordinary git ref,
 `refs/odnu/ledger`, that anything with access to the repository can change, and
 `odnu wrap` runs its program unrecorded when it can't reach a server. Use it to review
@@ -128,9 +136,11 @@ and undo work, not to prove what happened.
   the ledger, commands and reasons as Termaxa wrote them.
 - **Phones.** Once you use `odnu phone`: whether the page is on, its address, and each
   paired phone's name, times and the SHA-256 of its key, in `SESSION.phone.json` in the
-  state folder; and what phones did, in `SESSION.phone.log` there: when, which phone,
-  what, and which terminal or turn. A message's length is there, not its words. The log
-  starts again at 512 KB, the one before it kept. Only you can read either.
+  state folder, with, once one gets notifications, the address and keys its browser gave
+  for them and the key Odnu signs them with; and what phones did, in `SESSION.phone.log`
+  there: when, which phone, what, and which terminal or turn. A message's length is there,
+  not its words. The log starts again at 512 KB, the one before it kept. Only you can read
+  either.
 - **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
   each shows, in a file only you can read in the same state folder.
 - **What programs print** goes through Odnu's terminal emulator. A status report that

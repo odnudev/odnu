@@ -52,7 +52,7 @@ Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo.
 - **Una sola cola de revisión para todos los agentes.** Claude Code, Codex y Gemini CLI: cada turno con su prompt, su diff, lo que ejecutó y tu veredicto.
 - **Agentes que siguen en marcha** cuando cierras la ventana, y también si Odnu se reinicia, se actualiza o falla.
 - **El estado lo dan los propios agentes.** Claude Code y Codex informan del suyo por OSC 7501, y Odnu lo deduce para los que no lo hacen, así que ves cuál te necesita.
-- **También en el móvil.** `odnu phone` te muestra en el móvil lo que te necesita, todas las terminales y los botones para conservar o deshacer cada turno, a través de una red privada tuya. [Cómo](https://odnu.dev/docs/phone.html).
+- **También en el móvil.** `odnu phone` te muestra en el móvil lo que te necesita, todas las terminales y los botones para conservar o deshacer cada turno, a través de una red privada tuya. Te avisa cuando un agente te necesita y no estás delante. [Cómo](https://odnu.dev/docs/phone.html).
 - **¿Ya usas tmux o Herdr? Quédate con él.** `odnu wrap -- claude` en cualquier panel registra los turnos de ese agente sin alterar su pantalla. [Cómo](https://odnu.dev/docs/wrap.html).
 - **Un sandbox cuando lo quieras.** `odnu run --sandbox -- claude` ejecuta el agente en un [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) y registra sus turnos.
 - **Tu repositorio, intacto.** Las instantáneas son árboles de git bajo una única ref propia de Odnu: tus ramas, el índice, HEAD y `git status` quedan como estaban.

@@ -34,7 +34,8 @@ check and undo its turns or to run other agents, has a skill for that:
   `python3` and `tmux`. Three act as another user, which needs root; without it they
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
-- `node --test tests/phone/lines.test.mjs` tests how the phone's page draws a terminal.
+- `node --test tests/phone/*.test.mjs` tests how the phone's page draws a terminal, and
+  what it shows of a message while it isn't open.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -136,7 +137,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
 | `src/click.rs` | Clicking a notification on WSL: what Windows is given to run, and the one window it shows in |
-| `src/phone.rs`, `src/phone/` | The page for a phone: who gets in (`phone.rs`), requests (`http.rs`), which lines of a screen changed (`screen.rs`), and `odnu phone` with Tailscale and the code to scan (`setup.rs`). In `page/`, what the phone runs: nothing a terminal, a file or an agent says goes on it but as text, and a test reads it for that |
+| `src/phone.rs`, `src/phone/` | The page for a phone: who gets in (`phone.rs`), requests (`http.rs`), which lines of a screen changed (`screen.rs`), notifications through the browser's push service (`push.rs`), and `odnu phone` with Tailscale and the code to scan (`setup.rs`). In `page/`, what the phone runs: nothing a terminal, a file or an agent says goes on it but as text, and a test reads it for that |
 | `src/client.rs` | Client used by the CLI, the TUI and the phone's page |
 | `src/review.rs` | The review command: what it reads, running it, reading its verdict |
 | `src/machines.rs` | Other machines in the config: `NAME:ID`, and asking every machine at once |

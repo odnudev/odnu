@@ -34,7 +34,13 @@ pub struct Config {
     /// The terminals of the other machines in the config too, followed from here: on
     /// unless `false`.
     pub machines: Option<bool>,
+    /// A paired phone hears of it once nobody has typed at the computer for this many
+    /// seconds ([`PHONE_AFTER_S`] when unset).
+    pub phone_after: Option<u64>,
 }
+
+/// Someone who has typed here this lately is still here.
+pub const PHONE_AFTER_S: u64 = 120;
 
 /// Every reason something needs you (`attention.reason`).
 pub const REASONS: &[&str] = &[
@@ -1357,6 +1363,7 @@ mod tests {
             ],
             reasons: None,
             machines: None,
+            phone_after: None,
         };
         let env: Vec<(String, String)> = std::env::vars().collect();
         let n = Notifier::start_on(&cfg, env, System::Linux).unwrap();
@@ -1412,6 +1419,7 @@ mod tests {
             ],
             reasons: None,
             machines: None,
+            phone_after: None,
         };
         let env: Vec<(String, String)> = std::env::vars().collect();
         let n = Notifier::start_on(&cfg, env, System::Linux).unwrap();

@@ -48,6 +48,7 @@ keeps it there with no window open.
 
 - **Now** starts with what needs you: a question or a permission prompt, in the agent's
   own words. Below it is each project, and what every agent in it is doing.
+  Wherever you are on the page, another one that needs you says so at the top.
 - **A terminal** shows its screen as it is, live, and scrolls back. The row of keys has
   what agents ask for: `Esc`, `1` to `4`, the arrows, Enter, Tab and Ctrl-C. The box
   below is for messages: write one and send it, and with nothing in it the button
@@ -69,6 +70,31 @@ the phone, and it is the phone's again. An agent that fills the screen, as Claud
 does, keeps its conversation to itself, so a finger turns the mouse wheel for it: what
 you scroll to on the phone is what the computer shows too.
 
+## Told when an agent needs you
+
+Tap **Turn on** where the page offers to have the phone buzz, or tap the computer's name
+on Now and do it there. The browser asks whether Odnu may, and a first notification comes
+at once, to try it. From then on the phone buzzes when an agent needs you, locked and with
+the page closed: which agent, where, and its question in its own words. A tap opens its
+terminal. It hears of the same things as the computer ([Notifications](notifications.md)
+lists them, and says how to have fewer), but not from the terminals of other machines.
+
+**It is quiet while you're at the computer.** A phone hears of something once nobody has
+typed in Odnu there for two minutes, if it still needs you by then, and fifteen seconds
+after the computer at the earliest. What finishes while you're there, it doesn't tell you
+of. Under `[notify]` in the config, `phone_after = 30` waits for thirty seconds without
+typing instead, and `phone_after = 0` has the phone buzz at once, wherever you are.
+
+A notification goes the way every site's do, through the service of the browser's maker:
+Google's for Chrome, Apple's for Safari, Mozilla's for Firefox. Odnu encrypts it for your
+phone's browser before it leaves the computer, so the service sees that one came for this
+phone and when, not what it says. It takes `curl` on the computer.
+
+- On an iPhone, only the app on the Home Screen can get them, not a tab in Safari.
+- If the first one doesn't come, look in the phone's settings whether the browser, or
+  Odnu once it is on the Home screen, may show notifications. If they come late, let it
+  run in the background there: some phones put apps to sleep to save battery.
+
 ## Who can use it
 
 A phone gets in once, with a code from `odnu phone`: eight characters, good for ten
@@ -82,7 +108,7 @@ another phone:
 ```console
 $ odnu phone ls
 The page is on, at https://box.tail1234.ts.net
-p1   Pixel 9                      paired 3d ago, open now
+p1   Pixel 9                      paired 3d ago, open now, gets notifications
 p2   iPad                         paired 40d ago, seen 12d ago
 $ odnu phone unpair iPad
 iPad is unpaired, from now.
@@ -128,8 +154,6 @@ can tell with Tailscale, and not with others.
 
 ## Not yet
 
-- **No notifications of its own.** Until it has them, a `command` under
-  [`[notify]`](notifications.md) can reach your phone.
 - The app has no lock of its own, besides the phone's.
 - The terminals of [other machines](other-machines.md) aren't on it: run `odnu phone`
   on each.

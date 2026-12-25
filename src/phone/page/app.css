@@ -247,6 +247,7 @@ code { font-family: var(--mono); font-size: 0.86em; color: var(--bright); }
 .off .act { flex: none; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
 .part { margin-top: 32px; }
+.told { margin: 14px 0 52px; }
 .part > h2 { padding-bottom: 8px; border-bottom: 1px solid var(--rule-2); }
 
 .one { padding-top: 20px; }
@@ -311,6 +312,10 @@ dialog .list button.bad { color: var(--red); }
 #said { position: fixed; z-index: 5; inset: auto 12px calc(var(--tabs) + var(--low) + 14px); max-width: 616px; margin: 0 auto; pointer-events: none; }
 #said div { padding: 13px 16px; border: 1px solid var(--rule-2); border-radius: 9px; background: #1b222b; color: var(--bright); font-size: 15px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.5); animation: rise 0.16s ease-out; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; }
 #said div[data-is="bad"] { border-color: #6b302c; }
+/* One needs you while you're at something else here */
+.nudge { position: fixed; z-index: 4; inset: calc(env(safe-area-inset-top, 0px) + 66px) 10px auto; max-width: 620px; margin: 0 auto; animation: rise 0.16s ease-out; }
+.nudge .need { margin: 0; box-shadow: 0 6px 24px rgb(0 0 0 / 0.6); }
+.nudge .need p { font-size: 18px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .away { margin: calc(-26px - env(safe-area-inset-top, 0px)) calc(-1 * var(--side)) 22px; padding: calc(12px + env(safe-area-inset-top, 0px)) var(--side) 12px; background: #2a1513; color: #ffc9c4; font-size: 15px; }
 .one > .away { margin-top: -20px; padding-top: 12px; }
 

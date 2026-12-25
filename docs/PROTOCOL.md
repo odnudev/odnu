@@ -49,7 +49,7 @@ should keep.
 |---|---|---|
 | `hello` | `client?` | `server, version, protocol, features[], methods[], instance` (this server process's own name, to know it again through another machine's command; absent before 0.21) |
 | `rpc.methods` | — | `[{name, summary}]` |
-| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running, notify[], notify_machines{}` (where notifications go: `notify-send`, `osascript`, `windows`, `command`; and how each other machine followed for them is: `up`, `this machine`, or why it can't be reached; none from a server before 0.21) |
+| `server.status` | — | `version, protocol, pid, uptime_ms, socket, terminals, running, notify[], notify_machines{}` (where notifications go: `notify-send`, `osascript`, `windows`, `command`, `phone` when one is told; and how each other machine followed for them is: `up`, `this machine`, or why it can't be reached; none from a server before 0.21) |
 | `server.stop` | `kill?` | `{stopping: true, running, terminals: "kept" \| "ended"}`. By default every terminal keeps running, and the next server takes it over (feature `survive`). With `kill`, every terminal's session is ended (HUP, then TERM after 1 s, then KILL after 2 s) and none comes back. Then the server exits. A server from before 0.9 replies `{stopping: true}` only, and ends every terminal. One server runs per socket: a server started while the last one is still stopping waits for it. |
 
 ### Terminals
@@ -578,12 +578,12 @@ listens on `127.0.0.1`, and a private network in front of it carries it to the p
 
 | method | params | result |
 |---|---|---|
-| `phone.status` | — | `on, port, url, error?, pairing: {expires_ms} \| null, phones[]`: whether the page is on, the port it listens on (null when it doesn't, `error` then saying why if it should), the address phones reach it at, whether a code waits to be used, and each paired phone's `id, name, paired_ms, seen_ms, open` (it has the page open now) |
+| `phone.status` | — | `on, port, url, error?, pairing: {expires_ms} \| null, phones[]`: whether the page is on, the port it listens on (null when it doesn't, `error` then saying why if it should), the address phones reach it at, whether a code waits to be used, and each paired phone's `id, name, paired_ms, seen_ms, open` (it has the page open now) and `notified` (it is told when a terminal needs you) |
 | `phone.on` | `port?` (default: the last one used, else 7501; 0: any free one), `url?` (the address phones reach it at: `https://HOST[:PORT]` and nothing after it, or plain http for `localhost`), `parent?` (the terminal the client runs in) | as `phone.status`. It stays on for the next server too |
 | `phone.off` | — | as `phone.status`. Forgets `url`, and keeps the phones |
 | `phone.pair` | `parent?` | `code, expires_ms, url`: a code that pairs one phone, in ten minutes and five tries. A new one ends the one before it. Refused (`2`) while the page is off |
 | `phone.unpair` | `id` (its id or name) or `all` | `unpaired[]` (`id, name`). What it has open closes at once |
-| `phone.log` | `limit?` (default 50) | what phones did, the latest last: `at_ms, phone, name, did` (a method, or `paired`), its parameters, with `text_chars` in place of a `text`, and `failed` when it was refused |
+| `phone.log` | `limit?` (default 50) | what phones did, the latest last: `at_ms, phone, name, did` (a method, `paired`, or `notify` with `on`), its parameters, with `text_chars` in place of a `text`, and `failed` when it was refused |
 
 `phone.on` and `phone.pair` are refused (`-32602`) for a `parent` that is an agent's
 terminal.
@@ -600,8 +600,12 @@ is `{"refused": WHY}`.
 |---|---|
 | `POST /pair` | `{code, name?}`: pairs the phone: `{id, name, key}`, `key` being the half for the header, with the other in a cookie. A phone that sends the key it has gets a new one, and stays the phone it was |
 | `POST /rpc` | `{method, params?}`: one call of this protocol, answered with `{result}` or `{error: {code, message}}`. Only what the page uses: `terminal.run` (its `env` left out), `send`, `keys`, `scroll`, `resize`, `ack`, `kill`, `restart`, `rm` and `merge`, `turns.list`, `diff` and `review`, `phone.status` and `unpair`. `resize` and `scroll` are for a terminal the phone has a `/screen` of: the size is lent to that stream, and without `rows` and `cols` it goes back. `turns.list` without a `turn` has `ran_count` in place of each turn's `ran` |
-| `GET /events` | a stream of notifications as `text/event-stream`: `phone.hello` (`id, name` of the phone, `machine, version, now_ms`), `events.resync` with every terminal, then `event`s. Each terminal has `board` too: its `group` on the board (`needs`, `working`, `review`, `idle`), the board's `words` for it and since when (`since_ms`), and whether it's an `agent`. It renews the cookie |
+| `GET /events` | a stream of notifications as `text/event-stream`: `phone.hello` (`id, name` of the phone, `notified`, `machine, version, now_ms`), `events.resync` with every terminal, then `event`s. Each terminal has `board` too: its `group` on the board (`needs`, `working`, `review`, `idle`), the board's `words` for it and since when (`since_ms`), and whether it's an `agent`. It renews the cookie |
 | `GET /screen?id=ID&lines=N` | a stream of one terminal's lines (as `terminal.history`, `N` of scrollback, at most 1,000). With `&rows=R&cols=C`, at that size, lent to the phone until the stream ends. Each `phone.screen` has `rows, cols, cursor?, alternate_screen, mouse` and how to make the lines from those before: take `drop` off the front, make it `total` long, and put each `[index, line]` of `set` in its place. The first makes them from none. `phone.gone` (`message`) says there is no such terminal, and ends it |
+| `POST /notify` | whether this phone is told when a terminal needs you: `{key, on, away_s}`, `key` being the one to make a browser's push subscription with (`applicationServerKey`) and `away_s` how long nobody must have typed at the computer (`phone_after`). `{subscription}`, as the browser's `toJSON()` has it, turns it on or changes where, and `{off: true}` turns it off. With `test: true` a message goes there first, and if it can't, nothing changes and the refusal (`502`) says why |
+
+A message to a phone is a Web Push one (RFC 8030, 8188, 8291 and 8292). It says, in JSON,
+`title`, `body`, the terminal's `id` and since when (`at_ms`), or has `test: true`.
 
 Both streams say `phone.beat` (`now_ms`) every 15 seconds.
 

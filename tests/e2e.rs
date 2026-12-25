@@ -11019,6 +11019,378 @@ fn a_terminal_has_a_phones_size_only_while_the_phone_shows_it() {
     assert!(!log.contains("resize") && !log.contains("scroll"), "{log}");
 }
 
+/// A push service as Google, Apple and Mozilla have them: it takes messages for a phone's
+/// browser, which only that browser can read.
+struct PushService {
+    port: u16,
+    came: std::sync::mpsc::Receiver<Pushed>,
+}
+
+/// A message as the service has it: when it came, its head, and what is encrypted.
+struct Pushed {
+    at: Instant,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Pushed {
+    fn header(&self, name: &str) -> &str {
+        let mut lines = self.head.lines();
+        lines
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+            .unwrap_or_else(|| panic!("no {name} in {}", self.head))
+    }
+
+    /// Whether it is about terminal `id`, as only the phone can tell from outside.
+    fn is_about(&self, id: &str) -> bool {
+        let name = [&PushKeys::AUTH, id.as_bytes()].concat();
+        let sum = ring::digest::digest(&ring::digest::SHA256, &name);
+        self.header("Topic") == b64url(&sum.as_ref()[..18])
+    }
+}
+
+impl PushService {
+    /// It answers each message with the next of `answers`, then always with the last.
+    fn start(answers: &'static [&'static str]) -> PushService {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, came) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, c) in listener.incoming().enumerate() {
+                let mut c = BufReader::new(c.unwrap());
+                let at = Instant::now();
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if c.read_line(&mut head).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .map_or(0, |n| n.parse().unwrap());
+                let mut body = vec![0; length];
+                c.read_exact(&mut body).unwrap();
+                let answer = answers[n.min(answers.len() - 1)];
+                let answer = format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n");
+                c.get_mut().write_all(answer.as_bytes()).unwrap();
+                if tx.send(Pushed { at, head, body }).is_err() {
+                    return;
+                }
+            }
+        });
+        PushService { port, came }
+    }
+
+    fn next(&self, what: &str) -> Pushed {
+        let next = self.came.recv_timeout(Duration::from_secs(30));
+        next.unwrap_or_else(|_| panic!("no message {what}"))
+    }
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// What a phone's browser makes for an address of its own at the push service, and reads
+/// a message with: one only, `ring` using a private key once.
+struct PushKeys {
+    private: ring::agreement::EphemeralPrivateKey,
+    public: Vec<u8>,
+}
+
+impl PushKeys {
+    const AUTH: [u8; 16] = [9; 16];
+
+    fn make() -> PushKeys {
+        let random = ring::rand::SystemRandom::new();
+        let kind = &ring::agreement::ECDH_P256;
+        let private = ring::agreement::EphemeralPrivateKey::generate(kind, &random).unwrap();
+        let public = private.compute_public_key().unwrap().as_ref().to_vec();
+        PushKeys { private, public }
+    }
+
+    /// As `PushSubscription.toJSON()` has it.
+    fn at(&self, service: &PushService, path: &str) -> Value {
+        json!({
+            "endpoint": format!("http://127.0.0.1:{}/{path}", service.port),
+            "keys": {"p256dh": b64url(&self.public), "auth": b64url(&PushKeys::AUTH)},
+        })
+    }
+
+    /// What a message says, by RFC 8291 and RFC 8188.
+    fn read(self, message: &Pushed) -> Value {
+        use ring::{aead, agreement, hkdf};
+        struct Len(usize);
+        impl hkdf::KeyType for Len {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+        let made = |salt: &[u8], from: &[u8], info: &[&[u8]], n: usize| {
+            let mut out = vec![0; n];
+            let key = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(from);
+            key.expand(info, Len(n)).unwrap().fill(&mut out).unwrap();
+            out
+        };
+        let (salt, rest) = message.body.split_at(16);
+        assert_eq!(rest[..5], [0, 0, 16, 0, 65], "one record, and a key");
+        let (theirs, sealed) = rest[5..].split_at(65);
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, theirs);
+        let secret = agreement::agree_ephemeral(self.private, &peer, |shared| {
+            let info: [&[u8]; 3] = [b"WebPush: info\0", &self.public, theirs];
+            made(&PushKeys::AUTH, shared, &info, 32)
+        })
+        .unwrap();
+        let key = made(salt, &secret, &[b"Content-Encoding: aes128gcm\0"], 16);
+        let nonce = made(salt, &secret, &[b"Content-Encoding: nonce\0"], 12);
+        let key = aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap();
+        let nonce = aead::Nonce::try_assume_unique_for_key(&nonce).unwrap();
+        let mut sealed = sealed.to_vec();
+        let said = aead::LessSafeKey::new(key)
+            .open_in_place(nonce, aead::Aad::empty(), &mut sealed)
+            .expect("sealed for this phone");
+        let end = said.iter().rposition(|b| *b != 0).unwrap();
+        assert_eq!(said[end], 2, "the last record");
+        serde_json::from_slice(&said[..end]).unwrap()
+    }
+}
+
+/// A terminal, and what an agent in it would report of itself.
+fn agent_that(s: &Server, name: &str) -> impl Fn(Value) -> String + use<> {
+    let id = first_field(&s.ok(&["run", "--bg", "--name", name, "--", "sleep", "600"]));
+    let socket = s.socket();
+    move |says: Value| {
+        let mut params = json!({"id": id, "source": "test"});
+        for (k, v) in says.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        let r = Rpc::connect_to(&socket).call("status.report", params);
+        assert_eq!(r["result"]["id"], json!(id), "{r}");
+        id.clone()
+    }
+}
+
+#[test]
+fn a_phone_that_asked_is_told_what_needs_you_and_only_it_can_read_that() {
+    // The phone is the only one told: a Mac always has a desktop to tell too.
+    let s = Server::start("[notify]\ndesktop = false\nphone_after = 0\n");
+    let b = paired_phone(&s);
+    let service = PushService::start(&["201 Created"]);
+    let ask = |more: Value| b.post("/notify", &more).json();
+    Browser::new(b.port).pair(&phone_code(&s), "iPad");
+    let notified = || {
+        let status = b.call("phone.status", json!({})).json();
+        let phones = status["result"]["phones"].as_array().unwrap().clone();
+        phones
+            .iter()
+            .map(|p| p["notified"] == true)
+            .collect::<Vec<_>>()
+    };
+    let ways = || Rpc::connect(&s).call("server.status", json!({}))["result"]["notify"].clone();
+    let key = ask(json!({}))["key"].as_str().unwrap().to_string();
+    assert_eq!((notified(), ways()), (vec![false, false], json!([])));
+    // Asked with a test: that one comes at once.
+    let keys = PushKeys::make();
+    let on = ask(json!({"subscription": keys.at(&service, "one"), "test": true}));
+    assert_eq!(on, json!({"key": key, "on": true, "away_s": 0}));
+    assert_eq!((notified(), ways()), (vec![true, false], json!(["phone"])));
+    let first = service.next("to test it");
+    assert!(
+        first.head.starts_with("POST /one HTTP/1.1"),
+        "{}",
+        first.head
+    );
+    for (name, value) in [
+        ("Content-Encoding", "aes128gcm"),
+        ("TTL", "43200"),
+        ("Urgency", "high"),
+    ] {
+        assert_eq!(first.header(name), value);
+    }
+    let signed = first.header("Authorization");
+    assert!(signed.starts_with("vapid t=ey") && signed.ends_with(&format!(", k={key}")));
+    assert_eq!(keys.read(&first)["title"], "Notifications are on");
+    // An agent asks something: the phone hears which and what, and the service neither.
+    let claude = agent_that(&s, "claude");
+    let keys = PushKeys::make();
+    ask(json!({"subscription": keys.at(&service, "two")}));
+    let question = "Which database, the one with 4111?";
+    let id = claude(json!({"state": "blocked", "kind": "question", "msg": question}));
+    let asked = service.next("about the question");
+    assert!(asked.head.starts_with("POST /two ") && asked.is_about(&id));
+    let whole = [asked.head.as_bytes(), &asked.body].concat();
+    let shown = |words: &str| whole.windows(words.len()).any(|w| w == words.as_bytes());
+    assert!(!shown("4111") && !shown("claude") && !shown("question"));
+    assert_eq!(asked.body.len(), first.body.len(), "as long as any other");
+    let said = keys.read(&asked);
+    assert_eq!((&said["id"], &said["body"]), (&json!(id), &json!(question)));
+    let title = said["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("claude") && title.ends_with("has a question"),
+        "{title}"
+    );
+    // The computer says that it is told. The record has that it asked, and not where.
+    let listed = s.ok(&["phone", "ls"]);
+    assert_eq!(listed.matches("gets notifications").count(), 1, "{listed}");
+    let log = s.ok(&["phone", "log"]);
+    assert!(
+        log.contains("asked to be told when an agent needs you"),
+        "{log}"
+    );
+    let kept = std::fs::read_to_string(s.dir.join("state/default.phone.log")).unwrap();
+    assert!(!kept.contains("127.0.0.1"), "{kept}");
+    // Told no more, it hears nothing of the next: only of what comes after it asked again.
+    assert_eq!(ask(json!({"off": true}))["on"], false);
+    let codex = agent_that(&s, "codex");
+    codex(json!({"state": "blocked"}));
+    let keys = PushKeys::make();
+    ask(json!({"subscription": keys.at(&service, "three"), "test": true}));
+    let next = service.next("to test it again");
+    assert_eq!(keys.read(&next)["title"], "Notifications are on");
+    // Nor does one while the page is off, or once it is unpaired.
+    let mut rpc = Rpc::connect(&s);
+    rpc.call("phone.off", json!({}));
+    assert_eq!(ways(), json!([]));
+    rpc.call("phone.on", json!({}));
+    assert_eq!(ways(), json!(["phone"]));
+    s.ok(&["phone", "unpair", "--all"]);
+    assert_eq!(ways(), json!([]));
+}
+
+#[test]
+fn a_browser_that_gave_its_address_up_is_told_no_more() {
+    let s = Server::start("[notify]\nphone_after = 0\n");
+    let b = paired_phone(&s);
+    // It doesn't know the address at first: it has only just given it out.
+    let service = PushService::start(&[
+        "410 Gone",
+        "201 Created",
+        "410 Gone",
+        "410 Gone",
+        "403 Forbidden",
+    ]);
+    let notified =
+        || b.call("phone.status", json!({})).json()["result"]["phones"][0]["notified"].clone();
+    let to = PushKeys::make().at(&service, "old");
+    b.post("/notify", &json!({"subscription": to, "test": true}));
+    assert_eq!(notified(), true);
+    let claude = agent_that(&s, "claude");
+    claude(json!({"state": "blocked"}));
+    // Asked again ten seconds later, the service knows it no better.
+    s.eventually("it to be let go", Duration::from_secs(40), || {
+        (notified() != false).then(|| "still told".into())
+    });
+    assert_eq!(service.came.try_iter().count(), 4, "asked twice each time");
+    // A test that the service doesn't take turns nothing on, and says why.
+    let a = b.post("/notify", &json!({"subscription": to, "test": true}));
+    let why = a.json()["refused"].as_str().unwrap().to_string();
+    assert_eq!(
+        (a.status, why.contains("answered 403")),
+        (502, true),
+        "{why}"
+    );
+    assert_eq!(notified(), false);
+    // What isn't a push service's address goes no further, whatever curl would make of it.
+    for endpoint in [
+        "file:///etc/passwd",
+        "http://push.example/x",
+        "https://push.example/\"\nurl = \"file:///etc/passwd",
+    ] {
+        let mut to = to.clone();
+        to["endpoint"] = json!(endpoint);
+        let a = b.post("/notify", &json!({"subscription": to, "test": true}));
+        assert_eq!(a.status, 400, "{endpoint}: {}", a.body);
+    }
+    assert_eq!(notified(), false);
+}
+
+/// The computer tells whoever is at it: a phone hears of what still waits once nobody
+/// has typed there for a while, and of an agent that is done if nobody has since.
+#[test]
+fn a_phone_stays_quiet_while_someone_types_at_the_computer() {
+    const AWAY: Duration = Duration::from_secs(3);
+    let s = Server::start("[notify]\nphone_after = 3\n");
+    let b = paired_phone(&s);
+    let mut other = Browser::new(b.port);
+    other.pair(&phone_code(&s), "iPad");
+    let service = PushService::start(&["201 Created"]);
+    let (keys, others) = (PushKeys::make(), PushKeys::make());
+    let tells = |b: &Browser, to: Value| b.post("/notify", &json!({"subscription": to}));
+    tells(&b, keys.at(&service, "b"));
+    tells(&other, others.at(&service, "other"));
+    let [waits, answered, asks_twice, finished, alone, typed_into] =
+        ["waits", "answered", "asks", "finished", "alone", "mine"].map(|n| agent_that(&s, n));
+    let mut rpc = Rpc::connect(&s);
+    let mine = typed_into(json!({"state": "idle"}));
+    let opened = rpc.call("wrap.open", json!({"argv": ["agent"], "cwd": s.dir}));
+    let wrapped = opened["result"]["id"].as_str().unwrap().to_string();
+    // Keys as a window of Odnu's passes them on, or `odnu wrap` in a terminal of your own.
+    let mut types = |in_wrap: bool| {
+        let at = Instant::now();
+        let r = match in_wrap {
+            false => rpc.call("terminal.send", json!({"id": mine, "data": "eA=="})),
+            true => rpc.call("wrap.typed", json!({"id": wrapped, "data": "eA=="})),
+        };
+        assert!(r["error"].is_null(), "{r}");
+        at
+    };
+    let mut last = types(false);
+    let working = json!({"state": "working"});
+    waits(json!({"state": "blocked", "msg": "This one waits"}));
+    answered(json!({"state": "blocked", "msg": "soon answered"}));
+    asks_twice(json!({"state": "blocked", "kind": "question", "msg": "This?"}));
+    finished(json!({"state": "done", "msg": "seen at the computer"}));
+    // One asks the same in other words, and one something else.
+    waits(working.clone());
+    let waiting = waits(json!({"state": "blocked", "msg": "It still waits"}));
+    asks_twice(working.clone());
+    let asking = asks_twice(json!({"state": "blocked", "kind": "permission", "msg": "And that?"}));
+    answered(working);
+    let (began, mut longest) = (last, Duration::ZERO);
+    let each = AWAY + Duration::from_secs(1);
+    while began.elapsed() < each * 2 {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = types(began.elapsed() > each);
+        longest = longest.max(now - last);
+        last = now;
+    }
+    // Each phone hears of both that wait, once, in their latest words.
+    let four: Vec<Pushed> = (0..4).map(|_| service.next("about what waits")).collect();
+    // A machine that stood still for that long can't tell.
+    let quiet = four.iter().all(|m| m.at >= last + AWAY);
+    assert!(quiet || longest >= AWAY, "told while someone typed");
+    let to = |path: &str, id: &str| {
+        let its = |m: &&Pushed| m.head.starts_with(&format!("POST /{path} ")) && m.is_about(id);
+        four.iter().find(its).expect("both phones hear of both")
+    };
+    to("b", &waiting);
+    to("other", &asking);
+    assert_eq!(keys.read(to("b", &asking))["body"], "And that?");
+    assert_eq!(others.read(to("other", &waiting))["body"], "It still waits");
+    // Nobody types any more. The window left open takes what is done as seen, and a
+    // script sends to another terminal: neither is someone at the computer.
+    other.post("/notify", &json!({"off": true}));
+    let keys = PushKeys::make();
+    tells(&b, keys.at(&service, "b"));
+    let at = Instant::now();
+    let id = alone(json!({"state": "done", "msg": "all green"}));
+    s.ok(&["ack", &id]);
+    s.ok(&["send", &mine, "from a script"]);
+    let next = service.next("about the one that is done");
+    assert!(
+        next.at >= at + AWAY,
+        "whoever is there had no time to see to it"
+    );
+    let said = keys.read(&next);
+    assert_eq!(
+        (&said["id"], &said["body"]),
+        (&json!(id), &json!("all green"))
+    );
+}
+
 #[test]
 fn a_phone_can_do_what_its_page_does_and_no_more() {
     let s = Server::start("");

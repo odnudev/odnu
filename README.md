@@ -60,8 +60,8 @@ checkpoints miss files that shell commands changed. Odnu records every turn as i
 - **Status from the agents themselves.** Claude Code and Codex report theirs over OSC
   7501, and Odnu infers it for an agent that doesn't, so you see which one needs you.
 - **On your phone too.** `odnu phone` puts what needs you, every terminal, and Keep and
-  Undo for each turn on your phone, over a private network of your own.
-  [How](https://odnu.dev/docs/phone.html).
+  Undo for each turn on your phone, over a private network of your own. It buzzes when an
+  agent needs you and you're away. [How](https://odnu.dev/docs/phone.html).
 - **Already use tmux or Herdr? Keep it.** `odnu wrap -- claude` in any pane records that
   agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
 - **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
