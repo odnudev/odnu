@@ -106,15 +106,16 @@ class Odnu:
             raise AssertionError(f"{method}: {answer['error']}")
         return answer["result"]
 
-    def run(self, name, *argv, cwd=None):
+    def run(self, name, *argv, cwd=None, options=()):
         """Start a program, and give its terminal's id."""
         started = self(
-            "run", "--bg", "--name", name, "--cwd", str(cwd or self.app), "--", *argv
+            *("run", "--bg", "--name", name, "--cwd", str(cwd or self.app)),
+            *(*options, "--", *argv),
         )
         return started.split()[0]
 
-    def agent(self, name):
-        t = self.run(name, *AGENT)
+    def agent(self, name, *options):
+        t = self.run(name, *AGENT, options=options)
         eventually(f"{name} to be ready", lambda: self.get(t)["summary"] == "idle")
         return t
 
@@ -333,6 +334,17 @@ class Page:
         self.tap("Redo", foot)
         expect(foot).to_contain_text("Kept")
         self.assertEqual(file.read_text(), "MUTED = 1\n")
+
+    def test_a_turn_in_a_worktree_goes_by_its_project(self):
+        page, odnu = self.page, self.odnu
+        own = odnu.agent("copy", "--worktree")
+        odnu.task(own, "Say hello", "[write hello.py: print(1)]")
+        self.enter()
+        self.go("#/turns")
+        card = page.locator("li.turn", has_text="Say hello")
+        expect(card).to_contain_text("copy · app · waits for you")
+        card.locator("a").first.tap()
+        expect(page.locator("header.bar")).to_contain_text("copy · app")
 
     def test_an_undo_beside_an_agent_at_work_asks_first(self):
         page, odnu = self.page, self.odnu
