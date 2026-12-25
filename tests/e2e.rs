@@ -3240,11 +3240,22 @@ fn a_reviewer_agent_takes_the_other_agents_turns_and_answers_with_notes() {
             (turns.len() < 3 || turns[2]["review"] != "unreviewed").then(|| format!("{turns:?}"))
         },
     );
+    // A board says which turn it reads, out of a task that starts with who it is.
+    let t = s.get(&rev);
+    assert_eq!(t["brief"]["input"], "alpha turn 1", "{t}");
     std::fs::write(&hold, "").unwrap();
     s.eventually("three reviews", Duration::from_secs(20), || {
         let notes = notes_of(&s, &alpha);
         (notes.iter().filter(|n| !n.is_empty()).count() < 3).then(|| format!("{notes:?}"))
     });
+    // Done with them, it is nothing to look at: its answers are on the turns.
+    let mut t = Value::Null;
+    s.eventually("the reviewer done", Duration::from_secs(10), || {
+        t = s.get(&rev);
+        (t["summary"] != "done").then(|| t.to_string())
+    });
+    assert_eq!(t["attention"], Value::Null, "{t}");
+    assert_eq!(t["brief"]["input"], "alpha turns 2 and 3", "{t}");
     let by = format!("rev {rev}");
     for notes in notes_of(&s, &alpha) {
         assert_eq!(
@@ -3830,6 +3841,14 @@ fn each_project_has_its_own_reviewer() {
         (t[0]["review"] != "kept").then(|| format!("{t:?}"))
     });
     assert!(notes_of(&s, &gamma)[0].is_empty());
+    // Done with their reviews, neither needs anyone to look.
+    let still_to_see = |r: &str| {
+        let t = s.get(r);
+        (t["summary"] != "done" || t["attention"] != Value::Null).then(|| t.to_string())
+    };
+    for r in [&rev_app, &rev_api] {
+        s.eventually("done", Duration::from_secs(10), || still_to_see(r));
+    }
     // Another marked in app takes app's place; api's stays.
     let second = reviewer_agent(&s, "second", &s.worktree(&app, "second"), &[]);
     assert_eq!(s.get(&rev_app)["reviewer"], Value::Null);
@@ -3841,6 +3860,10 @@ fn each_project_has_its_own_reviewer() {
         s.ok(&["reviewer"]),
         format!("reviewer: second {second}\nwaiting: nothing\n")
     );
+    // Reviewers no more, they don't come to need anyone for what they did as one.
+    for r in [&rev_app, &rev_api] {
+        assert_eq!(still_to_see(r), None);
+    }
     // Asked about a turn in a project with no reviewer, it says how to get one.
     let out = s.cli(&["ask", &beta, "1"]);
     assert!(
@@ -8634,9 +8657,7 @@ fn the_tui_merges_the_worktree_of_the_terminal_on_screen_and_of_a_card_on_the_bo
     prefixed("b");
     screen_has("M merge");
     s.ok(&["send", &tui, "--no-enter", "M"]);
-    screen_has(&format!(
-        "what it left uncommitted committed, then odnu/agent merged into {branch} as "
-    ));
+    screen_has("1 file, with what it hadn't committed");
     assert_eq!(
         std::fs::read_to_string(repo.join("two.txt")).unwrap(),
         "two\n"

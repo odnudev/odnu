@@ -1109,6 +1109,14 @@ async function review(t, action, force = false) {
   return false;
 }
 
+/** The project a turn was in. A worktree goes by the repository it was made from, as on
+    Now. */
+function workedOn(t) {
+  const tree = at.terms.get(t.terminal)?.worktree;
+  const root = tree?.path === t.repo && tree?.repo ? tree.repo : t.repo;
+  return root?.split("/").at(-1);
+}
+
 function turnCard(t, after, whose = true) {
   const n = leading(t.notes);
   const act = (action) => async (e) => {
@@ -1119,7 +1127,7 @@ function turnCard(t, after, whose = true) {
   return h("li.turn", null,
     h("a", { href: `#/turn/${encodeURIComponent(t.terminal)}/${t.turn}` },
       h("div.top", null,
-        h("span", null, [whose && t.name, whose && t.repo?.split("/").at(-1), !whose && `turn ${t.turn}`, stands(t)].filter(Boolean).join(" · ")),
+        h("span", null, [whose && t.name, whose && workedOn(t), !whose && `turn ${t.turn}`, stands(t)].filter(Boolean).join(" · ")),
         h("time", null, age(t.ended_ms ?? t.started_ms))),
       h("p.asked", null, asked(t)),
       h("p.did", null, did(t)),
@@ -1231,7 +1239,7 @@ function oneTurn(id, number) {
   function build() {
     const at_ = at.terms.get(id);
     const back = `#/t/${encodeURIComponent(id)}`;
-    const top = bar(at_ ? back : "#/turns", h("div", null, h("b", null, `Turn ${turn}`), h("small", null, [t?.name ?? at_?.name, t?.repo?.split("/").at(-1)].filter(Boolean).join(" · "))));
+    const top = bar(at_ ? back : "#/turns", h("div", null, h("b", null, `Turn ${turn}`), h("small", null, [t?.name ?? at_?.name, t && workedOn(t)].filter(Boolean).join(" · "))));
     if (el.firstChild !== page) el.firstChild.remove();
     el.prepend(top);
     if (!t) {

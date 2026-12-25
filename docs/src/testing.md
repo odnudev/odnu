@@ -326,10 +326,21 @@ publishes. What they check:
   changed, over 3,000 random changes. Others read the page's own source: it calls only
   what a phone may, puts nothing on the page as HTML, and every file it names is served.
   How it draws a terminal's line, and what it shows of a message while it isn't open,
-  have tests of their own, in Node (`tests/phone/`). Clicking and scrolling through the
-  page is by hand, in Chrome and in WebKit, Safari's engine, at a phone's size, as is
-  `odnu phone` with a real Tailscale: two of them on one machine, with Tailscale's own
-  test control server.
+  have tests of their own, in Node (`tests/phone/`). By hand: `odnu phone` with a real
+  Tailscale, two of them on one machine, with Tailscale's own test control server.
+- **The phone's page, as a thumb uses it** (`tests/phone/browsers.py`): in Chromium and in
+  WebKit, Safari's engine, at a phone's size, against a server with stand-in agents. A
+  code lets the phone in, and unpaired it is at the door. Undo asks first over a later
+  change, or beside an agent at work in the same folder, and Redo and Keep are there. A
+  name, an output or a diff that looks like HTML is only text. A shell started there takes
+  ten quick taps in order, and 20,000 lines go by. A link over two lines is whole, and a
+  message half written stays. One that ended says so, is folded away and starts again. A
+  terminal has the phone's size while the phone shows it and is awake, on its side and
+  with larger letters too, and its own after. A finger turns the wheel of a program that
+  fills the screen, as far as it goes itself. The page says when the computer is away,
+  opens with it off, and is back by itself. Another terminal that needs you says so at
+  the top, and a reviewer that stopped is started from there. Notifications are turned on,
+  tried and turned off, in Chromium with a stand-in for its push service.
 - **Telling a phone:** with stand-ins for its browser and the push service that reaches it.
   A test comes at once. A question comes with the agent's name and in its own words, for
   whoever has the browser's keys: on the way neither shows, and every message is as long
@@ -364,7 +375,8 @@ publishes. What they check:
   which takes its input as it comes, so a task past the 1024 bytes a macOS terminal
   holds of a line arrives whole) marked as the reviewer while another agent works: the first turn goes to it at
   once, the next two come in while it reviews and go as one task, and it reads each
-  with `odnu show` and answers each with `odnu note`. The review queue names it.
+  with `odnu show` and answers each with `odnu note`. A board says which turns it is
+  reading, and once it is done with them it needs no one. The review queue names it.
   Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
   undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
   `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
@@ -382,8 +394,9 @@ publishes. What they check:
   had stopped, reviews the next turn with a task that names what its `--allowedTools`
   let it run, and refuses outside any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
   make projects (a build among them, with any arguments), Claude Code's flags,
-  reading those rules back from a reviewer's command line, and the task's words for
-  them. Each task names the
+  reading those rules back from a reviewer's command line, the task's words for
+  them, the turns read back out of a task, and that a reviewer let go doesn't need you
+  for what it had finished. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A

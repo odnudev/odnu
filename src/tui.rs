@@ -1936,16 +1936,17 @@ impl Ui {
         let v = self.call("terminal.merge", json!({"id": t.id})).await?;
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let files = v["files"].as_u64().unwrap_or(0);
-        let first = match v["committed"] == true {
-            true => "what it left uncommitted committed, then ",
-            false => "",
-        };
+        // The merge first: a narrow window cuts the end off.
         self.flash(format!(
-            "{first}{} merged into {} as {}: {files} file{}",
+            "{} merged into {} as {}: {files} file{}{}",
             s("branch"),
             s("into"),
             s("commit"),
-            if files == 1 { "" } else { "s" }
+            if files == 1 { "" } else { "s" },
+            match v["committed"] == true {
+                true => ", with what it hadn't committed",
+                false => "",
+            }
         ));
         Ok(())
     }

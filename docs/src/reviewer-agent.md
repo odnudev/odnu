@@ -48,13 +48,17 @@ waiting: nothing
 - **Free means:** running, no turn open, settled (idle, done or error), and nothing
   typed into it for 2 s, so a task never lands in the middle of yours.
 - **Its tasks come from Odnu.** It says `reviewer` in the sidebar, on the board, in
-  its pane's title and in `odnu ls`. An Enter typed into it waits for a second one,
-  so a task meant for another agent isn't sent to it by mistake (answering its own
-  menu isn't held). The task tells it its own name and id, so it knows its own work
-  when it shows up in another agent's turn.
+  its pane's title and in `odnu ls`, and the board and [your phone](phone.md) say
+  which turns it is reading (`claude turns 2 and 3`). An Enter typed into it waits for
+  a second one, so a task meant for another agent isn't sent to it by mistake
+  (answering its own menu isn't held). The task tells it its own name and id, so it
+  knows its own work when it shows up in another agent's turn.
 - **Its answer is a note.** A note from its terminal on a turn it was given takes that
   turn off its hands. A turn it ends without one gets a note from Odnu saying there
   was no review, and so does a task it hasn't started on after a minute.
+- **Finishing, it doesn't need you.** What it found is on the turns, so a review it
+  finishes puts no `!` beside it, no `needs you` on its project's line, and sends no
+  notification. A question it asks does, and so does an error.
 - **What `--start` lets it run,** besides reading and `odnu show` and `odnu note`:
   the checks the project's files show. For `package.json`, what installs its
   packages in the copy (`npm ci` with a `package-lock.json`, else `npm install`;

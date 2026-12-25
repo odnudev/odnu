@@ -35,7 +35,9 @@ check and undo its turns or to run other agents, has a skill for that:
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
 - `node --test tests/phone/*.test.mjs` tests how the phone's page draws a terminal, and
-  what it shows of a message while it isn't open.
+  what it shows of a message while it isn't open. `python3 tests/phone/browsers.py` uses
+  the page as a thumb does, in Chromium and in WebKit, Safari's engine; the file says what
+  it needs. A change to the page comes with its test there.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
