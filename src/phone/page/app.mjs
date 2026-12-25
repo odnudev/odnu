@@ -95,7 +95,8 @@ async function attempt(work) {
 function remember(key, value) {
   try {
     if (value === undefined) return localStorage.getItem(`odnu.${key}`);
-    localStorage.setItem(`odnu.${key}`, value);
+    if (value === null) localStorage.removeItem(`odnu.${key}`);
+    else localStorage.setItem(`odnu.${key}`, value);
   } catch {
     // A private window keeps nothing.
   }
@@ -152,10 +153,11 @@ const ask = (path, body, within, more = {}) => fetch(path, {
 /** What works on files can take a while; the rest answers at once or not at all. */
 const SLOW = /^turns\.|^terminal\.(run|rm|merge)$/;
 
-async function call(method, params = {}, more = {}) {
+/** What Odnu answers to a request of the page's own, or in an error, why it doesn't. */
+async function post(path, body, within, more) {
   let answer;
   try {
-    answer = await ask("/rpc", { method, params }, SLOW.test(method) ? 125_000 : 20_000, more);
+    answer = await ask(path, body, within, more);
   } catch {
     throw new Error(`No answer from ${at.machine}. Look before you send it again.`);
   }
@@ -163,18 +165,24 @@ async function call(method, params = {}, more = {}) {
     door();
     throw new Error("This phone isn't paired any more.");
   }
-  const body = await answer.json().catch(() => ({}));
-  if (!answer.ok) throw new Error(sentence(body.refused) || `Odnu isn't running on ${at.machine} (${answer.status}).`);
-  if (body.error) throw new Error(sentence(body.error.message));
-  return body.result;
+  const said = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw new Error(sentence(said.refused) || `Odnu isn't running on ${at.machine} (${answer.status}).`);
+  return said;
+}
+
+/** One call of Odnu's protocol. */
+async function call(method, params = {}, more = {}) {
+  const { error, result } = await post("/rpc", { method, params }, SLOW.test(method) ? 125_000 : 20_000, more);
+  if (error) throw new Error(sentence(error.message));
+  return result;
 }
 
 /**
  * A stream of the server's that comes back by itself, from `where()` each time.
  * `hear(method, params, first)` gets each message; `first` marks the first one after it
- * opened, which starts afresh.
+ * opened, which starts afresh. `back()`: in sight again, with nothing missed.
  */
-function stream(where, hear, up = () => {}) {
+function stream(where, hear, up = () => {}, back = () => {}) {
   let going = null;
   let heard = 0;
   let wait = 250;
@@ -237,6 +245,7 @@ function stream(where, hear, up = () => {}) {
         going = null;
       }, 30_000);
     } else if (going === null || Date.now() - heard > 17_000) open();
+    else back();
   };
   document.addEventListener("visibilitychange", woke);
   window.addEventListener("online", open);
@@ -283,17 +292,23 @@ function listen() {
     if (method === "phone.hello") {
       stale = p.version === VERSION ? "" : p.version;
       renew();
-      Object.assign(at, { machine: p.machine, me: { id: p.id, name: p.name }, version: p.version });
+      const met = Boolean(at.me?.id);
+      Object.assign(at, { machine: p.machine, me: { id: p.id, name: p.name, told: p.notified }, version: p.version });
+      if (!met) stillTold();
       at.skew = p.now_ms - Date.now();
       remember("machine", p.machine);
     } else if (method === "events.resync") {
       at.terms = new Map(p.terminals.map((t) => [t.id, t]));
       at.told = true;
       changed(null, []);
+      tidy();
     } else if (method === "event") {
-      if (p.type === "removed") at.terms.delete(p.terminal.id);
-      else at.terms.set(p.terminal.id, p.terminal);
-      changed(p.terminal.id, p.type === "updated" ? p.changes : [p.type]);
+      const { type, terminal: t } = p;
+      const had = at.terms.get(t.id)?.board.group;
+      if (type === "removed") at.terms.delete(t.id);
+      else at.terms.set(t.id, t);
+      if (type !== "removed" && t.board.group === "needs" && had !== "needs") nudge(t);
+      changed(t.id, type === "updated" ? p.changes : [type]);
     }
   }, (up) => {
     const never = !up && at.me === null;
@@ -301,8 +316,101 @@ function listen() {
     if (at.up === up && !never) return;
     at.up = up;
     changed(null, ["up"]);
+  }, () => tidy());
+}
+
+// ---------------------------------------------------------------- told while you're away
+
+/** An iPhone's browser can't be: only the app that Add to Home Screen makes. */
+const canBeTold = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const bytes = (words) => Uint8Array.from(atob(words.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** What the browser keeps this page's address with. One whose worker didn't start has none. */
+async function pushManager() {
+  const none = new Promise((_, no) => setTimeout(no, 10_000, new Error("This browser can't show notifications here.")));
+  return (await Promise.race([navigator.serviceWorker.ready, none])).pushManager;
+}
+
+/**
+ * Have the browser give this page an address to be told at, and give that to Odnu: with
+ * `test`, once Odnu has told it something there. The page remembers the address in
+ * `told`, or "no".
+ */
+async function hearOfIt(test) {
+  const { key, on } = await post("/notify", {}, 20_000);
+  const push = await pushManager();
+  let to = await push.getSubscription();
+  // One made for another key hears nothing from this Odnu, nor does one it has given up.
+  const its = to && same(new Uint8Array(to.options.applicationServerKey ?? []), bytes(key));
+  if (to && (!its || (!on && to.endpoint === remember("told")))) {
+    await to.unsubscribe();
+    to = null;
+  }
+  to ??= await push.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(key) });
+  const { endpoint, keys } = to.toJSON();
+  if (test || !on || endpoint !== remember("told")) {
+    try {
+      await post("/notify", { subscription: { endpoint, keys }, test }, 30_000);
+    } catch (why) {
+      if (!on) await to.unsubscribe();
+      throw why;
+    }
+  }
+  remember("told", endpoint);
+  at.me.told = true;
+}
+
+const KEPT_OFF = "This browser keeps Odnu's notifications off. Allow them for this page in its settings.";
+
+/** From a tap: a browser asks for its permission only then. */
+async function turnOn() {
+  const may = await Notification.requestPermission();
+  if (may === "denied") tell(KEPT_OFF, true);
+  if (may !== "granted") return;
+  await attempt(async () => {
+    await hearOfIt(true);
+    tell("One is on its way, to try it.");
   });
 }
+
+const turnOff = () => attempt(async () => {
+  await post("/notify", { off: true }, 20_000);
+  remember("told", "no");
+  at.me.told = false;
+  await (await (await pushManager()).getSubscription())?.unsubscribe();
+});
+
+/** A browser changes its address now and then: Odnu gets the one it has now. */
+function stillTold() {
+  const told = remember("told") ?? (at.me.told ? "" : "no");
+  if (canBeTold && told !== "no" && Notification.permission === "granted") hearOfIt(false).catch(() => {});
+}
+
+/** The notifications about what needs you no more, and about `seen`, go. */
+async function tidy(seen) {
+  if (!canBeTold || document.visibilityState !== "visible") return;
+  const sw = await navigator.serviceWorker.getRegistration();
+  for (const n of (await sw?.getNotifications()) ?? []) {
+    if (n.tag === seen || !at.terms.get(n.tag)?.attention) n.close();
+  }
+}
+
+let nudged = null;
+
+/** One needs you while you're at something else here: it says so for a while. */
+function nudge(t) {
+  if (["", "#/", link(t)].includes(location.hash)) return;
+  nudged?.remove();
+  const card = h("div.nudge", { role: "status" }, need(t));
+  document.body.append(card);
+  nudged = card;
+  setTimeout(() => card.remove(), 7000);
+}
+
+navigator.serviceWorker?.addEventListener("message", (e) => {
+  if (typeof e.data?.go === "string") location.hash = e.data.go;
+});
 
 // ---------------------------------------------------------------- where you are
 
@@ -335,6 +443,7 @@ const PLACES = { "": home, t: terminal, turns: queue, turn: oneTurn, new: fresh,
 
 function go() {
   renew();
+  nudged?.remove();
   if (view?.path !== undefined) scrolls.set(view.path, scrollY);
   view?.close?.();
   const path = location.hash.replace(/^#\/?/, "");
@@ -421,6 +530,23 @@ addEventListener("beforeinstallprompt", (e) => {
 });
 
 function offer() {
+  if (canBeTold && at.me?.id && !at.me.told && remember("told") === null && Notification.permission !== "denied") {
+    return h("div.offer", null,
+      h("p", null, "Have this phone buzz when an agent needs you?"),
+      h("button.act.small", {
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          await turnOn();
+          view.draw?.();
+        },
+      }, "Turn on"),
+      h("button.act.small.bare", {
+        onclick: () => {
+          remember("told", "no");
+          view.draw?.();
+        },
+      }, "No"));
+  }
   const kept = matchMedia("(display-mode: standalone)").matches || navigator.standalone;
   if (kept || remember("no-install")) return null;
   const apple = /iPhone|iPad/.test(navigator.userAgent);
@@ -849,10 +975,10 @@ function terminal(id) {
   }
 
   const seen = () => {
+    if (!inSight() || !at.up || !now()?.attention) return;
+    tidy(id);
     // Looked at: what only wanted a look is answered.
-    if (document.visibilityState === "visible" && at.up && now()?.attention && now().attention.reason !== "blocked") {
-      call("terminal.ack", { id }).catch(() => {});
-    }
+    if (now().attention.reason !== "blocked") call("terminal.ack", { id }).catch(() => {});
   };
 
   const draws = () => {
@@ -1255,8 +1381,9 @@ function phones() {
   const page = h("main.page.one");
   const el = h("div", null, bar("#/", h("div", null, h("b", null, at.machine), h("small", null, at.version && `Odnu ${at.version}`))), page);
   const load = async () => {
-    const s = await attempt(() => call("phone.status"));
+    const s = await attempt(() => Promise.all([call("phone.status"), post("/notify", {}, 20_000)]));
     if (!s || view?.el !== el) return;
+    const [{ phones }, told] = s;
     const out = async (p) => {
       const mine = p.id === at.me?.id;
       const yes = await sure(mine ? "Unpair this phone?" : `Unpair ${p.name}?`,
@@ -1267,8 +1394,10 @@ function phones() {
       else load();
     };
     page.replaceChildren(
+      h("h1", null, "Notifications"),
+      h("section.told", null, buzzes(told, load)),
       h("h1", null, "Phones that can use Odnu"),
-      h("ul.part", null, s.phones.map((p) => h("li.turn", null,
+      h("ul.part", null, phones.map((p) => h("li.turn", null,
         h("div.top", null, h("span", null, p.id === at.me?.id ? "this one" : p.open ? "open now" : `seen ${age(p.seen_ms) === "now" ? "just now" : `${age(p.seen_ms)} ago`}`)),
         h("p.asked", null, p.name),
         h("div.pair", null, h("button.act.small.bad", { onclick: () => out(p) }, "Unpair"))))),
@@ -1277,6 +1406,30 @@ function phones() {
   load();
   document.title = "Phones · Odnu";
   return { el };
+}
+
+/** Whether this phone is told when an agent needs you, and what to do about it. */
+function buzzes({ on: told, away_s: away }, load) {
+  if (!canBeTold) {
+    return h("p", null, /iPhone|iPad/.test(navigator.userAgent)
+      ? "For this phone to buzz when an agent needs you, open Odnu from the Home Screen: Share, then Add to Home Screen."
+      : "This browser can't show notifications.");
+  }
+  const does = (work, words) => h("button.act.small", {
+    onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      await work();
+      load();
+    },
+  }, words);
+  const quiet = away >= 60 ? some(Math.round(away / 60), "minute") : some(away, "second");
+  const on = told && Notification.permission === "granted";
+  return [
+    h("p", null, Notification.permission === "denied"
+      ? KEPT_OFF
+      : `This phone ${on ? "buzzes" : "can buzz"} when an agent needs you${away > 0 ? ` and nobody has typed at the computer for ${quiet}` : ""}.`),
+    h("div.pair", null, on ? [does(turnOn, "Try it"), does(turnOff, "Turn off")] : does(turnOn, "Turn on")),
+  ];
 }
 
 // ---------------------------------------------------------------- the door
@@ -1298,6 +1451,7 @@ async function knock(code, name) {
   if (answer.ok) {
     half = body.key;
     remember("key", half);
+    remember("told", null);
   }
   return { refused: answer.ok ? "" : `Odnu answered ${answer.status}`, ...body };
 }

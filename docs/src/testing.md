@@ -325,10 +325,23 @@ publishes. What they check:
   ours or open to the internet, the QR code's shape, and which lines of a screen
   changed, over 3,000 random changes. Others read the page's own source: it calls only
   what a phone may, puts nothing on the page as HTML, and every file it names is served.
-  How it draws a terminal's line has tests of its own, in Node
-  (`tests/phone/lines.test.mjs`). Clicking and scrolling through the page is by hand, in
-  Chrome and in WebKit, Safari's engine, at a phone's size, as is `odnu phone` with a
-  real Tailscale: two of them on one machine, with Tailscale's own test control server.
+  How it draws a terminal's line, and what it shows of a message while it isn't open,
+  have tests of their own, in Node (`tests/phone/`). Clicking and scrolling through the
+  page is by hand, in Chrome and in WebKit, Safari's engine, at a phone's size, as is
+  `odnu phone` with a real Tailscale: two of them on one machine, with Tailscale's own
+  test control server.
+- **Telling a phone:** with stand-ins for its browser and the push service that reaches it.
+  A test comes at once. A question comes with the agent's name and in its own words, for
+  whoever has the browser's keys: on the way neither shows, and every message is as long
+  as the next. A phone that turned it off, or is unpaired, hears nothing. While someone
+  types at the computer nothing comes; then what still waits does, once, in its latest
+  words, and not what was answered or finished meanwhile. What finishes with nobody there
+  comes, though a window left open has it in sight and a script types elsewhere. An
+  address the service doesn't know yet is tried again, one it has given up is dropped,
+  and one that isn't a push service's is refused. Unit tests hold the encryption to RFC
+  8291's own example and check the signature. By hand: through Mozilla's own service, read
+  by `http_ece`, which knows nothing of Odnu; and through Google's into Chrome on Linux,
+  shown by a stand-in desktop, clicked there, and opened at its terminal.
 - **Notes:** a note from you and one from an agent in another terminal, its colours
   taken out and its terminal named; the latest in `odnu turns`, every one in full in
   `odnu notes`, the verdict on the board's card; a verdict the server doesn't know,

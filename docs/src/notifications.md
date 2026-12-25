@@ -25,6 +25,8 @@ machine when it isn't this one. Its text is what the program said.
 #                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME, ODNU_LINK
 #                     # and, for a terminal on another machine, ODNU_MACHINE set
 # machines = false    # not for the other machines' terminals
+# phone_after = 120   # a phone hears of it once nobody has typed here for this many
+#                     # seconds (0: at once)
 ```
 
 That command sends each one to your phone through [ntfy](https://ntfy.sh). Anyone who
@@ -32,12 +34,16 @@ knows a topic's name there can read it, so pick one no one would guess, or run y
 own. The words reach a command, and the desktop, as arguments or in the environment,
 never inside a script: nothing a program says can make them run anything.
 
-A phone that is [paired with Odnu](phone.md) sends one too, whatever `reasons` says, so
-you know when it wasn't you. Its `ODNU_REASON` is `phone`, and it names no terminal.
+**On your phone.** One that is paired with Odnu buzzes for the same things while you're
+away from the computer, once you [turn that on](phone.md#told-when-an-agent-needs-you)
+there, with no command to set up.
+
+Pairing a phone sends one on the computer too, whatever `reasons` says, so you know when
+it wasn't you. Its `ODNU_REASON` is `phone`, and it names no terminal.
 
 The server reads this when it starts: after a change, `odnu server stop`, and the next
 `odnu` starts one that has it, your terminals still running. `odnu server status` says
-where notifications go (`"notify": ["notify-send"]`). To see one:
+where notifications go (`"notify": ["notify-send", "phone"]`). To see one:
 
 ```sh
 odnu run --bg --name try -- sh -c "printf '\033]777;notify;Odnu;Is this on?\007'; sleep 60"

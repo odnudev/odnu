@@ -1589,7 +1589,9 @@ impl Core {
         let note = self
             .notify_rules
             .check(&self.config.notify, moment, now_ms());
-        if let (Some(note), Some(notifier)) = (note, &self.notifier) {
+        let Some(note) = note else { return };
+        self.phone.needs_you(&note);
+        if let Some(notifier) = &self.notifier {
             notifier.send(note);
         }
     }
@@ -2519,6 +2521,10 @@ async fn dispatch(
             .collect::<Vec<_>>())),
         "server.status" => {
             let core = lock(shared);
+            let mut ways = core.notifier.as_ref().map(|n| n.ways.clone()).unwrap_or_default();
+            if core.phone.tells() {
+                ways.push("phone".into());
+            }
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": proto::PROTOCOL,
@@ -2527,7 +2533,7 @@ async fn dispatch(
                 "socket": core.socket.display().to_string(),
                 "terminals": core.terms.len(),
                 "running": core.terms.values().filter(|t| t.pid().is_some()).count(),
-                "notify": core.notifier.as_ref().map(|n| n.ways.clone()).unwrap_or_default(),
+                "notify": ways,
                 "notify_machines": core
                     .notifier
                     .as_ref()
@@ -4066,6 +4072,7 @@ fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply 
         }
         "wrap.typed" => {
             let data = data()?;
+            core.phone.someone_types();
             let jobs = core.jobs.clone();
             if typed(core.terms.get_mut(&id).unwrap(), &jobs, id, &data, now_ms()) {
                 core.emit(id, "updated", vec!["turns"]);
@@ -4120,6 +4127,9 @@ async fn send(shared: &Shared, p: Value) -> Reply {
                     .decode(data)
                     .map_err(|e| (code::PARAMS, format!("data is not base64: {e}")))?,
             );
+            // Keys as they are pressed: a window of Odnu's sends them so, where a program
+            // or a phone sends text.
+            core.phone.someone_types();
         }
         let turn = t.status.turn;
         let jobs = core.jobs.clone();
@@ -7939,8 +7949,14 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     );
     lock(&shared).start_notifying();
     {
-        let (phone, told) = (lock(&shared).phone.clone(), Arc::downgrade(&shared));
-        phone.start(move |name| {
+        let (phone, after) = {
+            let core = lock(&shared);
+            let after = core.config.notify.phone_after;
+            let after = after.unwrap_or(crate::notify::PHONE_AFTER_S);
+            (core.phone.clone(), Duration::from_secs(after))
+        };
+        let told = Arc::downgrade(&shared);
+        phone.start(after, move |name| {
             if let Some(shared) = told.upgrade()
                 && let Some(notifier) = &lock(&shared).notifier
             {

@@ -1,0 +1,4 @@
+# ring, which encrypts what a phone is told, has some C in it. Building it for the static
+# Linux binary takes no musl compiler: it calls no C library, so the system's own will do.
+[env]
+CC_x86_64_unknown_linux_musl = "cc"

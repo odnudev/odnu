@@ -34,7 +34,8 @@
   once the server restarts.
 - **The phone's page:** in use on an Android phone, in Chrome, from WSL through Windows'
   Tailscale (Dec 25, 2026). For an iPhone, tried only in WebKit, Safari's engine, at a
-  phone's size. It sends no notifications of its own.
+  phone's size. Its notifications have gone through Google's and Mozilla's own services
+  and into Chrome on Linux, not yet to a phone, nor through Apple's.
 - **Reviews:** Claude Code has reviewed another's turns by itself in a real project, as
   the reviewer agent (Dec 16, 2026). The review command is tested with stand-ins, not
   yet with Claude Code itself (`claude -p`). A review it hasn't finished when the server

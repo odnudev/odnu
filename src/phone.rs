@@ -16,12 +16,16 @@
 //!
 //! A paired phone may call the methods in [`MAY`], through the same socket every client
 //! uses. What it does is written down (`odnu phone log`), what it types only by length.
+//! One that asked is told too when a terminal needs you and you aren't at the computer
+//! ([`push`]).
 
 mod http;
+mod push;
 mod screen;
 pub mod setup;
 
 use crate::client::{CLOSED, Client, RpcError};
+use crate::notify::Note;
 use crate::paths;
 use crate::proto::{TerminalInfo, code, now_ms};
 use crate::tui::board;
@@ -29,9 +33,11 @@ use crate::visible;
 use http::{Reader, Refused, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -71,6 +77,10 @@ const SCROLLED_SETTLES: Duration = Duration::from_millis(15);
 const SCROLLED_FOR: Duration = Duration::from_millis(1000);
 /// Lines of scrollback a page may ask for.
 const LINES_MAX: usize = 1000;
+/// Long enough to see to it at the computer, for whoever is there and doesn't type.
+const GLANCE_MS: u64 = 15 * 1000;
+/// When a phone couldn't be told, it is tried again after these.
+const AGAIN_S: [u64; 2] = [10, 60];
 /// The record of what phones did starts again past this size, the last one kept.
 const LOG_MAX: u64 = 512 * 1024;
 
@@ -107,6 +117,9 @@ struct Paired {
     key: String,
     paired_ms: u64,
     seen_ms: u64,
+    /// Where to tell it that a terminal needs you, if it asked to be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push: Option<push::Subscription>,
 }
 
 /// What is kept between servers (`STATE/SESSION.phone.json`).
@@ -120,6 +133,9 @@ struct Saved {
     phones: Vec<Paired>,
     /// How many phones were ever let in, for the next one's id.
     count: u64,
+    /// The key push services know this Odnu by ([`push::Signer`]), once there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push_key: Option<String>,
 }
 
 struct Code {
@@ -146,6 +162,10 @@ struct Inner {
     views: Vec<Arc<View>>,
     /// When `seen_ms` was last written down.
     seen_saved_ms: u64,
+    /// How many times a terminal has needed you, and by its id, the last of those a phone
+    /// is to hear of.
+    notes: u64,
+    waiting: HashMap<String, u64>,
 }
 
 /// A terminal a phone shows. The connection it is read through is the one its size is
@@ -177,6 +197,11 @@ pub struct Phone {
     /// Changes when a phone is unpaired or the page goes off: what is open looks again.
     changed: watch::Sender<u64>,
     tell: OnceLock<Tell>,
+    /// Set once the server is up: what sends notifications, and how many milliseconds
+    /// nobody has typed here for when it does.
+    away: OnceLock<(tokio::runtime::Handle, u64)>,
+    /// When someone last typed at the computer.
+    typed_ms: AtomicU64,
 }
 
 /// What a request gets.
@@ -218,12 +243,17 @@ impl Phone {
             }),
             changed: watch::channel(0).0,
             tell: OnceLock::new(),
+            away: OnceLock::new(),
+            typed_ms: AtomicU64::new(0),
         })
     }
 
     /// Serve the page again if the last server did. `tell` puts words on the desktop.
-    pub fn start(self: &Arc<Self>, tell: impl Fn(&str) + Send + Sync + 'static) {
+    /// From now on phones hear of what needs you, once nobody has typed here for `away`.
+    pub fn start(self: &Arc<Self>, away: Duration, tell: impl Fn(&str) + Send + Sync + 'static) {
         let _ = self.tell.set(Box::new(tell));
+        let away = (tokio::runtime::Handle::current(), away.as_millis() as u64);
+        let _ = self.away.set(away);
         let (on, port) = {
             let inner = self.lock();
             (inner.saved.on, inner.saved.port)
@@ -398,9 +428,205 @@ impl Phone {
             "pairing": code.map(|c| json!({"expires_ms": c.until_ms})),
             "phones": inner.saved.phones.iter().filter(|p| !forgotten(p, now)).map(|p| json!({
                 "id": p.id, "name": p.name, "paired_ms": p.paired_ms, "seen_ms": p.seen_ms,
-                "open": inner.open.contains(&p.id),
+                "open": inner.open.contains(&p.id), "notified": p.push.is_some(),
             })).collect::<Vec<_>>(),
         })
+    }
+
+    /// The key push services know this Odnu by, made when it is first wanted.
+    fn signer(&self) -> Result<push::Signer, String> {
+        let mut inner = self.lock();
+        let kept = match &inner.saved.push_key {
+            Some(kept) => kept.clone(),
+            None => {
+                let made = push::Signer::make()?;
+                inner.saved.push_key = Some(made.clone());
+                self.save(&inner);
+                made
+            }
+        };
+        push::Signer::from(&kept)
+    }
+
+    /// Someone types at the computer: its own notifications are enough for now.
+    pub fn someone_types(&self) {
+        self.typed_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// A terminal needs you. The phones that asked hear of it once nobody types at the
+    /// computer any more, if it still does by then.
+    pub fn needs_you(self: &Arc<Self>, note: &Note) {
+        let Some((runtime, away)) = self.away.get() else {
+            return;
+        };
+        let nth = {
+            let mut inner = self.lock();
+            inner.notes += 1;
+            let nth = inner.notes;
+            // What was waiting to be told of the same terminal is old news.
+            inner.waiting.insert(note.id.clone(), nth);
+            nth
+        };
+        let (me, note, away, at) = (self.clone(), note.clone(), *away, now_ms());
+        runtime.spawn(async move {
+            me.nobody_types(at, away).await;
+            if me.lock().waiting.get(&note.id) != Some(&nth) {
+                return;
+            }
+            me.lock().waiting.remove(&note.id);
+            let Some(note) = me.still_needs_you(note, at).await else {
+                return;
+            };
+            let words = json!({"title": note.title, "body": note.body, "id": note.id,
+                               "at_ms": at});
+            for who in me.told() {
+                let (me, words, about) = (me.clone(), words.clone(), note.id.clone());
+                tokio::spawn(async move { me.tell_it(&who, &words, &about).await });
+            }
+        });
+    }
+
+    /// Until nobody has typed here for `away` milliseconds, and whoever is here all the
+    /// same had time to see to what happened at `at`.
+    async fn nobody_types(&self, at: u64, away: u64) {
+        loop {
+            let typed = self.typed_ms.load(Ordering::Relaxed);
+            let due = (at + away.min(GLANCE_MS)).max(typed.saturating_add(away));
+            let left = due.saturating_sub(now_ms());
+            if left == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(left)).await;
+        }
+    }
+
+    /// What the terminal that `note` was about at `at` needs you for now: the same, maybe
+    /// in other words, or nothing. An agent that is done isn't news to someone who has
+    /// typed here since.
+    async fn still_needs_you(&self, note: Note, at: u64) -> Option<Note> {
+        let client = Client::connect(&self.socket).await.ok()?;
+        let t = client.call("terminal.get", json!({"id": note.id})).await;
+        let t: TerminalInfo = serde_json::from_value(t.ok()?).ok()?;
+        let done = note.reason == "done";
+        if done && (t.summary == "working" || self.typed_ms.load(Ordering::Relaxed) > at) {
+            return None;
+        }
+        let project = t.project.as_ref().map(|p| p.name.as_str());
+        match &t.attention {
+            Some(a) if a.reason == note.reason => {
+                Some(Note::new(note.id, &t.name, project, None, a))
+            }
+            // A window that shows it takes it as seen at once, someone there or not.
+            _ => done.then_some(note),
+        }
+    }
+
+    /// Whether any phone is told when a terminal needs you.
+    pub fn tells(&self) -> bool {
+        !self.told().is_empty()
+    }
+
+    /// The phones that are told when a terminal needs you.
+    fn told(&self) -> Vec<Paired> {
+        let now = now_ms();
+        let inner = self.lock();
+        let told = |p: &&Paired| p.push.is_some() && !forgotten(p, now);
+        match inner.saved.on {
+            true => inner.saved.phones.iter().filter(told).cloned().collect(),
+            false => Vec::new(),
+        }
+    }
+
+    /// Tell a phone, again a little later if it can't be done now. One whose browser gave
+    /// its address up isn't told any more.
+    async fn tell_it(&self, who: &Paired, words: &Value, about: &str) {
+        let Some(to) = &who.push else { return };
+        let mut gone = false;
+        for again in AGAIN_S.map(Some).into_iter().chain([None]) {
+            let went = match self.signer() {
+                Ok(signer) => push::send(&signer, to, words, about).await,
+                Err(why) => push::Went::Wrong(why),
+            };
+            match went {
+                push::Went::Out => return,
+                push::Went::Gone if gone => {
+                    self.told_at(|p| p.push.as_ref() == Some(to), None);
+                    eprintln!("phone: {}'s browser takes no notifications now", who.name);
+                    return;
+                }
+                // Or the service doesn't know it yet: see `notify`.
+                push::Went::Gone => gone = true,
+                push::Went::Wrong(why) => eprintln!("phone: telling {}: {why}", who.name),
+            }
+            let Some(seconds) = again else { return };
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+    }
+
+    /// Where the phones that `is` picks are told from now on.
+    fn told_at(&self, is: impl Fn(&Paired) -> bool, to: Option<&push::Subscription>) {
+        let mut inner = self.lock();
+        for p in inner.saved.phones.iter_mut().filter(|p| is(p)) {
+            p.push = to.cloned();
+        }
+        self.save(&inner);
+    }
+
+    /// Whether this phone is told when a terminal needs you, and where: the phone says so
+    /// for itself, and nothing else can. A test that doesn't go out changes nothing.
+    async fn notify(&self, who: &Paired, req: &Request) -> Result<Response, Refused> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Asked {
+            subscription: Option<push::Subscription>,
+            off: bool,
+            test: bool,
+        }
+        let Ok(asked) = serde_json::from_slice::<Asked>(&req.body) else {
+            return Err(Refused(400, "that isn't a browser's subscription"));
+        };
+        let refused = |status, why| Ok(Response::json(status, &json!({ "refused": why })));
+        if let Some(Err(why)) = asked.subscription.as_ref().map(push::Subscription::check) {
+            return refused(400, why);
+        }
+        let signer = match self.signer() {
+            Ok(signer) => signer,
+            Err(why) => return refused(500, why),
+        };
+        let to = match asked.off {
+            true => None,
+            false => asked.subscription.or_else(|| who.push.clone()),
+        };
+        if asked.test
+            && let Some(to) = &to
+        {
+            let words = json!({"title": "Notifications are on", "test": true,
+                               "body": "When an agent needs you and you aren't at the computer, \
+                                        you hear of it here."});
+            let mut went = push::Went::Gone;
+            // Google's service takes up to ten seconds to know an address it has given out.
+            for seconds in [0, 1, 2, 4, 8] {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                went = push::send(&signer, to, &words, "test").await;
+                if went != push::Went::Gone {
+                    break;
+                }
+            }
+            match went {
+                push::Went::Out => {}
+                push::Went::Gone => {
+                    return refused(502, "this browser takes no notifications now".into());
+                }
+                push::Went::Wrong(why) => return refused(502, why),
+            }
+        }
+        if to != who.push {
+            self.told_at(|p| p.id == who.id, to.as_ref());
+            self.record(who, "notify", &json!({"on": to.is_some()}), None);
+        }
+        let away_s = self.away.get().map_or(0, |(_, away)| away / 1000);
+        let now = json!({"key": signer.public(), "on": to.is_some(), "away_s": away_s});
+        Ok(Response::json(200, &now))
     }
 
     async fn serve(self: Arc<Self>, mut reader: Reader<OwnedReadHalf>, mut w: OwnedWriteHalf) {
@@ -479,6 +705,7 @@ impl Phone {
         };
         match (posted, req.path.as_str()) {
             (true, "/rpc") => self.rpc(&who, req).await.map(Answer::Whole),
+            (true, "/notify") => self.notify(&who, req).await.map(Answer::Whole),
             (false, "/events") => {
                 let half = req.cookie(&self.cookie_name()).unwrap_or("");
                 Ok(Answer::Events(who, self.cookie(half, at)))
@@ -612,6 +839,7 @@ impl Phone {
                     key,
                     paired_ms: now,
                     seen_ms: now,
+                    push: None,
                 };
                 inner.saved.phones.push(who.clone());
                 who
@@ -707,8 +935,8 @@ impl Phone {
             return;
         };
         let hello = json!({"method": "phone.hello", "params": {
-            "id": who.id, "name": who.name, "machine": machine(),
-            "version": env!("CARGO_PKG_VERSION"), "now_ms": now_ms(),
+            "id": who.id, "name": who.name, "notified": who.push.is_some(),
+            "machine": machine(), "version": env!("CARGO_PKG_VERSION"), "now_ms": now_ms(),
         }});
         let opened = http::open_stream(&mut w, &[("Set-Cookie", cookie)]).await;
         if opened.is_err() || http::say(&mut w, &hello).await.is_err() {
@@ -1058,15 +1286,19 @@ fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+fn sha256(bytes: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .to_vec()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What Odnu keeps of a phone's key.
 fn fingerprint(cookie: &str, page: &str) -> String {
-    hex(&hmac_sha256::Hash::hash(
-        format!("{cookie}.{page}").as_bytes(),
-    ))
+    hex(&sha256(format!("{cookie}.{page}").as_bytes()))
 }
 
 /// The page's own files, in the program.
@@ -1093,7 +1325,7 @@ mod page {
         };
     }
 
-    static FILES: [File; 12] = files![
+    static FILES: [File; 13] = files![
         "/" "text/html; charset=utf-8" "index.html",
         "/app.css" "text/css; charset=utf-8" "app.css",
         "/app.mjs" "text/javascript; charset=utf-8" "app.mjs",
@@ -1101,6 +1333,7 @@ mod page {
         "/sw.js" "text/javascript; charset=utf-8" "sw.js",
         "/manifest.webmanifest" "application/manifest+json" "manifest.webmanifest",
         "/icon-192.png" "image/png" "icon-192.png",
+        "/badge.png" "image/png" "badge.png",
         "/icon-512.png" "image/png" "icon-512.png",
         "/icon-mask.png" "image/png" "icon-mask.png",
         "/apple-touch-icon.png" "image/png" "apple-touch-icon.png",
@@ -1125,7 +1358,7 @@ mod page {
                         .into(),
                     _ => Cow::Borrowed(self.body),
                 };
-                let sum = super::hex(&hmac_sha256::Hash::hash(&body)[..8]);
+                let sum = super::hex(&super::sha256(&body)[..8]);
                 (body, format!("\"{sum}\""))
             });
             // A proxy may mark a tag weak (`W/`); the file is the same.
@@ -1150,6 +1383,7 @@ mod tests {
             key: fingerprint(id, name),
             paired_ms: 1,
             seen_ms: now_ms(),
+            push: None,
         }
     }
 

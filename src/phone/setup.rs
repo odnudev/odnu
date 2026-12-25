@@ -475,13 +475,17 @@ pub async fn ls(client: &Client, as_json: bool) -> Result<i32> {
     for p in status["phones"].as_array().into_iter().flatten() {
         let ago = |field: &str| crate::cli::ago(p[field].as_u64().unwrap_or(0), now);
         outln!(
-            "{:<4} {:<28} paired {}, {}",
+            "{:<4} {:<28} paired {}, {}{}",
             p["id"].as_str().unwrap_or(""),
             p["name"].as_str().unwrap_or(""),
             ago("paired_ms"),
             match p["open"] == json!(true) {
                 true => "open now".to_string(),
                 false => format!("seen {}", ago("seen_ms")),
+            },
+            match p["notified"] == json!(true) {
+                true => ", gets notifications",
+                false => "",
             }
         );
     }
@@ -561,6 +565,10 @@ fn did(e: &Value) -> String {
             format!("{action} turn {turn} of {id}")
         }
         "phone.unpair" => format!("unpaired {id}"),
+        "notify" => match e["on"].as_bool() {
+            Some(true) => "asked to be told when an agent needs you".into(),
+            _ => "asked to be told no more".into(),
+        },
         other => format!("{other} {id}").trim_end().to_string(),
     };
     let whole = match e["failed"].as_str() {
