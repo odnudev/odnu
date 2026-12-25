@@ -75,6 +75,28 @@ jobs:
       - name: Tests
         run: node --test tests/phone/*.test.mjs
 
+  # The same page as a thumb uses it, against a real Odnu with stand-in agents.
+  browsers:
+    name: the phone's page in Chromium and WebKit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Odnu
+        run: cargo build --release --locked
+      - name: The browsers
+        run: |
+          python3 -m pip install --require-hashes -r tests/phone/requirements.txt
+          python3 -m playwright install --with-deps chromium webkit
+      - name: Tests
+        run: python3 tests/phone/browsers.py
+
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
   site:
