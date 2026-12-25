@@ -54,7 +54,7 @@ failed exit, a notice, another agent changing a file it changed, or the bell. `â
 counts its turns waiting for you to keep or undo. Looking at a terminal clears done,
 error, another agent's change and the bell; typing into it clears a notice, once it
 has been up for a few seconds. The [reviewer agent](reviewer-agent.md) says
-`reviewer` there, in its pane's title and in `odnu ls`.
+`reviewer` there, in its pane's title and in `odnu ls`, and gets no `!` for being done.
 When there are more terminals than fit, the sidebar says how many more are above
 and below: the wheel scrolls it, a click on "â†“ 3 more" turns a page, and it scrolls
 by itself to show the terminal you switch to.

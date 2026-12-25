@@ -1026,7 +1026,9 @@ impl Term {
                 let (prio, reason) = match r.state {
                     State::Blocked => (50, "blocked"),
                     State::Error if at_ms > seen => (40, "error"),
-                    State::Done if at_ms > seen => (20, "done"),
+                    // The reviewer's answers are on the turns: that it finished one is
+                    // nothing to look at.
+                    State::Done if at_ms > seen && !self.reviewer => (20, "done"),
                     _ => return None,
                 };
                 Some((
@@ -1236,6 +1238,16 @@ impl Term {
         started || self.turns.iter().any(|t| t.repo.as_deref() == Some(root))
     }
 
+    /// Its agent is the reviewer no more. What it finished as the reviewer was nothing
+    /// to look at, and isn't now.
+    fn stop_reviewing(&mut self) {
+        let needed = self.attention().is_some();
+        self.reviewer = false;
+        if !needed {
+            self.seen_ms = now_ms();
+        }
+    }
+
     /// The turn a board shows: the open one, else the latest waiting for review, else
     /// the latest.
     fn brief(&self) -> Option<TurnBrief> {
@@ -1248,6 +1260,10 @@ impl Term {
             })
             .or_else(|| self.turns.len().checked_sub(1))?;
         let t = self.turns.get(i)?;
+        let asked = match self.reviewer {
+            true => asked_to_review(&t.input),
+            false => None,
+        };
         Some(TurnBrief {
             turn: t.n,
             state: if t.ended_ms.is_none() {
@@ -1258,7 +1274,7 @@ impl Term {
             .into(),
             started_ms: t.started_ms,
             ended_ms: t.ended_ms,
-            input: proto::first_line(&t.input, proto::BRIEF_MAX),
+            input: proto::first_line(asked.as_deref().unwrap_or(&t.input), proto::BRIEF_MAX),
             files: t.files.len() as u32,
             review: t.review.as_str().into(),
             verdict: proto::leading_note(&t.notes)
@@ -6162,7 +6178,7 @@ fn mark_reviewer(core: &mut Core, id: u64) {
         .filter(|r| *r != id && core.terms[r].project_root() == root)
         .collect();
     for r in before {
-        core.terms.get_mut(&r).unwrap().reviewer = false;
+        core.terms.get_mut(&r).unwrap().stop_reviewing();
         if let Some(task) = core.review_tasks.remove(&r) {
             for n in task.turns.iter().rev() {
                 core.review_queue.push_front((task.term, *n));
@@ -6192,7 +6208,7 @@ fn unmark_reviewer(core: &mut Core, id: u64) {
     let Some(t) = core.terms.get_mut(&id).filter(|t| t.reviewer) else {
         return;
     };
-    t.reviewer = false;
+    t.stop_reviewing();
     let root = t.project_root();
     core.emit(id, "updated", vec!["reviewer"]);
     let mut waited: Vec<(u64, u32)> = core
@@ -6297,6 +6313,22 @@ fn reviewer_free(t: &Term, now: u64) -> bool {
         && now.saturating_sub(t.last_input_ms) >= REVIEW_TYPED_GAP_MS
 }
 
+/// How a task for the reviewer asks for its turns.
+const ASKS: &str = "Odnu asks you to review ";
+
+/// Which turns a task that Odnu typed into the reviewer is about ("alpha turns 2 and
+/// 3"), for where a prompt is shown cut short: the task itself starts with who the
+/// reviewer is. `None` for what anyone else typed.
+fn asked_to_review(task: &str) -> Option<String> {
+    let (_, rest) = task.split_once(ASKS)?;
+    rest.match_indices(" (t").find_map(|(at, open)| {
+        let (label, rest_of_it) = rest[at + open.len()..].split_once(") ")?;
+        let (turns, _) = rest_of_it.split_once(". ")?;
+        let is_label = !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
+        (is_label && turns.starts_with("turn")).then(|| format!("{} {turns}", &rest[..at]))
+    })
+}
+
 /// What Odnu types into the reviewer agent's terminal for one task: one line, so it is
 /// one prompt. `me` is the reviewer, by name and label: it should know its own work
 /// when it shows up in another agent's turn.
@@ -6362,7 +6394,7 @@ fn review_task_text(
     };
     format!(
         "You are {my_name} ({my_label}), the reviewer: a change credited to {my_label}, or \
-         made in its turns, is your own. Odnu asks you to review {name} ({label}) {what}. \
+         made in its turns, is your own. {ASKS}{name} ({label}) {what}. \
          {again}{read}: what the agent was asked, \
          what it ran and what it changed. {files} Then answer with {answer}: ok if it does what was asked and you found \
          nothing wrong, look if something deserves a second look before it is kept, \
@@ -8162,10 +8194,11 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 mod tests {
     use super::{
         Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, Review, Saved, Spec, Term, Turn,
-        TurnRecord, WorktreeInfo, allowed_commands, base_name, capture_input, clean_input, credit,
-        infers_by_default, installs, is_agent, is_shell, listed_runs, looks_automatic,
-        looks_like_id, merge_message, merged, name_of, own_output, owner, program_name,
-        quiet_close, review_task_text, reviews_from, save_due, shares, take_share, typed,
+        TurnRecord, WorktreeInfo, allowed_commands, asked_to_review, base_name, capture_input,
+        clean_input, credit, infers_by_default, installs, is_agent, is_shell, listed_runs,
+        looks_automatic, looks_like_id, merge_message, merged, name_of, own_output, owner,
+        program_name, quiet_close, review_task_text, reviews_from, save_due, shares, take_share,
+        typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -8397,6 +8430,78 @@ mod tests {
         for text in [one, three, again, fresh, listed, one_check, stale] {
             assert!(!text.contains('\n') && !text.contains("  "), "{text}");
         }
+    }
+
+    #[test]
+    fn a_review_task_is_shown_by_the_turns_it_is_about() {
+        let task = |name: &str, turns: &[u32], again: &[(u32, u32, String)]| {
+            review_task_text(name, "t12", turns, ("rev", "t2"), again, &Copy::No, &[])
+        };
+        let shown = |task: &str| asked_to_review(task);
+        assert_eq!(
+            shown(&task("alpha", &[3], &[])).as_deref(),
+            Some("alpha turn 3")
+        );
+        assert_eq!(
+            shown(&task("alpha", &[2, 3, 4], &[])).as_deref(),
+            Some("alpha turns 2, 3 and 4")
+        );
+        let again = [(2, 3, "⚑ worth a look".to_string())];
+        assert_eq!(
+            shown(&task("alpha", &[2], &again)).as_deref(),
+            Some("alpha turn 2")
+        );
+        // Names with the like of what comes after a name.
+        for name in ["fix (t1) v2. now", "notes (to do) turns. x"] {
+            assert_eq!(
+                shown(&task(name, &[1], &[])),
+                Some(format!("{name} turn 1"))
+            );
+        }
+        // Someone else's words are no task of Odnu's.
+        assert_eq!(shown("look at alpha turn 3 again"), None);
+        assert_eq!(shown("Odnu asks you to review alpha"), None);
+        // On a board, the reviewer's turn says which turns it reads; another agent's says
+        // what it was asked, whatever that is.
+        let asked = task("alpha", &[2, 3], &[]);
+        let mut t = agent(2, "rev", vec![Turn::new(1, 1_000, asked.clone(), None)]);
+        assert!(asked.starts_with(t.info().brief.unwrap().input.trim_end_matches('…')));
+        t.reviewer = true;
+        assert_eq!(t.info().brief.unwrap().input, "alpha turns 2 and 3");
+        t.turns[0].input = "what did you find?".into();
+        assert_eq!(t.info().brief.unwrap().input, "what did you find?");
+    }
+
+    #[test]
+    fn a_reviewer_that_finishes_is_nothing_to_look_at_and_one_that_asks_is() {
+        use crate::status::{Record, Report, State};
+        let mut t = agent(2, "rev", Vec::new());
+        t.seen_ms = 0;
+        let says = |t: &mut Term, state: State, at_ms: u64| {
+            let (id, record) = (String::new(), Record::new(state));
+            t.status.apply(Report::Set { id, record }, at_ms);
+        };
+        let needs = |t: &Term| t.attention().map(|a| a.reason);
+        says(&mut t, State::Done, 1_000);
+        assert_eq!(needs(&t).as_deref(), Some("done"));
+        t.reviewer = true;
+        assert_eq!(needs(&t), None);
+        says(&mut t, State::Blocked, 2_000);
+        assert_eq!(needs(&t).as_deref(), Some("blocked"));
+        says(&mut t, State::Error, 3_000);
+        assert_eq!(needs(&t).as_deref(), Some("error"));
+        // The reviewer no more, with an error no one has seen: that stays.
+        t.stop_reviewing();
+        assert_eq!(needs(&t).as_deref(), Some("error"));
+        // With a review it finished: that was nothing to look at, and doesn't become so.
+        t.reviewer = true;
+        says(&mut t, State::Done, 4_000);
+        t.stop_reviewing();
+        assert_eq!(needs(&t), None);
+        // What it finishes from then on is.
+        let later = crate::proto::now_ms() + 1_000;
+        says(&mut t, State::Done, later);
+        assert_eq!(needs(&t).as_deref(), Some("done"));
     }
     use crate::proto::RanInfo;
     use serde_json::json;

@@ -375,7 +375,8 @@ publishes. What they check:
   which takes its input as it comes, so a task past the 1024 bytes a macOS terminal
   holds of a line arrives whole) marked as the reviewer while another agent works: the first turn goes to it at
   once, the next two come in while it reviews and go as one task, and it reads each
-  with `odnu show` and answers each with `odnu note`. The review queue names it.
+  with `odnu show` and answers each with `odnu note`. A board says which turns it is
+  reading, and once it is done with them it needs no one. The review queue names it.
   Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
   undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
   `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;
@@ -393,8 +394,9 @@ publishes. What they check:
   had stopped, reviews the next turn with a task that names what its `--allowedTools`
   let it run, and refuses outside any repository. Unit tests cover the checks it may run for npm, pnpm, Cargo and
   make projects (a build among them, with any arguments), Claude Code's flags,
-  reading those rules back from a reviewer's command line, and the task's words for
-  them. Each task names the
+  reading those rules back from a reviewer's command line, the task's words for
+  them, the turns read back out of a task, and that a reviewer let go doesn't need you
+  for what it had finished. Each task names the
   reviewer itself; `odnu ls`, the TUI's sidebar and its pane's title say `reviewer`;
   and in the TUI an Enter typed into it is held until a second one. `odnu show`
   gives the turn's notices, who wrote each file and who else was in the checkout. A
