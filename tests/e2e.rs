@@ -8634,9 +8634,7 @@ fn the_tui_merges_the_worktree_of_the_terminal_on_screen_and_of_a_card_on_the_bo
     prefixed("b");
     screen_has("M merge");
     s.ok(&["send", &tui, "--no-enter", "M"]);
-    screen_has(&format!(
-        "what it left uncommitted committed, then odnu/agent merged into {branch} as "
-    ));
+    screen_has("1 file, with what it hadn't committed");
     assert_eq!(
         std::fs::read_to_string(repo.join("two.txt")).unwrap(),
         "two\n"
