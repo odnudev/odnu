@@ -1,7 +1,7 @@
 {
   "name": "odnu",
   "displayName": "Odnu",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "description": "Undo one Claude Code turn and keep the rest. Odnu records every turn as a diff, edits made through shell commands included, wherever Claude Code runs.",
   "author": {
     "name": "Odnu",

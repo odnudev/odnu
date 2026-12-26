@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 306 unit tests and 159 end-to-end tests against a real server process.
+`cargo test` runs 308 unit tests and 160 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -68,7 +68,8 @@ publishes. What they check:
   - The Claude Code plugin's own scripts start the server, record a turn, answer
     `/odnu:undo` and `/odnu:turns`, and tell of the undo with the next prompt. With no
     Odnu, or one from before 0.28, they say so when a session starts, and never stop a
-    prompt. An agent another one started is part of its turn.
+    prompt. In a folder without a git repository they say that nothing is recorded, and
+    after `git init` the next turn is. An agent another one started is part of its turn.
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
 - **The MCP server (`odnu mcp`):** run by an agent in a window of its own, it lists its
@@ -174,6 +175,7 @@ publishes. What they check:
   what they should. `/odnu:undo` brought back a file a shell command had removed, with no
   call to the model, and the next prompt carried word of it. Claude Code used the MCP
   server's tools. With no Odnu, and with 0.27.0, prompts went through as without the plugin.
+  In a folder without git the plugin said so, and recorded the turn after `git init`.
   The same day, on WSL and with a real model, it recorded a turn that made a file and undid
   it, and Claude, asked, said what had been undone.
 - **Five more agents, against a stand-in model** (December 2026): Crush 1.0.0, Qwen
