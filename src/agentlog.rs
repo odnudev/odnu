@@ -8,7 +8,10 @@
 //! subagent keeps its own log in `<id>/subagents/agent-*.jsonl`, with its task in the
 //! `.meta.json` beside it. While it runs, Claude Code also keeps
 //! `<config>/sessions/<pid>.json`, which names that process's session: that is how a
-//! terminal finds its log.
+//! terminal finds its log. The file also says what it is doing (`status`: `idle`,
+//! `busy`, `waiting` with `waitingFor`, or `shell`, idle with a command of its own still
+//! running), which is how an agent in a window of its own is followed between what its
+//! hooks tell of ([`doing`]).
 //!
 //! Codex (0.175) keeps a rollout per thread, `<home>/sessions/YYYY/MM/DD/
 //! rollout-<time>-<thread>.jsonl`, `<home>` being `$CODEX_HOME` or `~/.codex`. Its
@@ -29,6 +32,7 @@
 //! they ran, and nothing else.
 
 use crate::proto::RanInfo;
+use crate::status;
 use crate::term::shown;
 use serde::Deserialize;
 use serde_json::Value;
@@ -57,6 +61,123 @@ struct SessionFile {
     /// 22), so a file left behind by a process whose pid was reused doesn't count.
     #[serde(default, rename = "procStart")]
     proc_start: Option<Value>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, rename = "statusUpdatedAt")]
+    status_at: Option<u64>,
+    #[serde(default, rename = "waitingFor")]
+    waiting_for: Option<String>,
+}
+
+/// What an agent says it is doing now, in a file of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Doing {
+    Idle,
+    Working,
+    /// It waits for the person: for a permission, an answer, or something it doesn't say.
+    Waiting(Option<status::Kind>),
+}
+
+/// What the agent with this pid is doing, and since when (milliseconds since the
+/// epoch), by the file it keeps next to its session logs. `None` for one that keeps no
+/// such file (`claude -p`), or whose file says nothing known.
+pub fn doing(log: &Path, pid: u32) -> Option<(Doing, u64)> {
+    // <config>/projects/<folder>/<id>.jsonl
+    let sessions = log.ancestors().nth(3)?.join("sessions");
+    let bytes = std::fs::read(sessions.join(format!("{pid}.json"))).ok()?;
+    let s: SessionFile = serde_json::from_slice(&bytes).ok()?;
+    if s.pid != pid || !in_session(pid, pid, s.proc_start.as_ref(), s.started_at) {
+        return None;
+    }
+    let doing = match s.status.as_deref()? {
+        "idle" | "shell" => Doing::Idle,
+        "busy" => Doing::Working,
+        "waiting" => Doing::Waiting(s.waiting_for.as_deref().and_then(|w| {
+            match (w.contains("permission"), w.contains("input")) {
+                (true, _) => Some(status::Kind::Permission),
+                (_, true) => Some(status::Kind::Question),
+                _ => None,
+            }
+        })),
+        _ => return None,
+    };
+    Some((doing, s.status_at?))
+}
+
+/// Whether the agent went on after `since_ms`: its log, read from byte `from` on, has
+/// something it said, or a call that began or ended, from after then.
+pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        timestamp: Option<String>,
+    }
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return false;
+    }
+    BufReader::new(file)
+        .split(b'\n')
+        .map_while(|l| l.ok())
+        .filter_map(|l| serde_json::from_slice::<Line>(&l).ok())
+        .any(|l| {
+            matches!(l.kind.as_str(), "assistant" | "user" | "call-started")
+                && l.timestamp
+                    .as_deref()
+                    .and_then(parse_time)
+                    .is_some_and(|at| at > since_ms)
+        })
+}
+
+/// When a process started, in its system's own measure, so that another one given the
+/// same pid later isn't taken for it. `None` once it is gone.
+pub fn born(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        proc_stat(pid)
+            .filter(|(state, ..)| *state != 'Z')
+            .map(|(_, _, start)| start)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::procs::info(pid)
+            .filter(|p| !p.zombie)
+            .map(|p| p.start_ms)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        (unsafe { libc::kill(pid as i32, 0) } == 0).then_some(0)
+    }
+}
+
+/// The process session a process is in, by its leader: a terminal's programs share one.
+pub(crate) fn session(pid: u32) -> Option<u32> {
+    let leader = unsafe { libc::getsid(pid as libc::pid_t) };
+    u32::try_from(leader).ok().filter(|l| *l > 0)
+}
+
+/// The process that started this one, or took it over.
+pub(crate) fn parent(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After "pid (comm)": the state, then the parent.
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(1)?.parse().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::procs::info(pid).map(|p| p.parent)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The session log of the Claude Code running in the process session that `leader`
@@ -101,7 +222,7 @@ fn config_dirs(pid: u32) -> Vec<PathBuf> {
 }
 
 /// A process's environment: `/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on macOS.
-fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
+pub(crate) fn proc_environ(pid: u32) -> Option<HashMap<String, String>> {
     #[cfg(target_os = "linux")]
     {
         let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -699,7 +820,7 @@ fn patch_files(input: &Value) -> Option<Vec<String>> {
 }
 
 /// The argument that says what a call did, on one line.
-fn what_of(tool: &str, input: &Value) -> String {
+pub(crate) fn what_of(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let text = match tool {
         // A multi-line command (a heredoc, say) stays readable on one line.
@@ -1361,6 +1482,61 @@ mod tests {
             b["is_error"] = json!(true);
         }
         json!({"type": "user", "timestamp": at(ms), "message": {"role": "user", "content": [b]}})
+    }
+
+    #[test]
+    fn what_an_agent_does_is_read_from_its_session_file_and_only_its_own() {
+        let d = dir();
+        let log = d.join("projects/app/talk.jsonl");
+        std::fs::create_dir_all(d.join("sessions")).unwrap();
+        let pid = std::process::id();
+        let file = d.join("sessions").join(format!("{pid}.json"));
+        let says = |status: &str, more: Value| {
+            let mut s = json!({
+                "pid": pid, "sessionId": "talk", "startedAt": crate::proto::now_ms(),
+                "status": status, "statusUpdatedAt": 7,
+            });
+            for (k, v) in more.as_object().unwrap() {
+                s[k.as_str()] = v.clone();
+            }
+            std::fs::write(&file, s.to_string()).unwrap();
+            doing(&log, pid)
+        };
+        assert_eq!(doing(&log, pid), None, "no file");
+        assert_eq!(says("idle", json!({})), Some((Doing::Idle, 7)));
+        assert_eq!(says("shell", json!({})), Some((Doing::Idle, 7)));
+        assert_eq!(says("busy", json!({})), Some((Doing::Working, 7)));
+        for (waits, kind) in [
+            ("permission prompt", Some(status::Kind::Permission)),
+            ("input needed", Some(status::Kind::Question)),
+            ("something else", None),
+        ] {
+            let said = says("waiting", json!({"waitingFor": waits}));
+            assert_eq!(said, Some((Doing::Waiting(kind), 7)), "{waits}");
+        }
+        assert_eq!(says("new in some later version", json!({})), None);
+        // Left behind by another process that had the pid before.
+        #[cfg(target_os = "linux")]
+        assert_eq!(says("busy", json!({"procStart": "1"})), None);
+        assert_eq!(says("busy", json!({"pid": 1})), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_agent_went_on_once_its_log_has_something_said_or_done_since() {
+        let d = dir();
+        let log = d.join("talk.jsonl");
+        let line = |kind: &str, ms: u64| json!({"type": kind, "timestamp": at(ms)});
+        let since = parse_time(&at(2_000)).unwrap();
+        assert!(!went_on(&log, 0, since), "no log");
+        append(&log, &[line("assistant", 1_000), line("system", 3_000)]);
+        // Written late, or no doing of its own.
+        assert!(!went_on(&log, 0, since));
+        let from = log.metadata().unwrap().len();
+        append(&log, &[json!({"type": "last-prompt"}), line("user", 3_000)]);
+        assert!(went_on(&log, from, since));
+        assert!(!went_on(&log, log.metadata().unwrap().len(), since));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

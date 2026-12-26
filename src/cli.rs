@@ -162,12 +162,30 @@ async fn run(mut cli: Cli) -> Result<i32> {
     let (via, machine) = route(cli.via, cli.machine, &mut cmd)?;
     // Over --via the server is on another machine: don't send our environment or cwd.
     let local = via.is_none();
+    if local
+        && let Some(id) = cmd.target()
+        && id == "me"
+    {
+        let client = Client::open(&session, None).await?;
+        *id = match crate::client::own_terminal(&client).await {
+            Some(own) => own.id,
+            None => bail!(
+                "me is the terminal this runs in, or the agent that runs it, and Odnu has neither"
+            ),
+        };
+    }
     // Ids are shown as NAME:ID when a machine is named.
     let at = machine
         .as_deref()
         .map(|m| format!("{m}:"))
         .unwrap_or_default();
     let open = || Client::open(&session, via.as_deref());
+    // The terminal this is asked from: an agent's own turn doesn't hold up what it asks
+    // for in the middle of it.
+    let asker = async |client: &Client| match local {
+        true => crate::client::own_terminal(client).await.map(|t| t.id),
+        false => None,
+    };
     match cmd {
         Cmd::Wrap {
             name,
@@ -1249,16 +1267,36 @@ async fn run(mut cli: Cli) -> Result<i32> {
         }
         Cmd::Keep { fine: true, .. } => keep_fine(open().await?).await,
         Cmd::Keep { id, turn, .. } => {
-            review(open().await?, &id.unwrap_or_default(), turn, "keep", false).await
+            review(
+                open().await?,
+                &id.unwrap_or_default(),
+                turn,
+                "keep",
+                false,
+                None,
+            )
+            .await
         }
         Cmd::Rewind {
             id,
             turn,
             force,
             dry_run,
-        } => rewind(open().await?, &id, turn, force, dry_run).await,
-        Cmd::Undo { id, turn, force } => review(open().await?, &id, turn, "undo", force).await,
-        Cmd::Redo { id, turn, force } => review(open().await?, &id, turn, "redo", force).await,
+        } => {
+            let client = open().await?;
+            let from = asker(&client).await;
+            rewind(client, &id, turn, force, dry_run, from).await
+        }
+        Cmd::Undo { id, turn, force } => {
+            let client = open().await?;
+            let from = asker(&client).await;
+            review(client, &id, turn, "undo", force, from).await
+        }
+        Cmd::Redo { id, turn, force } => {
+            let client = open().await?;
+            let from = asker(&client).await;
+            review(client, &id, turn, "redo", force, from).await
+        }
         cmd @ (Cmd::Review | Cmd::Board) => {
             let client = open().await?;
             tui::run(
@@ -1483,6 +1521,14 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 }
             },
         },
+        Cmd::Hook { agent } => {
+            crate::hook::run(&agent, &session).await;
+            Ok(0)
+        }
+        Cmd::Mcp { review } => {
+            crate::mcp::serve(&session, review).await?;
+            Ok(0)
+        }
         Cmd::Connect => {
             let socket = paths::socket_path(&session);
             let stream = match tokio::net::UnixStream::connect(&socket).await {
@@ -1636,11 +1682,18 @@ async fn keep_fine(client: Client) -> Result<i32> {
 }
 
 /// `odnu rewind`: a turn and every later one in its checkout, undone newest first.
-async fn rewind(client: Client, id: &str, turn: u32, force: bool, dry: bool) -> Result<i32> {
+async fn rewind(
+    client: Client,
+    id: &str,
+    turn: u32,
+    force: bool,
+    dry: bool,
+    from: Option<String>,
+) -> Result<i32> {
     let r = client
         .call(
             "turns.rewind",
-            json!({"id": id, "turn": turn, "force": force, "dry": dry}),
+            json!({"id": id, "turn": turn, "force": force, "dry": dry, "from": from}),
         )
         .await?;
     let names = |v: &Value| -> Vec<String> {
@@ -1711,11 +1764,12 @@ async fn review(
     turn: Option<u32>,
     action: &str,
     force: bool,
+    from: Option<String>,
 ) -> Result<i32> {
     let r = client
         .call(
             "turns.review",
-            json!({"id": id, "turn": turn, "action": action, "force": force}),
+            json!({"id": id, "turn": turn, "action": action, "force": force, "from": from}),
         )
         .await?;
     let t: proto::TurnInfo = serde_json::from_value(r["turn"].clone())?;

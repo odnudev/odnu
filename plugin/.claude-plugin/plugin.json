@@ -1,0 +1,18 @@
+{
+  "name": "odnu",
+  "displayName": "Odnu",
+  "version": "0.28.0",
+  "description": "Undo one Claude Code turn and keep the rest. Odnu records every turn as a diff, edits made through shell commands included, wherever Claude Code runs.",
+  "author": {
+    "name": "Odnu",
+    "url": "https://github.com/odnudev"
+  },
+  "homepage": "https://odnu.dev",
+  "repository": "https://github.com/odnudev/odnu",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["undo", "diff", "checkpoint", "review", "git", "turns", "agents"],
+  "documentationUrl": "https://odnu.dev/docs/claude-code.html",
+  "supportUrl": "https://github.com/odnudev/odnu/issues",
+  "network": { "hosts": [] },
+  "engines": { "claude-code": ">=2.1.335" }
+}

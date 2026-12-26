@@ -264,6 +264,53 @@ feeds the server a terminal for it (feature `wrap`):
 - `wrap.typed` may carry the terminal's answers as well as keys. Strings such as an
   OSC or DCS answer are left out of the prompt it records.
 
+### Agents in windows of their own
+
+An agent that runs in a window Odnu has no part in (a terminal, an editor, an app) can
+have its hooks say what happens in it (feature `agent.event`). It gets a terminal like any
+other's, with its status, its turns and what needs you. `odnu hook claude-code` does this
+for Claude Code, and Odnu's plugin for it runs that.
+
+| method | params | result |
+|---|---|---|
+| `agent.event` | `app` (the agent's name, `[A-Za-z0-9_.+-]{1,32}`), `event`, `pid` (its process), `name?` (the terminal's, `app` by default), `cwd?` (where it works now; its process's folder by default), `text?`, `kind?`, `turn?` (its own id for the turn), `log?` (its session log), `own?`, `terminal?` | `terminal`, `name`, `turn` (its latest). To `prompt`, `done`, `idle` and `error` also `recorded`, and `error` when the turn isn't. To `prompt` also `undone[]` and `redone[]` |
+
+`event` is one of:
+
+| | |
+|---|---|
+| `start` | its window opened, or was cleared |
+| `answered` | a hook answered a prompt itself, and the agent never got it. In a terminal of Odnu's (`terminal`), where its status said it works all the same, the turn that opened is taken back |
+| `prompt` | it was asked `text`: a turn starts. `own` says it gave itself the prompt, as when something it started in the background has ended |
+| `blocked` | it waits for the person: `kind` (as in OSC 7501), and `text` for what it asks |
+| `working` | it goes on |
+| `done`, `idle`, `error` | the turn is over: finished, with its last words in `text`; interrupted; or failed |
+| `exit` | its window closes |
+
+- **One terminal for each process**, from its first `start` or `prompt`. Other events from
+  a process nobody knows are answered with `terminal: null`, and so is an agent that
+  another one, or a program in one of Odnu's terminals, started: it works in that one's
+  turn (`within` names the terminal).
+- **The answer to a prompt** comes once the files its turn starts from are recorded
+  (`recorded: true`), or after 3 s: an agent whose hook waits for it changes nothing before
+  then. `undone` and `redone` are its turns (`turn, input, files[]`) that were undone, or
+  brought back, since it was last told. Nobody else tells it.
+- **A prompt with the `turn` of the turn it is in** is a message in that turn. Any other
+  ends that turn first.
+- **What hooks leave out** the server finds out itself: that the process is gone, and from
+  the files Claude Code keeps, that a question was answered or a turn interrupted. After
+  `done`, the turn stays open while the agent says there it is still busy, as another hook
+  may have it carry on.
+- `terminal` names the terminal the agent runs in, when that is one of Odnu's. Its turns
+  come from what it reports there, so nothing is recorded, but a prompt is answered with
+  `undone` and `redone`.
+- Its TerminalInfo has `outside: true`. Its screen here is text: what it was asked, what it
+  asks, and what it said last. `terminal.send`, `terminal.keys`, `terminal.kill`,
+  `terminal.restart` and `turns.reviewer` are refused, and no `server.stop` ends it.
+- When its process ends, subscribers get `removed`, and its turns stay as an earlier run's
+  (`restored`). A process that comes with the same `log` gets that terminal back, and
+  subscribers get `created`.
+
 ### Turns
 
 A turn runs from when the terminal's root status enters `working` until it is
@@ -308,9 +355,9 @@ typed and what it prints instead, and are marked `inferred`:
 |---|---|---|
 | `turns.list` | `id?` (one terminal: all its turns), `turn?` (with `id`: only that one), `unreviewed?` (across terminals, oldest first), `kept?`, `undone?` (with `unreviewed`: the latest kept turns too, as many as this, and the latest undone; feature `turns.keep`), `limit?` | `[TurnInfo]` |
 | `turns.diff` | `id`, `turn?` (default: the latest finished turn), `path?` | `terminal, turn, diff, truncated` (diffs over 2 MB are truncated) |
-| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?` | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[], busy[]` |
+| `turns.review` | `id`, `turn?`, `action` (`keep` · `undo` · `redo`), `force?`, `from?` (the terminal it is asked from) | `applied, restored[], deleted[], conflicts[], skipped[], backup, turn, left[], shared[], busy[]` |
 | `turns.keep_fine` | (none) | `kept[]` (TurnInfo), `waiting[]` (`turn`: TurnInfo, `behind`: how many turns wait after it): in each checkout, every turn waiting with a ✓ kept, as far as the first that has to wait (feature `turns.keep`) |
-| `turns.rewind` | `id`, `turn`, `force?`, `dry?` | with `dry`: `turns[]` (TurnInfo), what it would undo, newest first. Else `applied, undone[]` (TurnInfo), `backup` (the files before the rewind), `stopped`: null, or the answer `turns.review` gave for the turn it couldn't undo, or `error, turn` (feature `turns.keep`) |
+| `turns.rewind` | `id`, `turn`, `force?`, `dry?`, `from?` | with `dry`: `turns[]` (TurnInfo), what it would undo, newest first. Else `applied, undone[]` (TurnInfo), `backup` (the files before the rewind), `stopped`: null, or the answer `turns.review` gave for the turn it couldn't undo, or `error, turn` (feature `turns.keep`) |
 | `turns.note` | `id`, `turn?` (default: the latest finished turn), `text`, `verdict?` (`ok` · `look` · `problem`), `by?` or `from?` (a terminal id) | the turn's TurnInfo, with the note last in `notes` (feature `turns.note`) |
 | `turns.ask` | `id`, `turn?` (default: the latest finished turn) | `terminal, turn, by`: the review has started, by the reviewer agent if one is marked, else the review command (feature `turns.ask`) |
 | `turns.reviewer` | `id?` (mark that terminal's agent as the reviewer of the project it works in) and `off?` (that one, or with no `id` every one, is no reviewer any more); with neither, nothing changes | `reviewers[]` (`id, name, running, project, task, waiting[]` each: `task` is `terminal, turns[], sent_ms`, what it was given and hasn't answered, or null; `waiting[]` its project's turns in the queue, `terminal, turn`, in order), and as before there were several, `reviewer` (`id, name, running` of the first, or null), `task` and `waiting[]` (its) (feature `turns.reviewer`) |
@@ -420,7 +467,9 @@ typed and what it prints instead, and are marked `inferred`:
 - While an agent has a turn open in the same checkout, undo and redo touch nothing
   without `force`: `applied` is `false` and `busy` names those terminals. Its next
   snapshot would take the undo for its own change, and what it is writing could be
-  undone with the rest. (Before 0.15.0 this was an error.)
+  undone with the rest. (Before 0.15.0 this was an error.) The agent in `from` doesn't
+  count: it is waiting for the answer, and what it undoes in its turn is a change of its
+  turn. `turns.rewind` takes `from` too.
 - The reviewer agent's task starts by naming the reviewer itself (`You are NAME
   (ID), the reviewer`), so it knows its own changes in another agent's turn.
 - **The reviewer's own copy:** when the reviewer's terminal was started with
@@ -651,7 +700,8 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns
 | `created_ms`, `last_output_ms` | server clock |
 | `last_input_ms` | server clock: when someone last typed into it (absent if no one has, and before 0.21) |
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
-| `restored` | an earlier run's turns, brought back from the saved ledger; runs nothing (absent otherwise) |
+| `outside` | an agent in a window of its own, known by what its hooks say (`agent.event`); nothing is typed into it from here (absent otherwise) |
+| `restored` | an earlier run's turns, brought back from the saved ledger or left by an agent in a window of its own that ended; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
 | `worktree` | `{path, branch, repo, merged?, merged_turn?}`: the git worktree it was started in (`terminal.run` with `worktree`), the checkout it was made from (absent for one from before 0.20), and from `terminal.merge`, the branch's last commit as the last merge took it in (full) and that merge's last turn; absent otherwise |
 | `shared` | `[{path, with[]}]`: files its recent turns changed that other agents (`with`, by id) changed too in the same checkout: in a turn of theirs that ran at the same time (by that turn's files, or by this turn's `by`), or in a turn of theirs waiting for review while this one's waits too. Recent: waiting for review, or kept by Odnu and ended since the last `terminal.ack`. Absent when none. Feature `turns.shared` |

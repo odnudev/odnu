@@ -23,6 +23,9 @@
   in a tmux window rather than a terminal app. Herdr's core, `hc` 0.1.23, has been tried
   with Claude Code 2.1.353 on WSL and with the stand-in on Linux, without Herdr's app,
   and not yet on macOS.
+- **Claude Code's plugin:** tried with Claude Code 2.1.358 on Linux, in a terminal and with
+  `claude -p`; not yet in VS Code, JetBrains or the desktop app, nor on macOS. Other agents
+  have no such plugin yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

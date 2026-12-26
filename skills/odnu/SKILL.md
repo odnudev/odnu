@@ -10,15 +10,20 @@ turn, from the moment the agent is asked something until it finishes, as a diff 
 files in its git repository, edits made through shell commands included. Each turn can
 be kept, undone or redone, and reviewed with notes.
 
-The commands here are Odnu 0.22.0's. `odnu --version` says which you have, and
+The commands here are Odnu 0.28.0's. `odnu --version` says which you have, and
 `odnu help COMMAND` lists a command's options.
 
 ## Inside Odnu, or not
 
 Every Odnu terminal sets `ODNU_TERMINAL_ID` (its id, such as `t3`) and `ODNU_SOCKET`.
 If `ODNU_TERMINAL_ID` is set, you're running in Odnu and your turns are being recorded.
-Every command that takes an `ID` accepts a terminal's id or its name. A shell's name,
-when no one gave one, follows what runs in it (`bash`, then `claude`), so keep ids.
+They are too in Claude Code in a window of its own, with Odnu's plugin: there
+`ODNU_TERMINAL_ID` isn't set, and `odnu get me` answers. If it says that Odnu has neither,
+nothing records you.
+
+Every command that takes an `ID` accepts a terminal's id or its name, or `me` for your own
+(before Odnu 0.28, `"$ODNU_TERMINAL_ID"`). A shell's name, when no one gave one, follows
+what runs in it (`bash`, then `claude`), so keep ids.
 
 `odnu ls` lists the terminals:
 
@@ -30,11 +35,11 @@ t1    worker           done!        Finished: add a --json flag to the list
 ## Check your own turns
 
 ```sh
-odnu turns "$ODNU_TERMINAL_ID"       # every turn: its state, files and lines
-odnu diff "$ODNU_TERMINAL_ID" 2      # what turn 2 changed (default: the latest finished turn)
-odnu show "$ODNU_TERMINAL_ID" 2      # as a review reads it: the ask, what ran, the diff
-odnu ran "$ODNU_TERMINAL_ID" 2       # the tool calls, from the agent's session log
-odnu notes "$ODNU_TERMINAL_ID" 2     # what reviews said about it
+odnu turns me       # every turn: its state, files and lines
+odnu diff me 2      # what turn 2 changed (default: the latest finished turn)
+odnu show me 2      # as a review reads it: the ask, what ran, the diff
+odnu ran me 2       # the tool calls, from the agent's session log
+odnu notes me 2     # what reviews said about it
 ```
 
 A turn in `odnu turns`:
@@ -51,10 +56,10 @@ after it ends. A line starting with ⚑ or ✗ under a turn is a review's note.
 ## Undo, rewind, redo
 
 ```sh
-odnu undo "$ODNU_TERMINAL_ID" 2                # put back the files turn 2 changed
-odnu redo "$ODNU_TERMINAL_ID" 2                # apply it again
-odnu rewind "$ODNU_TERMINAL_ID" 2 --dry-run    # list what a rewind would undo
-odnu rewind "$ODNU_TERMINAL_ID" 2              # undo turn 2 and every later turn in this checkout
+odnu undo me 2                # put back the files turn 2 changed
+odnu redo me 2                # apply it again
+odnu rewind me 2 --dry-run    # list what a rewind would undo
+odnu rewind me 2              # undo turn 2 and every later turn in this checkout
 ```
 
 - `undo` touches only the files the turn changed. If any of them changed since, it

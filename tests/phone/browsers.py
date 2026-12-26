@@ -462,6 +462,27 @@ class Page:
         expect(page.locator(".say")).to_be_visible()
         self.assertEqual(odnu.get(shell)["life"], "running")
 
+    def test_an_agent_in_a_window_of_its_own_is_read_here_and_typed_to_there(self):
+        page, odnu = self.page, self.odnu
+        agent = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(lambda: (agent.kill(), agent.wait()))
+
+        def says(event, **more):
+            who = {"app": "claude-code", "name": "claude", "pid": agent.pid}
+            return odnu.rpc(
+                "agent.event", event=event, cwd=str(odnu.app), **who, **more
+            )
+
+        t = says("prompt", text="Tidy up", turn="p1")["terminal"]
+        says("blocked", kind="permission", text="Bash: rm notes", turn="p1")
+        self.enter()
+        expect(page.locator(".need")).to_contain_text("Bash: rm notes")
+        self.go(f"#/t/{t}")
+        expect(page.locator(".rest")).to_contain_text("type to it there")
+        expect(self.screen()).to_contain_text("> Tidy up")
+        for part in (".say", ".keys", ".rest button"):
+            expect(page.locator(part)).to_be_hidden()
+
     def test_a_folder_that_is_not_there_is_said(self):
         page, odnu = self.page, self.odnu
         odnu.agent("claude")
