@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **상태는 에이전트가 직접 알립니다.** Claude Code와 Codex는 OSC 7501로 상태를 보고하고, 보고하지 않는 에이전트는 Odnu가 추정합니다. 누가 나를 기다리는지 알 수 있습니다.
 - **휴대폰에서도.** `odnu phone`은 나를 기다리는 것, 모든 터미널, 각 턴을 유지하거나 되돌리는 버튼을 나만의 사설 네트워크로 휴대폰에 보여 줍니다. 자리를 비운 사이 에이전트가 나를 필요로 하면 알림이 옵니다. [방법](https://odnu.dev/docs/phone.html).
 - **이미 tmux나 Herdr를 쓴다면 그대로 쓰세요.** 어느 창에서든 `odnu wrap -- claude`로 그 에이전트의 턴을 기록하며, 화면은 그대로입니다. [방법](https://odnu.dev/docs/wrap.html).
-- **Claude Code는 플러그인으로 어느 창에서나.** 어디서 실행하든 턴을 기록하고, 대화를 벗어나지 않고 `/odnu:undo`로 한 턴만 되돌립니다: `/plugin install odnu --marketplace odnudev/odnu`. [방법](https://odnu.dev/docs/claude-code.html).
+- **Claude Code는 플러그인으로 어느 창에서나.** 어디서 실행하든 턴을 기록하고, 파일을 바꾼 턴은 대화 안에서 바로 누를 수 있는 Undo로 끝납니다: `/plugin install odnu --marketplace odnudev/odnu`. [방법](https://odnu.dev/docs/claude-code.html).
 - **원하면 샌드박스에서.** `odnu run --sandbox -- claude`는 에이전트를 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html)에서 실행하고 턴도 기록합니다.
 - **저장소는 그대로입니다.** 스냅샷은 Odnu 전용 ref 하나 아래의 git tree입니다. 브랜치, 인덱스, HEAD, `git status`는 바뀌지 않습니다.
 

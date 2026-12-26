@@ -65,8 +65,8 @@ checkpoints miss files that shell commands changed. Odnu records every turn as i
 - **Already use tmux or Herdr? Keep it.** `odnu wrap -- claude` in any pane records that
   agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
 - **Claude Code in any window, with a plugin.** It records the turns wherever you run
-  Claude Code, and `/odnu:undo` takes one back without leaving the conversation:
-  `/plugin install odnu --marketplace odnudev/odnu`.
+  Claude Code, and each one that changed files ends with an Undo to click, right in the
+  conversation: `/plugin install odnu --marketplace odnudev/odnu`.
   [How](https://odnu.dev/docs/claude-code.html).
 - **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
   [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), with its turns recorded.

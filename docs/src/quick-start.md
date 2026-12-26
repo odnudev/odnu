@@ -5,7 +5,7 @@ odnu                          # the TUI; starts the server if needed
 ```
 
 Claude Code in a window you already have open can stay there: its
-[plugin](claude-code.md) records its turns, and `/odnu:undo` takes one back.
+[plugin](claude-code.md) records its turns, and ends each that changed files with an Undo.
 
 In the TUI, press **Ctrl-b** then:
 

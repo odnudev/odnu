@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 308 unit tests and 160 end-to-end tests against a real server process.
+`cargo test` runs 309 unit tests and 161 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -72,6 +72,20 @@ publishes. What they check:
     after `git init` the next turn is. An agent another one started is part of its turn.
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
+- **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
+  with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
+  with a newer one:
+  - A turn that changed files ends with what it changed and an Undo for that very turn, also
+    when it was stopped or cut off by an error, and in a conversation that is taken up again.
+    One that changed nothing, one Odnu didn't hear of, and a subagent's are left as Claude
+    Code draws them. Where nothing can be clicked the line names the command.
+  - The pane lists the latest turn first, opens on the turn that was clicked, in front of
+    another pane, unfolds its first files, and draws no more of a large turn than an app
+    takes. It follows an undo made elsewhere, and once closed it asks for nothing.
+  - A refused undo says why, and goes on only with **Undo anyway**. One runs at a time, and an
+    older answer never overtakes a newer one.
+  - Text from a file or an agent shows what a person can't see in it, as everywhere in Odnu.
+  - With no Odnu, or one from before 0.28, it says what to do.
 - **The MCP server (`odnu mcp`):** run by an agent in a window of its own, it lists its
   turns and the agents, shows a turn or one file of it, undoes it, brings it back, refuses
   to undo what changed since, and leaves a note under the agent's name. Unit tests cover
@@ -179,6 +193,16 @@ publishes. What they check:
   The same day, on WSL and with a real model, it recorded a turn that made a file and undid
   it, and Claude, asked, said what had been undone. Installed from GitHub, it did what each
   of the examples in its README says.
+- **Its Undo and its pane in real Claude Code**, against a stand-in model (Dec 26, 2026),
+  with clicks and keys. With 2.1.337, the oldest it takes, and 2.1.358: an undo from a
+  turn's own line and from the pane; one refused because a file had changed, and done
+  anyway, with what was there brought back by the command it names; an undo made in a
+  shell, which the open pane showed within four seconds; a turn stopped with Esc; and the
+  pane beside Claude Code's own diff. With 2.1.358 alone: a turn that an error of the API
+  cut off; 42 turns; `/clear`; `--resume`, `/resume` and `/tui`, after which the turns
+  from before had their Undo; windows of 46 to 170 columns, resized in between; the
+  classic renderer; a terminal of Odnu's own; and no Odnu, 0.27.0, a folder without git,
+  and hooks turned off.
 - **The reviewer that `odnu reviewer --start` starts, with real Claude Code 2.1.358**,
   against a stand-in model (Dec 26, 2026): with nothing allowed but Odnu's two tools and
   the project's checks, it read a turn and left a note with a backtick, quotes, `$5` and

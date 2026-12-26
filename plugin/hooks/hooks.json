@@ -1,5 +1,6 @@
 {
-  "description": "Tells Odnu, a program on this computer, when a turn starts, waits for you and ends, so that it can record what the turn changed.",
+  "description": "Tells Odnu, a program on this computer, when a turn starts, waits for you and ends, so that it can record what the turn changed. Its module draws an Undo at the end of each turn, and a pane with the turns.",
+  "modules": ["./register.js"],
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/start.sh\"", "timeout": 10 }] }

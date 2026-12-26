@@ -25,8 +25,9 @@
   and not yet on macOS.
 - **Claude Code's plugin:** used with Claude Code in a plain terminal on WSL (Dec 26, 2026),
   and tried with 2.1.358 on Linux against a stand-in model, `claude -p` too; not yet in VS
-  Code, JetBrains or the desktop app, and on macOS only by the tests. Other agents
-  have no such plugin yet: they run in Odnu or through `odnu wrap`.
+  Code, JetBrains or the desktop app, and on macOS only by the tests. The Undo at the end of
+  a turn and the pane have been tried on Linux only so far. Other agents have no such plugin
+  yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

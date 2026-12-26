@@ -2,24 +2,34 @@
 
 Undo one Claude Code turn and keep the rest. [Odnu](https://odnu.dev) records every turn as
 a diff, edits made through shell commands included, wherever you run Claude Code: a
-terminal, tmux, an editor. It is free and open source, and your turns stay on your computer.
+terminal, tmux, an editor. Each turn that changed files ends with an Undo. It is free and
+open source, and your turns stay on your computer.
 
-| | |
+![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](https://odnu.dev/docs/claude-code.png)
+
+- **Undo** puts the files that turn changed back as they were before it, and keeps every
+  other turn. A turn you stop midway has one too. It says **Redo** from then on.
+- **The files beside it** open the turn's diff, in a pane with all your turns here.
+
+| The same as commands | |
 |---|---|
-| `/odnu:undo` | takes back the latest turn that changed files; `/odnu:undo 3` takes back turn 3 and keeps every other |
+| `/odnu:undo` | takes back the latest turn that changed files; `/odnu:undo 3` takes back turn 3 |
 | `/odnu:redo` | brings it back |
-| `/odnu:turns` | lists the turns, with what each changed |
+| `/odnu:turns` | opens the pane, or closes it |
 
-The plugin answers these itself, so they cost no turn and no tokens. Claude hears with your
+The plugin does all of this itself, so it costs no turn and no tokens. Claude hears with your
 next message what you undid. And `odnu`, in any terminal, shows all your agents, what each
 turn changed, and which of them need you.
+
+Clicking needs Claude Code's fullscreen rendering (`/tui fullscreen`). Without it each turn
+ends with its command instead.
 
 ## Set it up
 
 1. Install the `odnu` program, 0.28 or later, on macOS, Linux or Windows with WSL:
    <https://odnu.dev/docs/install.html>. The plugin only talks to it, and says so when it
    isn't there.
-2. Add the plugin: from the directory, or in Claude Code (2.1.335 or later) with
+2. Add the plugin: from the directory, or in Claude Code (2.1.337 or later) with
    `/plugin install odnu --marketplace odnudev/odnu`.
 3. Work in a git repository. Turns are recorded from your next prompt on.
 
@@ -34,11 +44,11 @@ record.
 ```text
 Make hello.html, a page that says hello
 Make notes.txt with three ideas for that page
-/odnu:undo 1
 ```
 
-`hello.html` is gone and `notes.txt` stays. Ask Claude what is left: it knows which turn you
-undid. `/odnu:redo 1` brings the page back.
+Then click **Undo** at the end of the first turn, or send `/odnu:undo 1`. `hello.html` is gone
+and `notes.txt` stays. Ask Claude what is left: it knows which turn you undid. **Redo**, or
+`/odnu:redo 1`, brings the page back.
 
 **Take back what a shell command did.**
 
@@ -65,9 +75,10 @@ It uses Odnu's tools for that, and Claude Code asks you first.
 | "The plugin needs the odnu program", or "the one installed is older" | [Install or update Odnu](https://odnu.dev/docs/install.html). Turns are recorded from your next prompt on. |
 | "This folder isn't in one" | Odnu records turns in git repositories. `git init` makes your project's folder one. |
 | "Its server is still the one from before" | Run `odnu server stop` once. What runs in Odnu keeps running. |
-| "Nothing changed", with a file's name | Something changed that file after the turn, so the undo stopped. `/odnu:undo 3 --force` does it anyway, and keeps a backup. |
+| "Not undone", or "Nothing changed", with a file's name | Something changed that file after the turn, so the undo stopped. **Undo anyway**, or `/odnu:undo 3 --force`, does it and keeps a backup. |
 | Claude answers `/odnu:undo` instead of the plugin | `odnu` is missing or older than 0.28, or `disableAllHooks` is on in Claude Code's settings. |
 | Claude Code doesn't know `/odnu:undo` | See in `/plugin` that Odnu is enabled, then run `/reload-plugins`. |
+| No Undo at the end of a turn | The turn changed no files, or it is from before the plugin drew one: `/odnu:turns` has those. |
 
 Anything else: [open an issue](https://github.com/odnudev/odnu/issues) or write to
 [support@odnu.dev](mailto:support@odnu.dev). A security problem goes to
@@ -81,6 +92,11 @@ Anything else: [open an issue](https://github.com/odnudev/odnu/issues) or write 
   It starts Odnu's server if it isn't running. No hook runs with each tool call. A prompt
   waits until the files the turn starts from are recorded, usually under a tenth of a second
   and three at most.
+- **A module in Claude Code** (a "mod", `hooks/register.js`) draws the Undo at the end of a
+  turn and the pane, and answers the commands. It runs `odnu connect` to read your turns when
+  a turn starts and ends, when you click, and every four seconds while the pane is open. It
+  keeps which line of a conversation ends which turn in Claude Code's own folder, for when you
+  take the conversation up again.
 - **An MCP server.** `scripts/mcp.sh` starts `odnu mcp`: tools to list agents and turns, show
   a turn, undo it, bring it back, and leave a note on it. Claude Code asks you before it uses
   one.
