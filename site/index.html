@@ -329,6 +329,23 @@ pre .bad { color: var(--red); }
 .board .card .wrap2 { height: auto; white-space: pre-wrap; padding-left: 3ch; }
 .shortcuts { list-style: none; margin: 18px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 10px 28px; font-size: 15px; color: var(--muted); }
 
+/* Claude Code with the plugin: its Undo buttons work here too. */
+.cc .screen { height: auto; padding: 12px 1ch 14px; }
+.cc .row { height: auto; min-height: 1.5em; gap: 1ch; }
+.cc .row.br { background: var(--sel); }
+.cc .grow { white-space: pre-wrap; }
+.cc .said { display: block; padding-left: 2ch; white-space: pre-wrap; color: var(--dim); }
+.cc .ask { margin-top: 0.75em; padding: 3px 0; border-top: 1px solid var(--rule-2); border-bottom: 1px solid var(--rule-2); }
+.cc button { position: relative; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--bright); font: inherit; font-weight: 700; cursor: pointer; }
+.cc button::after { content: ""; position: absolute; inset: -12px -8px; }
+.cc button:hover { background: var(--undo); color: var(--bg); }
+.no-js .cc button { cursor: default; }
+.plug { margin-top: 26px; width: fit-content; }
+.plug code { font-size: 13.5px; font-stretch: 80%; }
+.plug + .alt { margin-top: 12px; }
+.cc-foot { margin-top: 14px; }
+.no-js .cc-foot { visibility: hidden; }
+
 .pair { margin-top: 136px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .pair > div { display: flex; flex-direction: column; gap: 12px; padding: 30px; background: var(--panel); border: 1px solid var(--rule); border-radius: 14px; }
 .pair h3 { font-size: 26px; font-weight: 600; font-stretch: 86%; line-height: 1.15; }
@@ -495,6 +512,44 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
   </figure>
 </section>
 
+<section id="claude-code" class="block wrap split">
+  <div>
+    <h2>Undo, in the Claude Code you already use.</h2>
+    <div class="prose">
+      <p>With Odnu's plugin, each turn that changed files ends with an Undo, right in the conversation. One click takes back that turn, also one you stopped midway, and keeps every other.</p>
+      <p>The files beside it open the turn's diff, and with your next message Claude hears what you undid. <a href="/docs/claude-code.html">How it works</a>.</p>
+    </div>
+    <div class="cmd plug">
+      <code id="plugin-line">/plugin install odnu --marketplace odnudev/odnu</code>
+      <button type="button" class="copy" data-copy="plugin-line" aria-label="Copy the plugin's install command">Copy</button>
+    </div>
+    <p class="alt">Send it in Claude Code, once <a href="#install">Odnu is installed</a>.</p>
+  </div>
+  <div>
+    <div class="term cc" data-cc role="group" aria-label="A conversation in Claude Code, with an Undo at the end of two turns">
+      <div class="term-bar"><span><b>claude</b> in ~/shop</span></div>
+      <div class="screen">
+        <div class="row br"><span class="gl dim" aria-hidden="true">❯</span><span class="grow">Add a dark theme</span></div>
+        <div class="row"> </div>
+        <div class="row"><span class="gl br" aria-hidden="true">●</span><span class="grow">theme.css has a dark theme now.</span></div>
+        <div class="row"> </div>
+        <div class="row"><span class="gl dim" aria-hidden="true">✻</span><span class="grow dim">Worked for 41s</span><span><span class="dim" data-was></span>theme.css <span class="c-green">+3</span>  <button type="button" aria-label="Undo the turn that changed theme.css">[ Undo ]</button></span></div>
+        <div class="row said"> </div>
+        <div class="row br"><span class="gl dim" aria-hidden="true">❯</span><span class="grow">Make the prices bigger</span></div>
+        <div class="row"> </div>
+        <div class="row"><span class="gl br" aria-hidden="true">●</span><span class="grow">First I'll move the shop to a new layout.</span></div>
+        <div class="row"> </div>
+        <div class="row"><span class="gl"></span><span class="grow dim">Ran 1 shell command</span></div>
+        <div class="row"><span class="gl"></span><span class="grow dim">Interrupted · What should Claude do instead?</span></div>
+        <div class="row"><span class="grow"></span><span><span class="dim" data-was></span>5 files <span class="c-green">+10</span>  <button type="button" aria-label="Undo the turn that changed 5 files">[ Undo ]</button></span></div>
+        <div class="row said"> </div>
+        <div class="row ask"><span class="gl" aria-hidden="true">❯</span></div>
+      </div>
+    </div>
+    <p class="caption cc-foot">Drawn after the real screen, and the buttons work here too.</p>
+  </div>
+</section>
+
 <section class="block wrap split">
   <div>
     <h2>Close the terminal. The agent keeps going.</h2>
@@ -562,7 +617,7 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
   </div>
   <div>
     <h3>Bring your own terminal</h3>
-    <p>Already living in tmux or herdr? <code>odnu wrap</code> records an agent in any terminal pane, with the same status, attention and review queue. Its screen is untouched, and with no server to reach, the agent runs anyway. For Claude Code there's also a <a href="/docs/claude-code.html">plugin</a>: nothing to start it through, and an Undo at the end of every turn that changed files.</p>
+    <p>Already living in tmux or herdr? <code>odnu wrap</code> records an agent in any terminal pane, with the same status, attention and review queue. Its screen is untouched, and with no server to reach, the agent runs anyway. Claude Code needs nothing to start it through, with its <a href="#claude-code">plugin</a>.</p>
     <pre><span class="p">$</span> odnu wrap -- claude</pre>
   </div>
 </section>
@@ -662,6 +717,22 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
       say.textContent = ok ? 'Copied.' : 'Selected: copy it with your keyboard.';
       clearTimeout(btn.t);
       btn.t = setTimeout(() => { btn.textContent = 'Copy'; say.textContent = ''; }, 1800);
+    });
+  }
+
+  /* Claude Code with the plugin: what a click on its Undo does */
+  for (const btn of doc.querySelectorAll('[data-cc] button')) {
+    const row = btn.closest('.row');
+    const label = btn.getAttribute('aria-label');
+    btn.addEventListener('click', () => {
+      const undone = btn.textContent === '[ Undo ]';
+      const words = undone ? 'Undone. Claude hears of it with your next message.' : 'What it changed is in the files again.';
+      btn.textContent = undone ? '[ Redo ]' : '[ Undo ]';
+      btn.setAttribute('aria-label', undone ? label.replace('Undo', 'Redo') : label);
+      row.querySelector('[data-was]').textContent = undone ? 'undone, ' : '';
+      for (const el of doc.querySelectorAll('[data-cc] .said')) el.textContent = ' ';
+      row.nextElementSibling.textContent = words;
+      say.textContent = words;
     });
   }
 

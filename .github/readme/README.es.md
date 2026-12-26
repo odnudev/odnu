@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 **tmux mantiene tus agentes en marcha, pero no puede deshacer el turno que rompió algo. Odnu hace las dos cosas.**
 
-Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo. Volver justo al momento anterior es engorroso: los agentes no hacen un commit después de cada turno, y los checkpoints de Claude Code no incluyen los archivos que cambiaron los comandos de shell. Odnu registra cada turno en cuanto termina.
+Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo. Volver justo al momento anterior es engorroso: los agentes no hacen un commit después de cada turno, y los checkpoints de Claude Code no incluyen los archivos que solo cambiaron los comandos de shell, ni la mayoría de los cambios de los subagentes. Odnu registra cada turno en cuanto termina.
 
 - **Deshaz un turno, no la sesión.** Cada turno es un diff, incluidos los cambios hechos desde la shell. Al deshacerlo solo se restauran los archivos de ese turno, y no se toca nada si has editado alguno después.
 - **Una sola cola de revisión para todos los agentes.** Claude Code, Codex y Gemini CLI: cada turno con su prompt, su diff, lo que ejecutó y tu veredicto.
@@ -54,9 +54,19 @@ Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo.
 - **El estado lo dan los propios agentes.** Claude Code y Codex informan del suyo por OSC 7501, y Odnu lo deduce para los que no lo hacen, así que ves cuál te necesita.
 - **También en el móvil.** `odnu phone` te muestra en el móvil lo que te necesita, todas las terminales y los botones para conservar o deshacer cada turno, a través de una red privada tuya. Te avisa cuando un agente te necesita y no estás delante. [Cómo](https://odnu.dev/docs/phone.html).
 - **¿Ya usas tmux o Herdr? Quédate con él.** `odnu wrap -- claude` en cualquier panel registra los turnos de ese agente sin alterar su pantalla. [Cómo](https://odnu.dev/docs/wrap.html).
-- **Claude Code en cualquier ventana, con un plugin.** Registra los turnos dondequiera que uses Claude Code, y cada uno que cambió archivos termina con un Undo en el que hacer clic, en la propia conversación: `/plugin install odnu --marketplace odnudev/odnu`. [Cómo](https://odnu.dev/docs/claude-code.html).
+- **Claude Code en cualquier ventana, con un plugin.** Registra los turnos dondequiera que uses Claude Code, y cada uno que cambió archivos termina con un Undo en el que hacer clic, en la propia conversación. [Cómo](https://odnu.dev/docs/claude-code.html).
 - **Un sandbox cuando lo quieras.** `odnu run --sandbox -- claude` ejecuta el agente en un [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) y registra sus turnos.
 - **Tu repositorio, intacto.** Las instantáneas son árboles de git bajo una única ref propia de Odnu: tus ramas, el índice, HEAD y `git status` quedan como estaban.
+
+## Undo, dentro de Claude Code
+
+![Claude Code en una terminal. Tres turnos terminan cada uno con los archivos que cambiaron y un botón Undo, y un panel junto a la conversación muestra el diff del segundo.](../../docs/src/claude-code.png)
+
+Con el [plugin de Odnu](https://odnu.dev/docs/claude-code.html), cada turno que cambió archivos termina con un Undo, en el mismo Claude Code que ya usas. Un clic deshace ese turno, también uno que detuviste a medias, y conserva todos los demás. [Instala Odnu](#instalación) y luego envía esto en Claude Code:
+
+```text
+/plugin install odnu --marketplace odnudev/odnu
+```
 
 ## Instalación
 

@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 **tmux 能让智能体一直运行，但撤销不了搞坏代码的那一轮。Odnu 两样都行。**
 
-编程智能体顺利完成几轮工作后，某一轮把东西弄坏了。要回到那一轮之前很麻烦：智能体不会每轮都提交，而 Claude Code 的检查点不包含由 shell 命令修改的文件。Odnu 会在每一轮结束时把它记录下来。
+编程智能体顺利完成几轮工作后，某一轮把东西弄坏了。要回到那一轮之前很麻烦：智能体不会每轮都提交，而 Claude Code 的检查点不包含只由 shell 命令修改的文件，也不包含子智能体的大部分修改。Odnu 会在每一轮结束时把它记录下来。
 
 - **撤销一轮，而不是整个会话。** 每一轮都是一份 diff，包括通过 shell 做的修改。撤销只还原这一轮改过的文件；如果之后你改过其中某个文件，它什么都不会动。
 - **所有智能体共用一个审查队列。** Claude Code、Codex 和 Gemini CLI 的每一轮，都带有提示词、diff、执行过的命令和你的结论。
@@ -54,9 +54,19 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **状态来自智能体自己。** Claude Code 和 Codex 通过 OSC 7501 报告状态；对不报告的智能体，Odnu 会推断。谁在等你，一眼就能看到。
 - **手机上也能用。** `odnu phone` 通过你自己的私有网络，把等你处理的事、每个终端，以及每一轮的保留和撤销都放到手机上。你不在电脑前时，有智能体需要你，手机就会提醒你。[用法](https://odnu.dev/docs/phone.html)。
 - **已经在用 tmux 或 Herdr？继续用。** 在任意窗格中运行 `odnu wrap -- claude`，就会记录该智能体的每一轮，屏幕显示保持原样。[用法](https://odnu.dev/docs/wrap.html)。
-- **任意窗口里的 Claude Code，装个插件就行。** 无论在哪里运行 Claude Code，插件都会记录每一轮；凡是改动过文件的轮次，末尾都有一个 Undo 按钮，在对话里点一下就能撤销：`/plugin install odnu --marketplace odnudev/odnu`。[用法](https://odnu.dev/docs/claude-code.html)。
+- **任意窗口里的 Claude Code，装个插件就行。** 无论在哪里运行 Claude Code，插件都会记录每一轮；凡是改动过文件的轮次，末尾都有一个 Undo 按钮，在对话里点一下就能撤销。[用法](https://odnu.dev/docs/claude-code.html)。
 - **需要时可以用沙箱。** `odnu run --sandbox -- claude` 在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行智能体，并照样记录每一轮。
 - **不动你的仓库。** 快照是 git tree，保存在 Odnu 自己的一个 ref 下：分支、索引、HEAD 和 `git status` 都保持原样。
+
+## 在 Claude Code 里直接 Undo
+
+![终端里的 Claude Code。三轮的末尾各有改动过的文件和一个 Undo 按钮，对话旁边的面板显示第二轮的 diff。](../../docs/src/claude-code.png)
+
+装上 [Odnu 的插件](https://odnu.dev/docs/claude-code.html)，在你已经在用的 Claude Code 里，每个改动过文件的轮次末尾都有一个 Undo。点一下只撤销这一轮，其他轮次都保留；中途停下的轮次也一样。先[安装 Odnu](#安装)，然后在 Claude Code 中发送：
+
+```text
+/plugin install odnu --marketplace odnudev/odnu
+```
 
 ## 安装
 

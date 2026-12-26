@@ -49,7 +49,8 @@ both.**
 
 A coding agent does a few turns of good work, then one turn breaks something. Getting
 back to just before it is messy: agents don't commit after every turn, and Claude Code's
-checkpoints miss files that shell commands changed. Odnu records every turn as it ends.
+checkpoints miss files that only shell commands changed, and most edits of subagents.
+Odnu records every turn as it ends.
 
 - **Undo one turn, not the session.** Each turn is a diff, shell edits included. Undo
   puts back just that turn's files, and touches nothing if you've edited one since.
@@ -66,12 +67,24 @@ checkpoints miss files that shell commands changed. Odnu records every turn as i
   agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
 - **Claude Code in any window, with a plugin.** It records the turns wherever you run
   Claude Code, and each one that changed files ends with an Undo to click, right in the
-  conversation: `/plugin install odnu --marketplace odnudev/odnu`.
-  [How](https://odnu.dev/docs/claude-code.html).
+  conversation. [How](https://odnu.dev/docs/claude-code.html).
 - **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
   [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), with its turns recorded.
 - **Your repository untouched.** Snapshots are git trees under one ref of Odnu's own:
   your branches, index, HEAD and `git status` stay as they were.
+
+## Undo, inside Claude Code
+
+![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](docs/src/claude-code.png)
+
+With [Odnu's plugin](https://odnu.dev/docs/claude-code.html), each turn that changed files
+ends with an Undo, in the Claude Code you already use. One click takes back that turn, also
+one you stopped midway, and keeps every other. [Install Odnu](#install), then send this in
+Claude Code:
+
+```text
+/plugin install odnu --marketplace odnudev/odnu
+```
 
 ## Undo, in a real run
 

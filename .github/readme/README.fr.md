@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 **tmux garde vos agents en marche, mais ne peut pas annuler le tour qui a tout cassé. Odnu fait les deux.**
 
-Un agent de code enchaîne quelques bons tours, puis l’un d’eux casse quelque chose. Revenir juste avant est pénible : les agents ne font pas de commit après chaque tour, et les checkpoints de Claude Code laissent de côté les fichiers modifiés par des commandes shell. Odnu enregistre chaque tour dès qu’il se termine.
+Un agent de code enchaîne quelques bons tours, puis l’un d’eux casse quelque chose. Revenir juste avant est pénible : les agents ne font pas de commit après chaque tour, et les checkpoints de Claude Code laissent de côté les fichiers que seules des commandes shell ont modifiés, et la plupart des modifications des sous-agents. Odnu enregistre chaque tour dès qu’il se termine.
 
 - **Annulez un tour, pas la session.** Chaque tour est un diff, modifications faites par le shell comprises. L’annulation ne rétablit que les fichiers de ce tour, et ne touche à rien si vous en avez modifié un depuis.
 - **Une seule file de revue pour tous les agents.** Claude Code, Codex et Gemini CLI : chaque tour avec son prompt, son diff, ce qu’il a exécuté et votre verdict.
@@ -54,9 +54,19 @@ Un agent de code enchaîne quelques bons tours, puis l’un d’eux casse quelqu
 - **L’état vient des agents eux-mêmes.** Claude Code et Codex signalent le leur par OSC 7501, et Odnu le déduit pour les autres : vous voyez lequel a besoin de vous.
 - **Sur votre téléphone aussi.** `odnu phone` y affiche ce qui a besoin de vous, tous les terminaux et les boutons pour garder ou annuler chaque tour, par un réseau privé à vous. Il vous prévient quand un agent a besoin de vous en votre absence. [Comment](https://odnu.dev/docs/phone.html).
 - **Vous utilisez déjà tmux ou Herdr ? Gardez-le.** `odnu wrap -- claude` dans n’importe quel panneau enregistre les tours de cet agent sans toucher à son écran. [Comment](https://odnu.dev/docs/wrap.html).
-- **Claude Code dans n’importe quelle fenêtre, avec un plugin.** Il enregistre les tours où que vous utilisiez Claude Code, et chaque tour qui a modifié des fichiers se termine par un Undo à cliquer, dans la conversation même : `/plugin install odnu --marketplace odnudev/odnu`. [Comment](https://odnu.dev/docs/claude-code.html).
+- **Claude Code dans n’importe quelle fenêtre, avec un plugin.** Il enregistre les tours où que vous utilisiez Claude Code, et chaque tour qui a modifié des fichiers se termine par un Undo à cliquer, dans la conversation même. [Comment](https://odnu.dev/docs/claude-code.html).
 - **Un bac à sable si vous le voulez.** `odnu run --sandbox -- claude` lance l’agent dans une [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) et enregistre ses tours.
 - **Votre dépôt reste intact.** Les instantanés sont des arbres git sous une seule ref propre à Odnu : vos branches, l’index, HEAD et `git status` ne changent pas.
+
+## Undo, dans Claude Code
+
+![Claude Code dans un terminal. Trois tours se terminent chacun par les fichiers modifiés et un bouton Undo, et un volet à côté de la conversation montre le diff du deuxième.](../../docs/src/claude-code.png)
+
+Avec le [plugin d’Odnu](https://odnu.dev/docs/claude-code.html), chaque tour qui a modifié des fichiers se termine par un Undo, dans le Claude Code que vous utilisez déjà. Un clic annule ce tour, même un tour arrêté en cours de route, et garde tous les autres. [Installez Odnu](#installation), puis envoyez ceci dans Claude Code :
+
+```text
+/plugin install odnu --marketplace odnudev/odnu
+```
 
 ## Installation
 

@@ -13,7 +13,7 @@ Windows laptop, `docker/Dockerfile`) it passed 26 of 26 checks:
   denied, and `blocked` (permission) mid-turn with a message naming the tool and
   command, then `working` again 0.3 s after approval. It uses `clear` only for
   dialogs outside a turn (folder trust, a login error) and on exit.
-- A shell command's file write is in its turn, which agents' own checkpoints miss.
+- A shell command's file write is in its turn, which agents' own checkpoints can miss.
 
 Then on a real repository, a clone of a production Astro site (46 tracked files,
 `node_modules` installed), with four real tasks. It passed 26 of 26 checks:

@@ -50,7 +50,9 @@ tokens.
 brought back, so it doesn't count on work that's gone, or do it again.
 
 This isn't Claude Code's own `/undo`, which goes back to a point in the conversation:
-everything after that point goes, and files that shell commands changed stay as they are.
+everything after that point goes, and what
+[its checkpoints don't track](https://code.claude.com/docs/en/checkpointing#limitations)
+stays as it is, such as files that only shell commands changed, and most edits of subagents.
 Odnu takes back one turn, whatever changed the files, and leaves the conversation alone.
 Claude Code's own `/diff` doesn't hear of that: it shows the files as they were until Claude
 next edits one or runs a command.
