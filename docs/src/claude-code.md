@@ -19,7 +19,8 @@ keep the rest, without leaving the conversation:
    for you** has it in every project.
 
 Your turns are recorded from the next prompt on. That needs a git repository, as everywhere
-in Odnu, and changes nothing in it.
+in Odnu, and changes nothing in it. In a folder without one the plugin says so, and `git init`
+is enough.
 
 ## In the conversation
 
@@ -79,9 +80,25 @@ skill](agent-skill.md) comes with it too.
   anything goes wrong, Claude Code goes on without it.
 - Between those, Odnu reads what Claude Code keeps on your disk: its session file, for
   whether it is at work, and its session log, for what a turn ran.
-- **Nothing leaves your computer.** The plugin reaches no network; it's a few small scripts
-  and Markdown files, in
-  [`plugin/`](https://github.com/odnudev/odnu/tree/main/plugin).
+- **Your turns stay on your computer.** The plugin reaches no network; it's a few small
+  scripts and Markdown files, in
+  [`plugin/`](https://github.com/odnudev/odnu/tree/main/plugin). Claude is told which turns
+  you undid, and what it looks up with the tools. [Privacy](privacy.md) has the rest.
+
+## If nothing is recorded
+
+The plugin says why when a session starts, or when you ask for `/odnu:turns`:
+
+- **The folder isn't in a git repository.** `git init` makes it one.
+- **`odnu` isn't installed, or is older than 0.28.** [Install it](install.md). The plugin
+  looks for it on your `PATH`, in `~/.local/bin` and `~/.cargo/bin`, and where Homebrew puts
+  it.
+- **Odnu was updated, and its server is still the one from before.** `odnu server stop`,
+  once: what runs in Odnu keeps running.
+
+If Claude answers `/odnu:undo` instead of the plugin, `odnu` is missing or too old, or hooks
+are turned off: look for `disableAllHooks` in Claude Code's settings. If Claude Code doesn't
+know the command, see in `/plugin` that Odnu is enabled, then run `/reload-plugins`.
 
 ## What it doesn't do
 

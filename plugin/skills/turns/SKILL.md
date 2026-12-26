@@ -5,6 +5,7 @@ disable-model-invocation: true
 ---
 
 The Odnu plugin answers `/odnu:turns` itself, before you see it. You see this because it
-could not: the `odnu` program is missing, or older than 0.28. Change nothing. Tell the
-user to install or update it (https://odnu.dev/docs/install.html), and that turns are
-recorded from then on.
+could not: the `odnu` program is missing or older than 0.28, or Claude Code's hooks are
+turned off (`disableAllHooks` in its settings). Change nothing. Tell the user both, and
+that https://odnu.dev/docs/install.html installs or updates Odnu. Turns are recorded from
+then on.

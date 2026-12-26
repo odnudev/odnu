@@ -30,3 +30,4 @@
 - [What is tested](testing.md)
 - [Tested with Claude Code](claude-code-trials.md)
 - [Not yet](not-yet.md)
+- [Privacy](privacy.md)

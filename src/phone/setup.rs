@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_qr_code_is_drawn_black_on_white_two_rows_a_line() {
-        let text = qr("https://desktop-dva5n9o.tail1234.ts.net/#pair=K7QM2XVF").unwrap();
+        let text = qr("https://desktop-abc1234.tail1234.ts.net/#pair=K7QM2XVF").unwrap();
         let lines: Vec<&str> = text.lines().collect();
         // 33 modules and 2 of quiet on each side, over 2.
         assert_eq!(lines.len(), 19);

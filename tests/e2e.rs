@@ -12352,6 +12352,68 @@ fn the_plugin_says_what_is_missing_and_never_holds_claude_code_up() {
 }
 
 #[test]
+fn the_plugin_says_so_where_there_is_no_git_repository_and_notices_one_made_later() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let folder = s.dir.join("plain");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("new.txt");
+    let agent = Own::open(&s, &folder, "talk");
+    let start = || agent.hook(&s, "start.sh", "SessionStart", json!({}));
+    let no_git = "this folder isn't in one. `git init` makes it one";
+    let said = start()["systemMessage"].as_str().unwrap().to_string();
+    assert!(said.contains(no_git), "{said}");
+    assert_eq!(start(), Value::Null, "said once");
+    let turn = |ask: &str, n: usize, writes: &str| {
+        let id = format!("p{n}");
+        agent.asked(ask, &id);
+        std::fs::write(&file, writes).unwrap();
+        agent.done("Done.", &id);
+        s.settled_turn(s.get("claude")["id"].as_str().unwrap(), n);
+    };
+    let command = |text: &str| -> String {
+        let said = agent.hook(&s, "event.sh", "UserPromptSubmit", json!({"prompt": text}));
+        said["reason"].as_str().unwrap().to_string()
+    };
+    // What wasn't recorded isn't said to have changed nothing.
+    turn("write a file", 1, "1\n");
+    let listed = command("/odnu:turns");
+    let line = "1  \"write a file\": not recorded: not in a git repository";
+    assert!(listed.contains(line) && listed.contains(no_git), "{listed}");
+    for undo in ["/odnu:undo", "/odnu:undo 1"] {
+        let said = command(undo);
+        assert!(said.starts_with("Turn 1 wasn't recorded"), "{said}");
+        assert!(said.contains(no_git), "{said}");
+    }
+    // The server that saw it without one sees that it has become one.
+    let git = |args: &[&str]| {
+        let done = Command::new("git").args(args).current_dir(&folder).status();
+        assert!(done.unwrap().success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    let said = command("/odnu:undo");
+    assert!(said.contains("so later turns are recorded"), "{said}");
+    let said = start()["systemMessage"].as_str().unwrap().to_string();
+    assert!(said.starts_with("Odnu records your turns here"), "{said}");
+    turn("change it", 2, "2\n");
+    let said = command("/odnu:undo");
+    assert!(said.starts_with("Undone: turn 2, \"change it\"."), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    // Nor is an earlier turn undone in place of one that couldn't be recorded.
+    turn("once more", 3, "3\n");
+    let index = folder.join(".git/index");
+    std::fs::write(&index, "no index").unwrap();
+    turn("and again", 4, "4\n");
+    std::fs::remove_file(&index).unwrap();
+    let said = command("/odnu:undo");
+    let why = "Turn 4 wasn't recorded, so it can't be undone: snapshot failed";
+    assert!(said.starts_with(why), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "4\n");
+}
+
+#[test]
 fn an_agent_reads_undoes_and_notes_turns_through_the_model_context_protocol() {
     let s = Server::start("");
     let repo = s.repo("app");
