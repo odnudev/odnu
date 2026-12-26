@@ -157,7 +157,7 @@ def page(*, title, description, url, image, kind, main, head="", here=None):
       <span class="lockup">{MARK}odnu</span>
       <span>Odnu is undo, backwards. Open source, under MIT or Apache-2.0.</span>
     </div>
-    <nav aria-label="Elsewhere"><a href="/docs/">Docs</a><a href="/blog/">Blog</a><a href="https://github.com/odnudev/odnu">GitHub</a><a href="https://github.com/odnudev/odnu/releases">Releases</a><a href="https://crates.io/crates/odnu">crates.io</a></nav>
+    <nav aria-label="Elsewhere"><a href="/docs/">Docs</a><a href="/blog/">Blog</a><a href="https://github.com/odnudev/odnu">GitHub</a><a href="https://github.com/odnudev/odnu/releases">Releases</a><a href="https://crates.io/crates/odnu">crates.io</a><a href="/docs/privacy.html">Privacy</a></nav>
     <p class="write">Write to <a href="mailto:support@odnu.dev">support@odnu.dev</a> for help, <a href="mailto:security@odnu.dev">security@odnu.dev</a> for a vulnerability, or <a href="mailto:founder@odnu.dev">founder@odnu.dev</a> for anything else.</p>
   </div>
 </footer>

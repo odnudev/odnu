@@ -7,12 +7,14 @@
     "name": "Odnu",
     "url": "https://github.com/odnudev"
   },
+  "icon": "./.claude-plugin/icon.png",
   "homepage": "https://odnu.dev",
   "repository": "https://github.com/odnudev/odnu",
   "license": "MIT OR Apache-2.0",
   "keywords": ["undo", "diff", "checkpoint", "review", "git", "turns", "agents"],
   "documentationUrl": "https://odnu.dev/docs/claude-code.html",
   "supportUrl": "https://github.com/odnudev/odnu/issues",
+  "privacyPolicyUrl": "https://odnu.dev/docs/privacy.html",
   "network": { "hosts": [] },
   "engines": { "claude-code": ">=2.1.335" }
 }
