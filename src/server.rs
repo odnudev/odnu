@@ -5279,12 +5279,15 @@ fn ledger_worker(
     scratch: PathBuf,
     mut known: HashSet<PathBuf>,
 ) {
-    let mut repos: HashMap<PathBuf, Option<ledger::Repo>> = HashMap::new();
+    // Only a repository is remembered: `git init` can make one of a folder any time.
+    let mut repos: HashMap<PathBuf, ledger::Repo> = HashMap::new();
     let mut resolve = |cwd: &Path| {
-        repos
-            .entry(cwd.to_path_buf())
-            .or_insert_with(|| ledger::find_repo(cwd))
-            .clone()
+        if let Some(known) = repos.get(cwd) {
+            return Some(known.clone());
+        }
+        let found = ledger::find_repo(cwd)?;
+        repos.insert(cwd.to_path_buf(), found.clone());
+        Some(found)
     };
     let mut logs = agentlog::Logs::default();
     while let Ok(job) = rx.recv() {

@@ -329,7 +329,10 @@ fn summary(t: &TurnInfo) -> String {
     }
     let changed = match t.files.len() {
         _ if t.state == "open" => "under way".to_string(),
-        0 => "changed no files".to_string(),
+        0 => match t.unrecorded() {
+            Some(why) => format!("not recorded: {why}"),
+            None => "changed no files".to_string(),
+        },
         n => format!(
             "{n} {} (+{} -{}): {}",
             if n == 1 { "file" } else { "files" },

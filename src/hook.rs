@@ -7,10 +7,13 @@
 
 use crate::agentlog;
 use crate::client::{self, Client, RpcError};
+use crate::ledger;
 use crate::paths;
 use crate::proto::{BRIEF_MAX, TerminalInfo, TurnInfo, code, first_line};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long all of it may take. Most of that is only ever needed when a server has to be
@@ -22,6 +25,22 @@ const READ_MAX: u64 = 16 * 1024 * 1024;
 const FILES_MAX: usize = 10;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
+/// How the variables begin that Claude Code sets for one run of a hook.
+const HOOKS_OWN: [&str; 13] = [
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_MESSAGING_",
+    "CLAUDE_CODE_SESSION_",
+    "CLAUDE_CODE_STARTER_",
+    "CLAUDE_ENV_FILE",
+    "CLAUDE_PID",
+    "CLAUDE_PLUGIN_",
+    "CLAUDE_PROJECT_DIR",
+    "COLUMNS",
+    "LINES",
+];
 
 /// The hook's command: the event on standard input, the answer on standard output.
 pub async fn run(agent: &str, session: &str) {
@@ -60,10 +79,11 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
         terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
         session: session.to_string(),
     };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
     let prompt = e["prompt"].as_str().unwrap_or("").trim();
     if e["hook_event_name"] == "UserPromptSubmit"
         && let Some(asked) = prompt.strip_prefix("/odnu:")
-        && let Some(reason) = command(&place, asked).await
+        && let Some(reason) = command(&place, asked, cwd).await
     {
         return Some(json!({
             "decision": "block",
@@ -82,7 +102,7 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
         "turn": e["prompt_id"], "cwd": e["cwd"], "log": e["transcript_path"],
     });
     match client.call("agent.event", asked).await {
-        Ok(answer) if said.event == "start" => answer["terminal"].is_string().then(hello).flatten(),
+        Ok(answer) if said.event == "start" => answer["terminal"].as_str().and_then(|_| hello(cwd)),
         Ok(answer) => {
             let news = news(&answer)?;
             Some(json!({"hookSpecificOutput": {
@@ -101,16 +121,55 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
 }
 
 /// What a first session says, once on each computer: nothing else shows that turns are
-/// recorded, or how to take one back.
-fn hello() -> Option<Value> {
-    let said = paths::state_dir().join("claude-code-greeted");
+/// recorded, or how to take one back. The first where none can be says that instead.
+fn hello(cwd: &Path) -> Option<Value> {
+    let (once, says) = match no_repository(cwd, home().as_deref()) {
+        Some(why) => ("claude-code-no-repository", why),
+        None => (
+            "claude-code-greeted",
+            "Odnu records your turns here from now on, each as a diff. /odnu:undo takes back the latest and keeps the rest; /odnu:turns lists them.".to_string(),
+        ),
+    };
+    let said = paths::state_dir().join(once);
     if said.exists() {
         return None;
     }
     paths::write_private(&said, b"").ok()?;
-    Some(
-        json!({"systemMessage": "Odnu records your turns here from now on, each as a diff. /odnu:undo takes back the latest and keeps the rest; /odnu:turns lists them."}),
-    )
+    Some(json!({ "systemMessage": says }))
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// That no turn can be recorded in this folder, and what to do about it, if so. Not
+/// `git init` for the home folder: a turn there would start with a snapshot of all of it.
+fn no_repository(cwd: &Path, home: Option<&Path>) -> Option<String> {
+    if ledger::find_repo(cwd).is_some() {
+        return None;
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let instead = match home.is_some_and(|h| real(h).starts_with(real(cwd))) {
+        true => "Start Claude Code in a project's folder to have its turns recorded.",
+        false => "`git init` makes it one, and turns are recorded from the next prompt on.",
+    };
+    Some(format!(
+        "Odnu records turns in git repositories, and this folder isn't in one. {instead}"
+    ))
+}
+
+/// That a turn can't be undone, as it wasn't recorded.
+fn not_recorded(t: &TurnInfo, why: &str, cwd: &Path) -> String {
+    let turn = format!("Turn {} wasn't recorded, so it can't be undone", t.turn);
+    if !why.contains("git repository") {
+        return format!("{turn}: {why}.");
+    }
+    match no_repository(cwd, home().as_deref()) {
+        Some(none) => format!("{turn}. {none}"),
+        None => format!(
+            "{turn}: it didn't start in a git repository. This folder is in one now, so later turns are recorded."
+        ),
+    }
 }
 
 /// Claude Code's events, as `agent.event` takes them; `None` for one that says nothing of
@@ -263,7 +322,10 @@ impl Place {
             Err(e) if e.is::<client::OtherUser>() || !start => return None,
             Err(_) => {}
         }
-        client::start_server_in(&self.session, agentlog::proc_environ(self.pid)).ok()?;
+        let own = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        let env = started_with(agentlog::proc_environ(self.pid), own.collect());
+        client::start_server_in(&self.session, Some(env)).ok()?;
         // As long as it takes: `run` has the limit.
         loop {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -289,10 +351,25 @@ impl Place {
     }
 }
 
+/// The environment an agent was started with: its process's, or where the system hides
+/// that, as a Mac does for a program it protects, what is the agent's in the hook's own.
+fn started_with(
+    process: Option<HashMap<String, String>>,
+    hook: HashMap<String, String>,
+) -> HashMap<String, String> {
+    match process.filter(|env| env.contains_key("HOME")) {
+        Some(env) => env,
+        None => hook
+            .into_iter()
+            .filter(|(k, _)| !HOOKS_OWN.iter().any(|own| k.starts_with(own)))
+            .collect(),
+    }
+}
+
 /// `/odnu:undo`, `/odnu:redo` and `/odnu:turns`, answered here: the agent doesn't see
 /// them, so they take no turn and no tokens. `None` for anything else, which goes on to
 /// the agent.
-async fn command(place: &Place, asked: &str) -> Option<String> {
+async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
     let mut words = asked.split_whitespace();
     let which = words
         .next()
@@ -325,17 +402,25 @@ async fn command(place: &Place, asked: &str) -> Option<String> {
     if which == "turns" {
         return Some(match turns.is_empty() {
             true => none.into(),
-            false => listed(&turns),
+            false => listed(&turns, no_repository(cwd, home().as_deref())),
         });
     }
     let undoes = which == "undo";
+    // The latest that wasn't recorded may be the one meant, so an earlier one isn't
+    // undone in its place.
     let fits = |t: &&TurnInfo| {
-        t.state == "finished" && !t.files.is_empty() && (t.review == "undone") != undoes
+        let changed = !t.files.is_empty() && (t.review == "undone") != undoes;
+        t.state == "finished" && (changed || undoes && t.unrecorded().is_some())
     };
     let picked = match turn {
         Some(n) => turns.iter().find(|t| t.turn == n),
         None => turns.iter().rev().find(fits),
     };
+    if let Some(t) = picked
+        && let Some(why) = t.unrecorded()
+    {
+        return Some(not_recorded(t, why, cwd));
+    }
     let Some(picked) = picked else {
         return Some(match (turn, undoes) {
             (Some(n), _) => format!("There is no turn {n}. /odnu:turns lists the turns."),
@@ -352,8 +437,8 @@ async fn command(place: &Place, asked: &str) -> Option<String> {
     })
 }
 
-/// The turns, the latest first, a line each.
-fn listed(turns: &[TurnInfo]) -> String {
+/// The turns, the latest first, a line each; and why there will be no more, if so.
+fn listed(turns: &[TurnInfo], none: Option<String>) -> String {
     let mut out: Vec<String> = turns
         .iter()
         .rev()
@@ -361,7 +446,10 @@ fn listed(turns: &[TurnInfo]) -> String {
         .map(|t| {
             let changed = match (t.state.as_str(), t.files.len()) {
                 ("open", _) => "under way".to_string(),
-                (_, 0) => "changed nothing".to_string(),
+                (_, 0) => match t.unrecorded() {
+                    Some(why) => format!("not recorded: {why}"),
+                    None => "changed nothing".to_string(),
+                },
                 (_, 1) => format!("{}, +{} -{}", t.files[0].path, t.added, t.removed),
                 (_, n) => format!("{n} files, +{} -{}", t.added, t.removed),
             };
@@ -374,7 +462,9 @@ fn listed(turns: &[TurnInfo]) -> String {
     if turns.len() > TURNS_MAX {
         out.push(format!("  and {} earlier", turns.len() - TURNS_MAX));
     }
-    out.push("Undo one with /odnu:undo and its number, and bring it back with /odnu:redo.".into());
+    out.push(none.unwrap_or_else(|| {
+        "Undo one with /odnu:undo and its number, and bring it back with /odnu:redo.".into()
+    }));
     out.join("\n")
 }
 
@@ -489,6 +579,53 @@ mod tests {
             let e = json!({"hook_event_name": "SessionEnd", "reason": reason});
             assert_eq!(says(e), None, "{reason}");
         }
+    }
+
+    #[test]
+    fn a_server_gets_the_agents_environment_and_nothing_that_is_only_the_hooks() {
+        let env = |vars: &[(&str, &str)]| -> HashMap<String, String> {
+            let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            vars.collect()
+        };
+        let agent = env(&[("HOME", "/home/me"), ("LANG", "C")]);
+        let hook = env(&[
+            ("HOME", "/home/me"),
+            ("PATH", "/bin"),
+            ("CLAUDE_CONFIG_DIR", "/home/me/.cc"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_MESSAGING_TOKEN", "x"),
+            ("CLAUDE_PLUGIN_ROOT", "/p"),
+        ]);
+        assert_eq!(started_with(Some(agent.clone()), hook.clone()), agent);
+        // A Mac that hides a program's environment gives an empty one.
+        for hidden in [None, Some(HashMap::new())] {
+            let mut got: Vec<_> = started_with(hidden, hook.clone()).into_keys().collect();
+            got.sort_unstable();
+            let kept = [
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CONFIG_DIR",
+                "HOME",
+                "PATH",
+            ];
+            assert_eq!(got, kept);
+        }
+    }
+
+    #[test]
+    fn a_folder_without_git_is_told_what_makes_one_but_not_the_home_folder() {
+        let home = std::env::temp_dir().join(format!("odnu-no-git-{}", std::process::id()));
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let says = |cwd: &Path| no_repository(cwd, Some(&home)).unwrap();
+        assert!(says(&project).contains("`git init` makes it one"));
+        // Nor a folder that holds it.
+        for cwd in [&home, home.parent().unwrap(), Path::new("/")] {
+            let said = says(cwd);
+            assert!(said.contains("in a project's folder"), "{cwd:?}: {said}");
+            assert!(!said.contains("git init"), "{cwd:?}: {said}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

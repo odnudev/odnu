@@ -1071,6 +1071,14 @@ impl TermaxaInfo {
 }
 
 impl TurnInfo {
+    /// Why there is nothing of the turn to show or to undo, when it isn't that it changed
+    /// nothing: it was in no repository, or a snapshot failed.
+    pub fn unrecorded(&self) -> Option<&str> {
+        let why = self.error.as_deref()?;
+        let none = why.starts_with("not in a git") || why.starts_with("snapshot failed");
+        (none && self.files.is_empty()).then_some(why)
+    }
+
     /// What sharing the checkout meant for this turn, a line each: files only another
     /// agent wrote (undo leaves them), files this agent and another both wrote (undo
     /// needs force), and files no call wrote. Empty when no other agent worked in the
