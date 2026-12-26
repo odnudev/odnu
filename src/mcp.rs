@@ -28,6 +28,9 @@ const TURNS: usize = 10;
 
 const INSTRUCTIONS: &str = "Odnu records every turn of the coding agents on this computer, yours too, as a diff of the files it changed, edits made through shell commands included, and can undo one turn and keep the rest. Use these tools when the user asks what a turn changed or ran, wants one undone or brought back, or asks about the other agents. Undo only when asked. After an undo, read the files again before you go on.";
 
+/// The same, for a reviewer.
+const REVIEW: &str = "Odnu records every turn of the coding agents on this computer as a diff of the files it changed, edits made through shell commands included. A task from Odnu names the turns to review: read each with show_turn, and answer with note_turn.";
+
 /// Answer the requests on standard input until it closes. With `review`, only the tools a
 /// reviewer needs: reading a turn, and noting what it found.
 pub async fn serve(session: &str, review: bool) -> Result<()> {
@@ -63,19 +66,20 @@ async fn answer(line: &str, session: &str, review: bool) -> Option<Value> {
         }}));
     }
     let info = json!({"name": "odnu", "title": "Odnu", "version": env!("CARGO_PKG_VERSION")});
+    let instructions = if review { REVIEW } else { INSTRUCTIONS };
     let mut result = match request["method"].as_str().unwrap_or("") {
         "initialize" => {
             let wanted = params["protocolVersion"].as_str().unwrap_or("");
             let version = HANDSHAKE.iter().find(|v| **v == wanted);
             json!({
                 "protocolVersion": version.unwrap_or(&HANDSHAKE[HANDSHAKE.len() - 1]),
-                "capabilities": {"tools": {}}, "serverInfo": info, "instructions": INSTRUCTIONS,
+                "capabilities": {"tools": {}}, "serverInfo": info, "instructions": instructions,
             })
         }
         "server/discover" => json!({
             "supportedVersions": [MODERN], "capabilities": {"tools": {}},
             "_meta": {"io.modelcontextprotocol/serverInfo": info},
-            "instructions": INSTRUCTIONS, "ttlMs": TTL_MS, "cacheScope": "public",
+            "instructions": instructions, "ttlMs": TTL_MS, "cacheScope": "public",
         }),
         "ping" => json!({}),
         "tools/list" => {
@@ -110,10 +114,23 @@ async fn answer(line: &str, session: &str, review: bool) -> Option<Value> {
 
 /// The tools, as a client is told of them.
 fn tools(review: bool) -> Vec<Value> {
-    let whose = "The agent's terminal, by its id or name (t3, claude-2), as `agents` lists them.";
-    let own = format!("{whose} Yours when left out.");
+    // A reviewer reads other agents' turns, and its task names each.
+    let whose = match review {
+        true => "The agent's terminal, as the task names it (t3).",
+        false => "The agent's terminal, by its id or name (t3, claude-2), as `agents` lists them.",
+    };
+    let own = match review {
+        true => whose.to_string(),
+        false => format!("{whose} Yours when left out."),
+    };
+    let named: &[&str] = if review { &["terminal", "turn"] } else { &[] };
     let number = json!({"type": "integer", "minimum": 1, "description": "The turn's number."});
-    let last = json!({"type": "integer", "minimum": 1, "description": "The turn's number. The latest finished one when left out."});
+    let last = match review {
+        true => number.clone(),
+        false => {
+            json!({"type": "integer", "minimum": 1, "description": "The turn's number. The latest finished one when left out."})
+        }
+    };
     let force = json!({"type": "boolean", "description": "Do it even where files changed since; they are kept in a backup. Only when the user says so."});
     let terminal = json!({"type": "string", "description": own});
     let tool =
@@ -158,7 +175,7 @@ fn tools(review: bool) -> Vec<Value> {
                 "terminal": terminal, "turn": last,
                 "path": {"type": "string", "description": "Only this file's diff, by its path in the repository."},
             }),
-            &[],
+            named,
             false,
         ),
         tool(
@@ -262,8 +279,7 @@ async fn call(name: &str, asked: &Value, session: &str) -> Result<String> {
             let own = client::own_terminal(&client).await;
             let note = json!({
                 "id": terminal, "turn": turn, "verdict": asked["verdict"], "text": asked["text"],
-                "by": own.as_ref().map_or("agent", |o| o.name.as_str()),
-                "from": own.as_ref().map(|o| o.id.as_str()),
+                "by": own.is_none().then_some("agent"), "from": own.as_ref().map(|o| &o.id),
             });
             let t: TurnInfo = serde_json::from_value(client.call("turns.note", note).await?)?;
             Ok(format!("noted on {} turn {}", t.terminal, t.turn))

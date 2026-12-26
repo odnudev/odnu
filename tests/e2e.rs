@@ -3153,6 +3153,18 @@ fn reviewer_agent_with(
     env: &[(&str, &str)],
     options: &[&str],
 ) -> String {
+    reviewer_agent_run(s, name, cwd, env, options, &[])
+}
+
+/// The same, with more of the program's own arguments.
+fn reviewer_agent_run(
+    s: &Server,
+    name: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    options: &[&str],
+    arguments: &[&str],
+) -> String {
     let mut cmd = s.cmd();
     cmd.env("ODNU_BIN", BIN);
     for (k, v) in env {
@@ -3169,6 +3181,7 @@ fn reviewer_agent_with(
         ])
         .args(options)
         .args(["--", "sh", FAKE_REVIEWER_AGENT])
+        .args(arguments)
         .output()
         .unwrap();
     let id = first_field(&String::from_utf8_lossy(&out.stdout));
@@ -12352,6 +12365,59 @@ fn the_plugin_says_what_is_missing_and_never_holds_claude_code_up() {
 }
 
 #[test]
+fn a_reviewer_started_with_odnus_tools_reads_and_answers_with_them() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let hold = s.dir.join("reviews-may-end");
+    let rev = reviewer_agent_run(
+        &s,
+        "rev",
+        &s.worktree(&repo, "rev"),
+        &[("FAKE_REVIEWER_HOLD", hold.to_str().unwrap())],
+        &[],
+        &[
+            "--allowedTools",
+            "mcp__odnu__show_turn",
+            "mcp__odnu__note_turn",
+            "Bash(cargo test *)",
+        ],
+    );
+    let cwd = repo.to_str().unwrap();
+    let alpha = first_field(&s.ok(&[
+        "run", "--bg", "--name", "alpha", "--cwd", cwd, "--", "sh", FAKE,
+    ]));
+    s.eventually("alpha ready", Duration::from_secs(5), || {
+        let t = s.get(&alpha);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    // The first goes at once; the next two come in while it is read, and go together.
+    for (n, task) in ["one", "two", "three"].into_iter().enumerate() {
+        s.ok(&["send", &alpha, task, "--wait", "--timeout", "10"]);
+        s.settled_turn(&alpha, n + 1);
+    }
+    std::fs::write(&hold, "").unwrap();
+    s.eventually("three reviews", Duration::from_secs(20), || {
+        let notes = notes_of(&s, &alpha);
+        (notes.iter().filter(|n| !n.is_empty()).count() < 3).then(|| format!("{notes:?}"))
+    });
+    // Signed by its terminal, so each answers its task.
+    let read = "read it: NOTES.fake.md looks right".to_string();
+    let note = (format!("rev {rev}"), "ok".to_string(), read);
+    for notes in notes_of(&s, &alpha) {
+        assert_eq!(notes, std::slice::from_ref(&note));
+    }
+    let tasks: Vec<String> = s
+        .turns(&[&rev])
+        .iter()
+        .map(|t| t["input"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let which = format!("tool (terminal {alpha}, turn 2, then 3): what the agent was asked");
+    assert!(tasks[1].contains(&which), "{}", tasks[1]);
+    assert!(!tasks.concat().contains("`odnu "), "{tasks:?}");
+}
+
+#[test]
 fn the_plugin_says_so_where_there_is_no_git_repository_and_notices_one_made_later() {
     if !plugin("event.sh").exists() {
         return; // the crate comes without the plugin
@@ -12486,7 +12552,7 @@ fn an_agent_reads_undoes_and_notes_turns_through_the_model_context_protocol() {
     ask("note_turn", note);
     let turn = &s.turns(&[&id])[0];
     assert_eq!(turn["notes"][0]["text"], "no test", "{turn}");
-    assert_eq!(turn["notes"][0]["by"], "claude", "{turn}");
+    assert_eq!(turn["notes"][0]["by"], format!("claude {id}"), "{turn}");
     // On the command line it goes by `me`.
     let mine = agent.runs(&s, "odnu turns me --json");
     assert!(mine.contains("\"new.txt\""), "{mine}");

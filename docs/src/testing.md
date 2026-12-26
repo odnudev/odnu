@@ -178,6 +178,10 @@ publishes. What they check:
   In a folder without git the plugin said so, and recorded the turn after `git init`.
   The same day, on WSL and with a real model, it recorded a turn that made a file and undid
   it, and Claude, asked, said what had been undone.
+- **The reviewer that `odnu reviewer --start` starts, with real Claude Code 2.1.358**,
+  against a stand-in model (Dec 26, 2026): with nothing allowed but Odnu's two tools and
+  the project's checks, it read a turn and left a note with a backtick, quotes, `$5` and
+  `$(whoami)` in it, whole. As a command in the shell, Claude Code had refused such a note.
 - **Five more agents, against a stand-in model** (December 2026): Crush 1.0.0, Qwen
   Code 0.30.0, pi 1.10.0, OpenCode 2.5.1 and goose 1.63.0 each reported its status in
   an Odnu terminal. Each of two turns was recorded with the file it wrote, and undoing
@@ -409,8 +413,10 @@ publishes. What they check:
   which takes its input as it comes, so a task past the 1024 bytes a macOS terminal
   holds of a line arrives whole) marked as the reviewer while another agent works: the first turn goes to it at
   once, the next two come in while it reviews and go as one task, and it reads each
-  with `odnu show` and answers each with `odnu note`. A board says which turns it is
-  reading, and once it is done with them it needs no one. The review queue names it.
+  with `odnu show` and answers each with `odnu note`; started with Odnu's MCP tools, as
+  `odnu reviewer --start` starts Claude Code, it is told of those and answers with them.
+  A board says which turns it is reading, and once it is done with them it needs no one.
+  The review queue names it.
   Asking goes to it, ahead of the rest; its own turns can't be asked about; a turn
   undone while it waits leaves the queue. The mark outlives `odnu server stop`, and
   `--off` ends it. A reviewer that says nothing leaves a note from Odnu on the turn;

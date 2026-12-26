@@ -30,7 +30,8 @@ Or in the JSON most others read:
 ```
 
 `odnu mcp --review` offers only `show_turn` and `note_turn`, for an agent that should read
-and judge turns and change nothing.
+and judge turns and change nothing. The [reviewer agent](reviewer-agent.md) that `odnu
+reviewer --start` starts has these.
 
 Your agent asks you before it uses a tool, as its own settings say. `undo_turn` refuses
 when a file changed after the turn, and tells the agent to ask you before it forces it. The
