@@ -54,6 +54,7 @@ Un agent de code enchaîne quelques bons tours, puis l’un d’eux casse quelqu
 - **L’état vient des agents eux-mêmes.** Claude Code et Codex signalent le leur par OSC 7501, et Odnu le déduit pour les autres : vous voyez lequel a besoin de vous.
 - **Sur votre téléphone aussi.** `odnu phone` y affiche ce qui a besoin de vous, tous les terminaux et les boutons pour garder ou annuler chaque tour, par un réseau privé à vous. Il vous prévient quand un agent a besoin de vous en votre absence. [Comment](https://odnu.dev/docs/phone.html).
 - **Vous utilisez déjà tmux ou Herdr ? Gardez-le.** `odnu wrap -- claude` dans n’importe quel panneau enregistre les tours de cet agent sans toucher à son écran. [Comment](https://odnu.dev/docs/wrap.html).
+- **Claude Code dans n’importe quelle fenêtre, avec un plugin.** Il enregistre les tours où que vous utilisiez Claude Code, et `/odnu:undo` en annule un sans quitter la conversation : `/plugin install odnu --marketplace odnudev/odnu`. [Comment](https://odnu.dev/docs/claude-code.html).
 - **Un bac à sable si vous le voulez.** `odnu run --sandbox -- claude` lance l’agent dans une [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) et enregistre ses tours.
 - **Votre dépôt reste intact.** Les instantanés sont des arbres git sous une seule ref propre à Odnu : vos branches, l’index, HEAD et `git status` ne changent pas.
 

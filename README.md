@@ -64,6 +64,10 @@ checkpoints miss files that shell commands changed. Odnu records every turn as i
   agent needs you and you're away. [How](https://odnu.dev/docs/phone.html).
 - **Already use tmux or Herdr? Keep it.** `odnu wrap -- claude` in any pane records that
   agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
+- **Claude Code in any window, with a plugin.** It records the turns wherever you run
+  Claude Code, and `/odnu:undo` takes one back without leaving the conversation:
+  `/plugin install odnu --marketplace odnudev/odnu`.
+  [How](https://odnu.dev/docs/claude-code.html).
 - **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
   [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), with its turns recorded.
 - **Your repository untouched.** Snapshots are git trees under one ref of Odnu's own:
@@ -132,7 +136,7 @@ The [quick start](https://odnu.dev/docs/quick-start.html) has the rest.
 
 | | Undo one agent turn | Review across agents | When the tool itself restarts | Agent status | Where it runs |
 |---|---|---|---|---|---|
-| **Odnu** | Each agent's turns, shell edits included | One queue, with verdict notes | Agents keep running: each terminal has a holder process | Reported over OSC 7501, inferred when an agent reports nothing | Its own TUI in your terminal, `odnu wrap` inside tmux and Herdr, and a page on your phone |
+| **Odnu** | Each agent's turns, shell edits included | One queue, with verdict notes | Agents keep running: each terminal has a holder process | Reported over OSC 7501, inferred when an agent reports nothing | Its own TUI in your terminal, `odnu wrap` inside tmux and Herdr, a plugin for Claude Code in any window, and a page on your phone |
 | [Herdr](https://herdr.dev), its app and core | — | — | Agents run in herdr-core, apart from the app, and keep running when the app quits or crashes and through `hc update` | Reported over OSC 7501; a program that reports nothing has none | Its app on macOS, Linux and Windows, its phone apps, or `hc` in your terminal |
 | [Herdr TUI](https://herdr.dev/tui/) | — | — | Supported agents are relaunched and their sessions resumed; live handoff is experimental | Read from the screen, or reported by an integration | In your terminal |
 | [tmux](https://github.com/tmux/tmux) | — | — | Sessions last while its server runs; `kill-server` destroys them | — | In your terminal |
@@ -167,6 +171,8 @@ replace them.
   [worktrees](https://odnu.dev/docs/worktrees.html),
   [a second opinion](https://odnu.dev/docs/second-opinion.html) and
   [a reviewer agent](https://odnu.dev/docs/reviewer-agent.html).
+- [Claude Code, in any window](https://odnu.dev/docs/claude-code.html): the plugin, and
+  Odnu's turns [as MCP tools](https://odnu.dev/docs/mcp.html) for any agent.
 - [Agents in Docker Sandboxes](https://odnu.dev/docs/sandboxes.html):
   `odnu run --sandbox` starts an agent in its own virtual machine, with its status,
   turns and what each turn ran.
