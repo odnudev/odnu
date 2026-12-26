@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -99,10 +100,16 @@ impl Server {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new(BIN);
+        self.cmd_of(BIN)
+    }
+
+    /// A program that finds this test's server, and `odnu` on its PATH.
+    fn cmd_of(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
         let path = format!(
-            "{}:{}",
+            "{}:{}:{}",
             self.dir.join("desktop").display(),
+            Path::new(BIN).parent().unwrap().display(),
             std::env::var("PATH").unwrap_or_default()
         );
         c.env("ODNU_RUNTIME_DIR", &self.dir)
@@ -8253,7 +8260,6 @@ const NOBODY: u32 = 65534;
 #[test]
 fn another_user_is_refused_even_if_the_permissions_let_them_in() {
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::CommandExt;
     if !as_root() {
         return;
     }
@@ -8315,7 +8321,6 @@ fn another_user_is_refused_even_if_the_permissions_let_them_in() {
 
 #[test]
 fn a_server_of_another_user_is_never_used() {
-    use std::os::unix::process::CommandExt;
     if !as_root() {
         return;
     }
@@ -11732,4 +11737,899 @@ fn odnu_phone_says_what_is_missing_and_leaves_nothing_behind() {
     assert!(said.contains("can't get to Odnu"), "{said}");
     let status = Rpc::connect(&s).call("phone.status", json!({}));
     assert_eq!(status["result"]["pairing"], Value::Null, "{status}");
+}
+
+// ---------------------------------------------------------------------------
+// Agents in windows of their own
+// ---------------------------------------------------------------------------
+
+/// Milliseconds since the epoch, now.
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as u64
+}
+
+/// A time as an agent's log has it, `2026-12-26T10:00:00.000Z`.
+fn iso(ms: u64) -> String {
+    let (days, of_day) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s) = (of_day / 3_600_000, of_day / 60_000 % 60, of_day / 1000 % 60);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z",
+        of_day % 1000
+    )
+}
+
+/// One of the Claude Code plugin's scripts.
+fn plugin(script: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugin/scripts")
+        .join(script)
+}
+
+/// What a command prints, given this to read. It has to end well.
+fn fed(command: &mut Command, text: &str) -> String {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that reads nothing may be gone already.
+    let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{command:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// An agent in a window of its own, as Odnu knows it: a process, the files it keeps the
+/// way Claude Code does, and what its hooks say.
+struct Own {
+    process: std::process::Child,
+    cwd: PathBuf,
+    log: PathBuf,
+    sessions: PathBuf,
+    /// The server it tells.
+    socket: PathBuf,
+}
+
+impl Own {
+    /// One that works in `cwd`; its conversation is `talk`.
+    fn open(s: &Server, cwd: &Path, talk: &str) -> Own {
+        let config = s.dir.join("agent-files");
+        let (logs, sessions) = (config.join("projects/app"), config.join("sessions"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let log = logs.join(format!("{talk}.jsonl"));
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        // A shell, which runs what it is given as an agent runs its commands. It leads a
+        // process group, as what someone starts at a prompt does.
+        let process = s
+            .cmd_of("sh")
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log,
+            sessions,
+            socket: s.socket(),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
+    /// Have it run a command, and what the command printed.
+    fn runs(&mut self, s: &Server, command: &str) -> String {
+        let (out, ended) = (s.dir.join("ran.txt"), s.dir.join("ran.ended"));
+        let _ = std::fs::remove_file(&ended);
+        let line = format!(
+            "{command} > '{}' 2>&1; : > '{}'\n",
+            out.display(),
+            ended.display()
+        );
+        let stdin = self.process.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        s.eventually(command, Duration::from_secs(10), || {
+            (!ended.exists()).then(|| std::fs::read_to_string(&out).unwrap_or_default())
+        });
+        std::fs::read_to_string(out).unwrap()
+    }
+
+    /// One of Claude Code's events, through a script of the plugin's: what the script
+    /// answers, or null.
+    fn hook(&self, s: &Server, script: &str, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hook_event_name": event, "cwd": self.cwd, "transcript_path": self.log,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut hook = s.cmd_of("sh");
+        hook.arg(plugin(script))
+            .env("CLAUDE_PID", self.pid().to_string())
+            .env("ONLY_THE_HOOK_HAS_THIS", "1");
+        let said = fed(&mut hook, &e.to_string());
+        match said.trim() {
+            "" => Value::Null,
+            json => serde_json::from_str(json).unwrap(),
+        }
+    }
+
+    /// Its own file says what it does from now on.
+    fn does(&self, status: &str, waits_for: Option<&str>) {
+        let file = self.sessions.join(format!("{}.json", self.pid()));
+        let says = json!({
+            "pid": self.pid(), "sessionId": self.log.file_stem().unwrap().to_str(),
+            "startedAt": now_ms(), "status": status, "statusUpdatedAt": now_ms(),
+            "waitingFor": waits_for,
+        });
+        std::fs::write(file.with_extension("new"), says.to_string()).unwrap();
+        std::fs::rename(file.with_extension("new"), file).unwrap();
+    }
+
+    /// Its log goes on with an entry of this type.
+    fn logs(&self, kind: &str) {
+        let mut log = std::fs::File::options()
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        writeln!(log, "{}", json!({"type": kind, "timestamp": iso(now_ms())})).unwrap();
+    }
+
+    /// What one of its hooks tells Odnu, and the answer.
+    fn tells(&self, event: &str, more: Value) -> Value {
+        let mut said = json!({
+            "app": "claude-code", "name": "claude", "event": event, "pid": self.pid(),
+            "cwd": self.cwd, "log": self.log,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            said[k.as_str()] = v.clone();
+        }
+        let answer = Rpc::connect_to(&self.socket).call("agent.event", said);
+        assert!(answer["error"].is_null(), "{answer}");
+        answer["result"].clone()
+    }
+
+    fn asked(&self, text: &str, turn: &str) -> Value {
+        self.does("busy", None);
+        self.tells("prompt", json!({"text": text, "turn": turn}))
+    }
+
+    /// It is done, and idle.
+    fn done(&self, said: &str, turn: &str) {
+        self.tells("done", json!({"text": said, "turn": turn}));
+        self.does("idle", None);
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn an_agent_in_a_window_of_its_own_has_its_turns_recorded_and_hears_of_an_undo() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let agent = Own::open(&s, &repo, "talk");
+    agent.does("idle", None);
+    let id = agent.tells("start", json!({}))["terminal"].clone();
+    let id = id.as_str().unwrap();
+    let t = s.get(id);
+    assert_eq!(t["name"], "claude", "{t}");
+    assert_eq!(t["outside"], true, "{t}");
+    assert_eq!(t["life"], "running", "{t}");
+    assert_eq!(t["project"]["name"], "app", "{t}");
+    assert!(s.ok(&["read", id]).contains("a window of its own"));
+
+    // The answer to a prompt comes with the start's snapshot taken.
+    let answer = agent.asked("write a greeting", "p1");
+    assert_eq!(answer["turn"], 1, "{answer}");
+    assert_eq!(answer["recorded"], true, "{answer}");
+    assert_eq!(answer["undone"], json!([]), "{answer}");
+    assert_eq!(s.turns(&[id])[0]["base"].as_str().map(str::len), Some(40));
+    assert_eq!(s.get(id)["summary"], "working");
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    // A message sent while it works is no turn of its own.
+    let answer = agent.tells("prompt", json!({"text": "in English", "turn": "p1"}));
+    assert_eq!(answer["turn"], 1, "{answer}");
+    assert_eq!(s.turns(&[id]).len(), 1);
+    // It asks for something, and goes on once it is answered.
+    let asks = json!({"kind": "permission", "text": "Bash: rm greeting.old", "turn": "p1"});
+    agent.tells("blocked", asks);
+    let t = s.get(id);
+    assert_eq!(t["attention"]["reason"], "blocked", "{t}");
+    assert_eq!(t["attention"]["msg"], "Bash: rm greeting.old", "{t}");
+    agent.tells("working", json!({"turn": "p1"}));
+    assert_eq!(s.get(id)["summary"], "working");
+    agent.done("It greets now.\n\nIn English.", "p1");
+    let turn = s.settled_turn(id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["end_state"], "done", "{turn}");
+    assert_eq!(turn["end_msg"], "It greets now. In English.", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    assert_eq!(turn["log"], agent.log.to_str().unwrap(), "{turn}");
+    let screen = s.ok(&["read", id]);
+    for said in [
+        "> write a greeting",
+        "? Bash: rm greeting.old",
+        "In English.",
+    ] {
+        assert!(screen.contains(said), "{said:?} in {screen}");
+    }
+
+    // A word about some other turn, late, takes nothing up again.
+    agent.tells("blocked", json!({"text": "Bash: ls", "turn": "p0"}));
+    let t = s.get(id);
+    assert_eq!(
+        (&t["turn_open"], &t["summary"]),
+        (&json!(false), &json!("done")),
+        "{t}"
+    );
+
+    // Undone here, it hears of it with its next prompt, once.
+    s.ok(&["undo", id, "1"]);
+    assert!(!repo.join("greeting.txt").exists());
+    let answer = agent.asked("never mind", "p2");
+    assert_eq!(answer["turn"], 2, "{answer}");
+    let undone = json!([{"turn": 1, "input": "write a greeting", "files": ["greeting.txt"]}]);
+    assert_eq!(answer["undone"], undone, "{answer}");
+    agent.done("All right.", "p2");
+    s.settled_turn(id, 2);
+    let answer = agent.asked("bring it back after all", "p3");
+    assert_eq!(answer["undone"], json!([]), "{answer}");
+    agent.done("", "p3");
+    s.settled_turn(id, 3);
+    s.ok(&["redo", id, "1"]);
+    let answer = agent.asked("thanks", "p4");
+    assert_eq!(answer["redone"], undone, "{answer}");
+    agent.done("", "p4");
+    s.settled_turn(id, 4);
+    // Its turns are taken where it says it works, not where it was started.
+    let other = s.repo("other");
+    agent.tells(
+        "prompt",
+        json!({"text": "over there", "turn": "p5", "cwd": other}),
+    );
+    let turn = &s.turns(&[id])[4];
+    assert!(turn["repo"].as_str().unwrap().ends_with("/other"), "{turn}");
+}
+
+#[test]
+fn nothing_is_typed_into_an_agent_in_a_window_of_its_own_or_ended_from_here() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut agent = Own::open(&s, &repo, "talk");
+    let answer = agent.asked("hello", "p1");
+    let id = answer["terminal"].as_str().unwrap().to_string();
+    for (args, there) in [
+        (vec!["send", &id, "hi"], "type to it there"),
+        (vec!["keys", &id, "enter"], "type to it there"),
+        (vec!["kill", &id], "end it there"),
+        (vec!["restart", &id], "start it again there"),
+        (vec!["reviewer", &id], "can't type tasks to it"),
+    ] {
+        let out = s.cli(&args);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(said.contains(there), "{args:?}: {said}");
+    }
+    // Forgetting it, or stopping the server with all it runs, leaves the program alone.
+    s.ok(&["rm", &id, "--force"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(agent.process.try_wait().unwrap().is_none());
+    agent.asked("hello again", "p2");
+    s.ok(&["server", "stop", "--kill"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(agent.process.try_wait().unwrap().is_none());
+    // What isn't a prompt or a start, from an agent nobody heard of, is nothing to record.
+    s.ok(&["server", "start"]);
+    let answer = agent.tells("done", json!({"turn": "p2"}));
+    assert_eq!(answer["terminal"], Value::Null, "{answer}");
+}
+
+#[test]
+fn what_an_agents_hooks_leave_out_is_read_from_its_own_files() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let agent = Own::open(&s, &repo, "talk");
+    let id = agent.asked("one", "p1")["terminal"].clone();
+    let id = id.as_str().unwrap();
+    let sees = |what: &str, field: fn(&Value) -> Value, want: Value| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let t = s.get(id);
+            (field(&t) != want).then(|| t.to_string())
+        });
+    };
+    // A question no hook tells of, its answer, and an interrupt.
+    agent.does("waiting", Some("input needed"));
+    sees(
+        "the question",
+        |t| t["attention"]["kind"].clone(),
+        json!("question"),
+    );
+    agent.does("busy", None);
+    sees("the answer", |t| t["summary"].clone(), json!("working"));
+    // A hook that tells of a question late, once it was answered, changes nothing for long.
+    let late = json!({"kind": "permission", "text": "Bash: ls", "turn": "p1"});
+    agent.tells("blocked", late);
+    assert_eq!(s.get(id)["attention"]["reason"], "blocked");
+    sees(
+        "its being at work",
+        |t| t["summary"].clone(),
+        json!("working"),
+    );
+    agent.does("idle", None);
+    let turn = s.settled_turn(id, 1);
+    assert_eq!(turn["end_state"], "idle", "{turn}");
+
+    // What its file said before the prompt is old: it is about to say that it works.
+    agent.does("idle", None);
+    std::thread::sleep(Duration::from_millis(5));
+    agent.tells("prompt", json!({"text": "one more", "turn": "p1b"}));
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(s.get(id)["turn_open"], true);
+    agent.done("One.", "p1b");
+    s.settled_turn(id, 2);
+
+    // It says it is done, and another hook has it carry on: the turn is still the same.
+    agent.asked("two", "p2");
+    agent.tells("done", json!({"text": "Done?", "turn": "p2"}));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(s.get(id)["turn_open"], true);
+    std::thread::sleep(Duration::from_millis(5));
+    agent.logs("user");
+    std::thread::sleep(Duration::from_millis(700));
+    std::fs::write(repo.join("two.txt"), "2\n").unwrap();
+    agent.done("Done now.", "p2");
+    let turn = s.settled_turn(id, 3);
+    assert_eq!(turn["end_msg"], "Done now.", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "two.txt", "{turn}");
+
+    // Without such a file, what it logs after a prompt it waited at is its going on, and
+    // its word that it is done is its turn's end, recorded when that is answered.
+    std::fs::remove_file(agent.sessions.join(format!("{}.json", agent.pid()))).unwrap();
+    let ask = |event: &str, more: Value| agent.tells(event, more);
+    ask("prompt", json!({"text": "three", "turn": "p3"}));
+    ask(
+        "blocked",
+        json!({"kind": "permission", "text": "Bash: ls", "turn": "p3"}),
+    );
+    sees(
+        "the prompt",
+        |t| t["attention"]["kind"].clone(),
+        json!("permission"),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    agent.logs("last-prompt");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(s.get(id)["attention"]["reason"], "blocked");
+    agent.logs("user");
+    sees("its going on", |t| t["summary"].clone(), json!("working"));
+    std::fs::write(repo.join("three.txt"), "3\n").unwrap();
+    let answer = ask("done", json!({"text": "Three.", "turn": "p3"}));
+    assert_eq!(answer["recorded"], true, "{answer}");
+    let turn = &s.turns(&[id])[3];
+    assert_eq!(turn["files"][0]["path"], "three.txt", "{turn}");
+    // It carried on all the same: its next end is the one that counts.
+    std::fs::write(repo.join("four.txt"), "4\n").unwrap();
+    ask("done", json!({"text": "And four.", "turn": "p3"}));
+    let turn = s.settled_turn(id, 4);
+    assert_eq!(turn["end_msg"], "And four.", "{turn}");
+    assert_eq!(turn["files"].as_array().unwrap().len(), 2, "{turn}");
+}
+
+#[test]
+fn an_agent_in_a_window_of_its_own_outlives_the_server_and_leaves_its_turns() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let agent = Own::open(&s, &repo, "talk");
+    let id = agent.asked("one", "p1")["terminal"].clone();
+    let id = id.as_str().unwrap();
+    std::fs::write(repo.join("one.txt"), "1\n").unwrap();
+    // The server is replaced in the middle of a turn: the turn goes on.
+    s.ok(&["server", "stop"]);
+    s.ok(&["server", "start"]);
+    let t = s.get(id);
+    assert_eq!(t["outside"], true, "{t}");
+    assert_eq!(t["summary"], "working", "{t}");
+    std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+    agent.done("One.", "p1");
+    let turn = s.settled_turn(id, 1);
+    assert_eq!(turn["files"].as_array().unwrap().len(), 2, "{turn}");
+    assert_eq!(turn["error"], Value::Null, "{turn}");
+
+    // Its window is closed: it leaves the list, and its turns stay to be undone.
+    drop(agent);
+    let listed = || -> Vec<Value> { serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap() };
+    s.eventually("its leaving", Duration::from_secs(5), || {
+        (!listed().is_empty()).then(|| format!("{:?}", listed()))
+    });
+    s.ok(&["undo", id, "1"]);
+    assert!(!repo.join("one.txt").exists());
+
+    // The same conversation in another process is the same terminal, and hears of it.
+    let again = Own::open(&s, &repo, "talk");
+    let answer = again.asked("two", "p2");
+    assert_eq!(answer["terminal"], *id, "{answer}");
+    assert_eq!(answer["turn"], 2, "{answer}");
+    assert_eq!(answer["undone"][0]["turn"], 1, "{answer}");
+    assert_eq!(listed().len(), 1);
+    // Another conversation is another; one that ends without a turn leaves nothing.
+    let other = Own::open(&s, &repo, "other");
+    let answer = other.tells("start", json!({}));
+    assert_eq!(answer["name"], "claude-2", "{answer}");
+    other.tells("exit", json!({}));
+    assert_eq!(listed().len(), 1);
+
+    // One that ends while no server runs comes back as an earlier run's turns.
+    std::fs::write(repo.join("two.txt"), "2\n").unwrap();
+    s.ok(&["server", "stop"]);
+    drop(again);
+    s.ok(&["server", "start"]);
+    assert_eq!(listed().len(), 0);
+    let turns = s.turns(&[]);
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    let last = turns.iter().find(|t| t["turn"] == 2).unwrap();
+    assert_eq!(last["state"], "finished", "{last}");
+    assert_eq!(last["files"][0]["path"], "two.txt", "{last}");
+}
+
+#[test]
+fn the_claude_code_plugin_has_turns_recorded_answers_its_commands_and_tells_of_an_undo() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    s.ok(&["server", "stop"]);
+    let agent = Own::open(&s, &repo, "talk");
+    let prompt = |text: &str, id: &str| {
+        let more = json!({"prompt": text, "prompt_id": id});
+        agent.hook(&s, "event.sh", "UserPromptSubmit", more)
+    };
+    // The first session starts the server, with the agent's own environment.
+    // It says so, once.
+    let start = || agent.hook(&s, "start.sh", "SessionStart", json!({"source": "startup"}));
+    let said = start()["systemMessage"].as_str().unwrap().to_string();
+    assert!(said.contains("/odnu:undo takes back the latest"), "{said}");
+    assert_eq!(start(), Value::Null);
+    let t = s.get("claude");
+    assert_eq!(
+        (&t["outside"], &t["summary"]),
+        (&json!(true), &json!("idle")),
+        "{t}"
+    );
+    assert_eq!(t["pid"], agent.pid(), "{t}");
+    let id = t["id"].as_str().unwrap();
+    let server: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    if let Ok(env) = std::fs::read(format!("/proc/{}/environ", server["pid"])) {
+        let leaked = String::from_utf8_lossy(&env).contains("ONLY_THE_HOOK_HAS_THIS");
+        assert!(!leaked, "the server has the hook's environment");
+    }
+
+    assert_eq!(prompt("Tidy up", "p1"), Value::Null);
+    std::fs::remove_file(repo.join("README.md")).unwrap();
+    let asks = json!({"tool_name": "Bash", "tool_input": {"command": "rm notes"}});
+    agent.hook(&s, "event.sh", "PermissionRequest", asks);
+    assert_eq!(s.get(id)["attention"]["msg"], "Bash: rm notes");
+    let stop = json!({"prompt_id": "p1", "last_assistant_message": "Tidy."});
+    agent.hook(&s, "event.sh", "Stop", stop);
+    // Its answer came once the turn's end was in the ledger.
+    let turn = &s.turns(&[id])[0];
+    assert_eq!(turn["files"][0]["path"], "README.md", "{turn}");
+    assert_eq!(turn["end_msg"], "Tidy.", "{turn}");
+
+    // Its commands are answered without the agent, and take no turn.
+    let answer = prompt("/odnu:turns", "p2");
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("1  \"Tidy up\": README.md, +0 -1"),
+        "{reason}"
+    );
+    let answer = prompt("/odnu:undo", "p3");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Undone: turn 1, \"Tidy up\"."),
+        "{reason}"
+    );
+    assert!(repo.join("README.md").exists());
+    let nothing = prompt("/odnu:undo", "p4");
+    let reason = nothing["reason"].as_str().unwrap();
+    assert!(reason.contains("nothing to undo"), "{reason}");
+    assert_eq!(s.turns(&[id]).len(), 1);
+    // It hears of the undo with its next prompt.
+    let answer = prompt("Go on", "p5");
+    let told = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        told.contains("undid your turn 1 (\"Tidy up\", which changed README.md)"),
+        "{told}"
+    );
+    agent.hook(&s, "event.sh", "Interrupt", json!({"prompt_id": "p5"}));
+    s.eventually("the interrupt", Duration::from_secs(5), || {
+        let t = s.get(id);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+
+    // An agent it starts itself works in its turn, and is no agent of its own.
+    let inner = s.cmd_of("sleep").arg("60").spawn().unwrap();
+    let inner = Own {
+        process: inner,
+        cwd: repo.clone(),
+        log: s.dir.join("inner.jsonl"),
+        sessions: s.dir.clone(),
+        socket: s.socket(),
+    };
+    let mut answer = Value::Null;
+    let mut outer = Own::open(&s, &repo, "outer");
+    outer.tells("start", json!({}));
+    let started = outer.runs(&s, "sleep 60 & echo $!");
+    let child: u32 = started.trim().parse().unwrap();
+    for (pid, within) in [(child, true), (inner.pid(), false)] {
+        answer = Rpc::connect(&s).call(
+            "agent.event",
+            json!({"app": "claude-code", "event": "start", "pid": pid, "cwd": repo}),
+        );
+        assert_eq!(answer["result"]["within"].is_string(), within, "{answer}");
+    }
+    assert!(answer["result"]["terminal"].is_string(), "{answer}");
+
+    // Its window is closed.
+    agent.hook(
+        &s,
+        "event.sh",
+        "SessionEnd",
+        json!({"reason": "prompt_input_exit"}),
+    );
+    let listed: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    assert!(listed.iter().all(|t| t["id"] != id), "{listed:?}");
+}
+
+#[test]
+fn the_plugin_says_what_is_missing_and_never_holds_claude_code_up() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let run = |script: &str, dir: &Path, text: &str| -> String {
+        let mut c = Command::new("/bin/sh");
+        c.arg(plugin(script))
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("ODNU_RUNTIME_DIR", s.dir.join("nowhere"));
+        fed(&mut c, text)
+    };
+    let start = json!({"hook_event_name": "SessionStart"}).to_string();
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "Hi"}).to_string();
+    let empty = s.dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let elsewhere = [
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+    ];
+    if !elsewhere.iter().any(|d| Path::new(d).join("odnu").exists()) {
+        let said = run("start.sh", &empty, &start);
+        assert!(said.contains("Install it: https://odnu.dev"), "{said}");
+        assert_eq!(run("event.sh", &empty, &prompt), "");
+    }
+    // An Odnu that has no such command refuses it with 2, which would block a prompt.
+    let old = s.dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    script(
+        &old.join("odnu"),
+        "#!/bin/sh\necho 'unrecognized' >&2; exit 2\n",
+    );
+    let said = run("start.sh", &old, &start);
+    assert!(said.contains("needs 0.28 or later"), "{said}");
+    assert_eq!(run("event.sh", &old, &prompt), "");
+    // What isn't an event is nothing to say anything about.
+    let odnu = Path::new(BIN).parent().unwrap();
+    assert_eq!(run("event.sh", odnu, "{not json"), "");
+    assert!(!s.dir.join("nowhere").exists());
+}
+
+#[test]
+fn an_agent_reads_undoes_and_notes_turns_through_the_model_context_protocol() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut agent = Own::open(&s, &repo, "talk");
+    agent.asked("add a file", "p1");
+    std::fs::write(repo.join("new.txt"), "one\ntwo\n").unwrap();
+    agent.done("Added.", "p1");
+    let id = s.get("claude")["id"].as_str().unwrap().to_string();
+    s.settled_turn(&id, 1);
+    agent.asked("take it back", "p2");
+    let requests = s.dir.join("requests.jsonl");
+    let mut ask = |name: &str, args: Value| -> (String, bool) {
+        let lines = [
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args}}),
+        ];
+        let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&requests, lines.join("\n")).unwrap();
+        let out = agent.runs(&s, &format!("odnu mcp < '{}'", requests.display()));
+        let answers: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(answers.len(), 2, "{out}");
+        let r = &answers[1]["result"];
+        let text = r["content"][0]["text"].as_str().unwrap().to_string();
+        (text, r["isError"] == true)
+    };
+    // Without a terminal, its own is meant.
+    let (agents, _) = ask("agents", json!({}));
+    let own = format!("{id} claude, you: working");
+    assert!(agents.contains(&own), "{agents}");
+    let (turns, _) = ask("turns", json!({}));
+    assert!(turns.contains("1 file (+2 -0): new.txt"), "{turns}");
+    assert!(turns.contains("asked: add a file"), "{turns}");
+    let (shown, _) = ask("show_turn", json!({}));
+    assert!(
+        shown.contains("add a file") && shown.contains("+two"),
+        "{shown}"
+    );
+    let (one, _) = ask("show_turn", json!({"turn": 1, "path": "new.txt"}));
+    assert!(one.starts_with("diff --git"), "{one}");
+    // It asks in the middle of a turn of its own, as an agent always does: that turn
+    // doesn't hold it up. Another's does.
+    let other = Own::open(&s, &repo, "other");
+    other.asked("look around", "o1");
+    let (refused, failed) = ask("undo_turn", json!({"turn": 1}));
+    assert!(
+        failed && refused.contains("is in a turn in the same folder"),
+        "{refused}"
+    );
+    other.tells("exit", json!({}));
+    let (undone, failed) = ask("undo_turn", json!({"turn": 1}));
+    assert!(
+        !failed && undone.contains("turn 1 is undone; deleted: new.txt"),
+        "{undone}"
+    );
+    assert!(!repo.join("new.txt").exists());
+    ask("redo_turn", json!({"turn": 1}));
+    std::fs::write(repo.join("new.txt"), "mine now\n").unwrap();
+    let (refused, failed) = ask("undo_turn", json!({"turn": 1}));
+    assert!(
+        failed && refused.contains("changed after it: new.txt"),
+        "{refused}"
+    );
+    let note = json!({"terminal": id, "turn": 1, "verdict": "look", "text": "no test"});
+    ask("note_turn", note);
+    let turn = &s.turns(&[&id])[0];
+    assert_eq!(turn["notes"][0]["text"], "no test", "{turn}");
+    assert_eq!(turn["notes"][0]["by"], "claude", "{turn}");
+    // On the command line it goes by `me`.
+    let mine = agent.runs(&s, "odnu turns me --json");
+    assert!(mine.contains("\"new.txt\""), "{mine}");
+    let out = s.cli(&["turns", "me"]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("Odnu has neither"), "{said}");
+}
+
+#[test]
+fn an_agent_in_a_window_of_its_own_is_notified_here_only_when_asked_for() {
+    let asks = |agent: &Own| {
+        agent.asked("clean up", "p1");
+        let what = json!({"kind": "permission", "text": "Bash: rm notes", "turn": "p1"});
+        agent.tells("blocked", what)["terminal"].clone()
+    };
+    // Whoever sits at its window sees it there.
+    let s = Server::start(NOTES);
+    let agent = Own::open(&s, &s.repo("app"), "talk");
+    asks(&agent);
+    s.settled_lines("notes", 0);
+    let s = Server::start(&format!("{NOTES}outside = true\n"));
+    let agent = Own::open(&s, &s.repo("app"), "talk");
+    let id = asks(&agent);
+    assert_eq!(
+        s.settled_lines("notes", 1),
+        [format!(
+            "blocked|permission|{}|claude in app needs your permission|Bash: rm notes",
+            id.as_str().unwrap()
+        )]
+    );
+}
+
+#[test]
+fn the_tui_shows_what_runs_and_drops_an_agent_whose_window_closed() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    s.ok(&["--session", "inner", "server", "start"]);
+    let turn = |agent: &mut Own, text: &str| {
+        agent.socket = s.dir.join("inner.sock");
+        agent.asked(text, text);
+        agent.done("Done.", text);
+    };
+    // One that left its turns comes first in every list of all there is.
+    let mut first = Own::open(&s, &repo, "first");
+    turn(&mut first, "first task");
+    drop(first);
+    let listed = || -> Vec<Value> {
+        let all = s.ok(&["--session", "inner", "ls", "--json"]);
+        serde_json::from_str(&all).unwrap()
+    };
+    let until = |what: &str, n: usize| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let all = listed();
+            (all.len() != n).then(|| format!("{all:?}"))
+        });
+    };
+    until("its leaving", 0);
+    // With only its turns there, the TUI starts a shell, as it does with nothing at all.
+    let pane = tui_on_inner(&s);
+    until("a shell", 1);
+    let screen = s.ok(&["read", &pane]);
+    assert!(!screen.contains("> first task"), "{screen}");
+    s.ok(&["rm", &pane, "--force"]);
+    let shell = listed()[0]["id"].as_str().unwrap().to_string();
+    s.ok(&["--session", "inner", "rm", &shell, "--force"]);
+    let mut second = Own::open(&s, &repo, "second");
+    turn(&mut second, "second task");
+    let shown = |pane: &str, what: &str, not: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let screen = s.ok(&["read", pane]);
+            (!screen.contains(what) || screen.contains(not)).then_some(screen)
+        });
+    };
+    let pane = tui_on_inner(&s);
+    shown(&pane, "> second task", "> first task");
+    // Its own window closes while it shows here: what runs shows instead.
+    s.ok(&[
+        "--session",
+        "inner",
+        "run",
+        "--bg",
+        "--name",
+        "shell",
+        "--",
+        "cat",
+    ]);
+    drop(second);
+    shown(&pane, "shell t", "> second task");
+}
+
+#[test]
+fn the_plugins_files_are_whole_and_its_skill_is_the_repositorys() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let json = |path: &str| -> Value { serde_json::from_str(&read(path)).unwrap() };
+    assert_eq!(
+        read("plugin/skills/odnu/SKILL.md"),
+        read("skills/odnu/SKILL.md"),
+        "copy skills/odnu/SKILL.md over the plugin's"
+    );
+    // Behind this version, nobody who has the plugin would get what changed in it.
+    let number =
+        |version: &str| -> Vec<u32> { version.split('.').map(|n| n.parse().unwrap()).collect() };
+    let version = json("plugin/.claude-plugin/plugin.json")["version"].clone();
+    let version = version.as_str().unwrap();
+    assert!(
+        number(version) >= number(env!("CARGO_PKG_VERSION")),
+        "{version}"
+    );
+    // Each script it runs is there, and the MCP server's can be run by itself.
+    let hooks = json("plugin/hooks/hooks.json")["hooks"].to_string();
+    let runs = format!("{hooks}{}", json("plugin/.mcp.json"));
+    let mut scripts: Vec<&str> = runs
+        .split("${CLAUDE_PLUGIN_ROOT}/")
+        .skip(1)
+        .map(|rest| rest.split(['"', '\\']).next().unwrap())
+        .collect();
+    scripts.sort_unstable();
+    scripts.dedup();
+    assert_eq!(
+        scripts,
+        ["scripts/event.sh", "scripts/mcp.sh", "scripts/start.sh"]
+    );
+    for path in scripts {
+        let mode = std::fs::metadata(root.join("plugin").join(path)).unwrap();
+        assert_ne!(mode.permissions().mode() & 0o100, 0, "{path}");
+    }
+}
+
+#[test]
+fn an_agent_in_one_of_odnus_terminals_is_told_of_an_undo_and_recorded_once() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let cwd = repo.to_str().unwrap();
+    let id = first_field(&s.ok(&["run", "--bg", "--name", "shell", "--cwd", cwd, "--", "sh"]));
+    let pid = s.get(&id)["pid"].as_u64().unwrap();
+    let hook = |pid: u64, terminal: &str| {
+        let event = json!({"app": "claude-code", "name": "claude", "event": "prompt",
+            "pid": pid, "terminal": terminal, "cwd": repo, "text": "Hi", "turn": "p1"});
+        Rpc::connect(&s).call("agent.event", event)["result"].clone()
+    };
+    let listed = || -> usize {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        all.len()
+    };
+    // One that runs there reports there: its hook adds nothing but the news.
+    let answer = hook(pid, &id);
+    assert_eq!(answer["terminal"], *id, "{answer}");
+    assert_eq!(answer["undone"], json!([]), "{answer}");
+    assert_eq!((listed(), s.turns(&[&id]).len()), (1, 0));
+    // A prompt its hook answers opened a turn there, and is none.
+    let says = |state: &str| {
+        let osc = format!("printf '\\033]7501;state={state}:app=claude-code\\033\\134'");
+        s.ok(&["send", &id, &osc]);
+        s.eventually(state, Duration::from_secs(5), || {
+            let t = s.get(&id);
+            (t["summary"] != state).then(|| t.to_string())
+        });
+    };
+    says("working");
+    assert_eq!(s.turns(&[&id]).len(), 1);
+    let answered = json!({"app": "claude-code", "event": "answered", "pid": pid, "terminal": id});
+    Rpc::connect(&s).call("agent.event", answered);
+    assert_eq!(s.turns(&[&id]).len(), 0);
+    says("idle");
+    assert_eq!(s.turns(&[&id]).len(), 0);
+    // An editor opened from it hands the terminal's name on, and isn't in it. Nor is one
+    // whose terminal is long gone.
+    let mut kept = Vec::new();
+    for (talk, terminal, n) in [("editor", id.as_str(), 2), ("stale", "t99", 3)] {
+        let mut agent = Own::open(&s, &repo, talk);
+        let answer = hook(agent.pid().into(), terminal);
+        assert_eq!(answer["recorded"], true, "{talk}: {answer}");
+        assert_eq!(listed(), n, "{talk}");
+        let me = agent.runs(&s, &format!("ODNU_TERMINAL_ID={terminal} odnu get me"));
+        let me: Value = serde_json::from_str(&me).unwrap();
+        assert_eq!(me["id"], answer["terminal"], "{talk}: {me}");
+        kept.push(agent);
+    }
+    // An agent that another runs in a terminal here works in that one's turn.
+    let claude = s.dir.join("claude");
+    std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+    let outer = s.ok(&[
+        "run",
+        "--bg",
+        "--name",
+        "outer",
+        "--",
+        claude.to_str().unwrap(),
+    ]);
+    let outer = first_field(&outer);
+    let started = s.dir.join("started");
+    let command = format!(
+        "sleep 60 & echo $! > '{}.new' && mv '{0}.new' '{0}'",
+        started.display()
+    );
+    s.ok(&["send", &outer, &command]);
+    s.eventually("its own agent", Duration::from_secs(5), || {
+        (!started.exists()).then(String::new)
+    });
+    let inner = std::fs::read_to_string(started).unwrap();
+    let answer = hook(inner.trim().parse().unwrap(), &outer);
+    assert_eq!(answer["within"], *outer, "{answer}");
 }

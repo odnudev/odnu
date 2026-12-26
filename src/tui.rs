@@ -1978,10 +1978,15 @@ impl Ui {
         if self.exit_with_program {
             return Ok(Flow::Quit(0));
         }
-        if let Some(first) = self.terms.first().map(|t| t.id.clone()) {
+        if let Some(first) = self.first().map(|t| t.id.clone()) {
             self.select(first).await?;
         }
         Ok(Flow::Continue)
+    }
+
+    /// The first terminal there is to show: an earlier run's only holds turns.
+    fn first(&self) -> Option<&TerminalInfo> {
+        self.terms.iter().find(|t| !t.restored)
     }
 
     async fn send_input(&mut self, bytes: &mut Vec<u8>) {
@@ -4280,7 +4285,7 @@ impl Ui {
             .into_iter()
             .flatten()
             .find(|id| self.has(id))
-            .or_else(|| self.terms.first().map(|t| t.id.clone()));
+            .or_else(|| self.first().map(|t| t.id.clone()));
         self.selected = None;
         if let Some(id) = pick {
             let _ = self.select(id).await;
@@ -4419,7 +4424,7 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         });
         let first = clicked.or(opts.focus.clone()).or_else(|| {
             let asks = ui.terms.iter().find(|t| t.attention.is_some());
-            asks.or(ui.terms.first()).map(|t| t.id.clone())
+            asks.or(ui.first()).map(|t| t.id.clone())
         });
         if !ui.restore_layout().await {
             match first {

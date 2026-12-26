@@ -45,6 +45,7 @@ pub const FEATURES: &[&str] = &[
     "ui.show",
     "phone",
     "resize.lend",
+    "agent.event",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -164,6 +165,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("wrap.resize", "odnu wrap: the outer terminal's new size."),
     ("wrap.exit", "odnu wrap: the wrapped program exited."),
+    (
+        "agent.event",
+        "An agent in a window of its own says what happens in it (start, prompt, blocked, working, done, idle, error, exit): its turns are recorded as any other agent's.",
+    ),
     (
         "status.report",
         "Report a status record from outside the terminal, under a source name.",
@@ -436,9 +441,14 @@ pub struct TerminalInfo {
     /// which feeds this one. Odnu records it but doesn't own the process.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
-    /// Brought back from a repository's saved ledger after the server restarted: it
-    /// holds that run's turns, and runs nothing. `terminal.list` leaves it out unless
-    /// asked for `all`.
+    /// An agent in a window of its own (a terminal, an editor, an app), which says what
+    /// happens in it through its hooks (`agent.event`). What shows here is what it said:
+    /// its screen and keyboard are elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+    /// An earlier run's turns: brought back from a repository's saved ledger after the
+    /// server restarted, or left by an agent in a window of its own that ended. It runs
+    /// nothing. `terminal.list` leaves it out unless asked for `all`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
     /// Its turns are inferred from typing and quiet, because its program reports no

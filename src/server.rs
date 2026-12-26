@@ -39,6 +39,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 
+mod outside;
+use outside::Outside;
+
 /// Output older than this makes a terminal `quiet` (the inferred fallback).
 const QUIET_AFTER_MS: u64 = 1500;
 /// A turn held open after an answered prompt (`blocked`, then `clear`) closes if the agent
@@ -323,6 +326,9 @@ pub enum Job {
         turn: u32,
         action: String,
         force: bool,
+        /// The terminal it is asked from: an agent in the middle of a turn waits for
+        /// this, and writes nothing meanwhile.
+        from: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Reply>,
     },
     /// Attach a note to a turn, saved before the answer.
@@ -349,6 +355,7 @@ pub enum Job {
         turn: u32,
         force: bool,
         dry: bool,
+        from: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Reply>,
     },
     /// Answered once every job sent before it is done, saves included.
@@ -501,15 +508,7 @@ fn own_output(t: &mut Term, now: u64) -> bool {
     {
         return false;
     }
-    tr.ended_ms = None;
-    tr.end_state = None;
-    tr.end_msg = None;
-    tr.review = Review::Open;
-    tr.head = None;
-    tr.files.clear();
-    tr.overlaps.clear();
-    tr.snapped_ms = None;
-    t.open_turn = Some(i);
+    t.take_up(i);
     // Keys pressed since it ended answered the agent; they aren't the next prompt.
     t.pending_input.clear();
     true
@@ -785,6 +784,10 @@ struct Term {
     /// The program runs in another terminal through `odnu wrap`; its connection
     /// feeds this one, and input goes back to it. No restarts, no resizing from here.
     wrapped: bool,
+    /// Its agent is in a window of its own, and says through its hooks what happens in it.
+    outside: Option<Outside>,
+    /// Its turns its agent knows to be undone, by when they started.
+    told: BTreeSet<u64>,
     /// Its wrapper heard this server is stopping and sends nothing more to it: all it
     /// sent before is in this terminal's screen and turns.
     paused: bool,
@@ -894,6 +897,8 @@ impl Term {
             last_head: None,
             pending_input: String::new(),
             wrapped: false,
+            outside: None,
+            told: BTreeSet::new(),
             paused: false,
             restored: false,
             session: None,
@@ -948,8 +953,11 @@ impl Term {
 
     /// The folder its turns are taken in: the one the program in front works in, as its
     /// project follows (an agent started in a shell after a `cd`, say), or else the one
-    /// it started in.
+    /// it started in. An agent in a window of its own says which.
     fn work_dir(&self) -> PathBuf {
+        if let Some(o) = &self.outside {
+            return o.cwd.clone();
+        }
         self.front()
             .and_then(dir_at)
             .unwrap_or_else(|| self.spec.cwd.clone())
@@ -964,6 +972,22 @@ impl Term {
             "infer_turns": self.infer_turns, "session": self.session,
             "created_ms": self.created_ms, "named": self.named,
         })
+    }
+
+    /// Its agent went on with a turn that had ended: the turn is open again, and its next
+    /// end is the one that counts.
+    fn take_up(&mut self, i: usize) {
+        let tr = &mut self.turns[i];
+        tr.ended_ms = None;
+        tr.end_state = None;
+        tr.end_msg = None;
+        tr.review = Review::Open;
+        tr.auto_kept = false;
+        tr.head = None;
+        tr.files.clear();
+        tr.overlaps.clear();
+        tr.snapped_ms = None;
+        self.open_turn = Some(i);
     }
 
     /// Its turns are inferred now: asked for, recorded, and nothing reported.
@@ -1198,6 +1222,7 @@ impl Term {
             turn_open: self.open_turn.is_some(),
             notice: self.notice.clone(),
             wrapped: self.wrapped,
+            outside: self.outside.is_some(),
             restored: self.restored,
             infer_turns: self.infers(),
             reviewer: self.reviewer,
@@ -1607,7 +1632,9 @@ impl Core {
             .check(&self.config.notify, moment, now_ms());
         let Some(note) = note else { return };
         self.phone.needs_you(&note);
-        if let Some(notifier) = &self.notifier {
+        if let Some(notifier) = &self.notifier
+            && self.config.notify.tells_here(t.outside.is_some())
+        {
             notifier.send(note);
         }
     }
@@ -2242,7 +2269,9 @@ async fn end_sessions(leaders: Vec<u32>) {
 
 fn kill_term(core: &mut Core, id: u64) {
     let now = now_ms();
-    let Some(t) = core.terms.get_mut(&id) else {
+    // An agent in a window of its own isn't Odnu's to end: its process session is that
+    // window's, with everything else in it.
+    let Some(t) = core.terms.get_mut(&id).filter(|t| t.outside.is_none()) else {
         return;
     };
     t.stop_requested = true;
@@ -2576,6 +2605,7 @@ async fn dispatch(
         "termaxa.answer" => termaxa_answer(shared, p).await,
         "termaxa.argv" => termaxa_argv(shared, p).await,
         "wrap.open" => wrap_open(shared, conn, p).await,
+        "agent.event" => outside::agent_event(shared, p).await,
         "wrap.started" | "wrap.output" | "wrap.typed" | "wrap.resize" | "wrap.exit"
         | "wrap.pause" => {
             wrap_feed(shared, conn, &req.method, p)
@@ -2623,7 +2653,7 @@ async fn dispatch(
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
             let t = &core.terms[&id];
-            let tx = t.input.clone().ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))?;
+            let tx = input_of(t)?;
             let app_cursor = t.emu.screen().application_cursor();
             let mut bytes = Vec::new();
             for k in &q.keys {
@@ -2765,6 +2795,9 @@ async fn dispatch(
         "terminal.kill" => params::<IdParams>(p).and_then(|q| {
             let mut core = lock(shared);
             let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
+            if core.terms[&id].outside.is_some() {
+                return Err(outside::elsewhere(&core.terms[&id], "end it"));
+            }
             kill_term(&mut core, id);
             Ok(json!(core.terms[&id].info()))
         }),
@@ -2777,6 +2810,9 @@ async fn dispatch(
             }
             if t.wrapped {
                 return Err((code::PARAMS, format!("{} runs in another terminal through odnu wrap; restart it there", t.label())));
+            }
+            if t.outside.is_some() {
+                return Err(outside::elsewhere(t, "start it again"));
             }
             match t.life {
                 Life::Running { .. } => {
@@ -2948,9 +2984,11 @@ async fn dispatch(
                 (Some(k), false) => {
                     let id = core.find(k).ok_or_else(|| not_found(k))?;
                     let t = &core.terms[&id];
-                    if t.restored || !t.ledger_on || t.project.is_none() {
+                    if t.restored || t.outside.is_some() || !t.ledger_on || t.project.is_none() {
                         let why = if t.restored {
                             "holds an earlier run's turns and runs nothing"
+                        } else if t.outside.is_some() {
+                            "is in a window of its own, where Odnu can't type tasks to it"
                         } else if !t.ledger_on {
                             "runs without the turn ledger, which tells when it is done"
                         } else {
@@ -2974,14 +3012,14 @@ async fn dispatch(
                 Ok(q) => q,
                 Err(e) => return Some(Err(e)),
             };
-            let (note, from) = if req.method == "turns.note" {
-                let core = lock(shared);
-                match new_note(&core, &q) {
-                    Ok(n) => (Some(n), q.from.as_deref().and_then(|f| core.find(f))),
+            let from = q.from.as_deref().and_then(|f| lock(shared).find(f));
+            let note = if req.method == "turns.note" {
+                match new_note(&lock(shared), &q) {
+                    Ok(n) => Some(n),
                     Err(e) => return Some(Err(e)),
                 }
             } else {
-                (None, None)
+                None
             };
             let target = find_turn(&lock(shared), &q);
             let (term, turn) = match target {
@@ -2994,7 +3032,7 @@ async fn dispatch(
             } else if req.method == "turns.diff" {
                 Job::Diff { term, turn, path: q.path.clone(), reply: tx }
             } else {
-                Job::Review { term, turn, action: q.action.clone().unwrap_or_default(), force: q.force, reply: tx }
+                Job::Review { term, turn, action: q.action.clone().unwrap_or_default(), force: q.force, from, reply: tx }
             };
             if lock(shared).jobs.send(job).is_err() {
                 return Some(Err((code::STOPPING, "the ledger is not running".into())));
@@ -3014,7 +3052,8 @@ async fn dispatch(
                     Ok(x) => x,
                     Err(e) => return Some(Err(e)),
                 };
-                Job::Rewind { term, turn, force: q.force, dry: q.dry, reply: tx }
+                let from = q.from.as_deref().and_then(|f| lock(shared).find(f));
+                Job::Rewind { term, turn, force: q.force, dry: q.dry, from, reply: tx }
             };
             if lock(shared).jobs.send(job).is_err() {
                 return Some(Err((code::STOPPING, "the ledger is not running".into())));
@@ -4112,16 +4151,23 @@ fn wrap_feed(shared: &Shared, conn: &mut Conn, method: &str, p: Value) -> Reply 
     Ok(json!({"ok": true}))
 }
 
+/// Where what is typed into a terminal goes, if anything takes it.
+fn input_of(t: &Term) -> std::result::Result<std::sync::mpsc::Sender<Vec<u8>>, (i64, String)> {
+    if t.outside.is_some() {
+        return Err(outside::elsewhere(t, "type to it"));
+    }
+    t.input
+        .clone()
+        .ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))
+}
+
 async fn send(shared: &Shared, p: Value) -> Reply {
     let q: SendParams = params(p)?;
     let (tx, payload, turn) = {
         let mut core = lock(shared);
         let id = core.find(&q.id).ok_or_else(|| not_found(&q.id))?;
         let t = &core.terms[&id];
-        let tx = t
-            .input
-            .clone()
-            .ok_or((code::NOT_RUNNING, format!("{} is not running", t.label())))?;
+        let tx = input_of(t)?;
         let mut payload = Vec::new();
         if let Some(text) = &q.text {
             let bracket = match q.paste.as_deref() {
@@ -5622,9 +5668,10 @@ fn ledger_worker(
                 turn,
                 action,
                 force,
+                from,
                 reply,
             } => {
-                let result = review_turn(&shared, &scratch, term, turn, &action, force);
+                let result = review_turn(&shared, &scratch, term, turn, &action, force, from);
                 let root = after_review(&shared, term, turn, &action, &result);
                 // Saved before the answer, so a reviewed turn stays reviewed.
                 if let Some(repo) = root.and_then(|r| resolve(&r)) {
@@ -5648,6 +5695,7 @@ fn ledger_worker(
                 turn,
                 force,
                 dry,
+                from,
                 reply,
             } => {
                 let plan = rewind_plan(&lock(&shared), term, turn);
@@ -5671,7 +5719,7 @@ fn ledger_worker(
                 let mut backup = Value::Null;
                 let mut stopped = Value::Null;
                 for &(t, n) in &plan {
-                    let result = review_turn(&shared, &scratch, t, n, "undo", force);
+                    let result = review_turn(&shared, &scratch, t, n, "undo", force, from);
                     after_review(&shared, t, n, "undo", &result);
                     match result {
                         Ok(v) if v["applied"] == true => {
@@ -7176,6 +7224,7 @@ fn review_turn(
     turn: u32,
     action: &str,
     force: bool,
+    from: Option<u64>,
 ) -> Reply {
     let (root, base, head, files, review, name) = turn_snapshots(&lock(shared), term, turn)?;
     let info = |core: &Core| {
@@ -7220,11 +7269,13 @@ fn review_turn(
                     format!("can't {action} a turn that is {}", review.as_str()),
                 ));
             }
-            // Don't edit files under an agent that is working in the same checkout.
+            // Don't edit files under an agent that is working in the same checkout, unless
+            // it is the one that asks.
             let busy: Vec<String> = {
                 let core = lock(shared);
                 core.terms
                     .values()
+                    .filter(|t| from != Some(t.id))
                     .filter(|t| {
                         t.open_turn
                             .is_some_and(|i| t.turns[i].repo.as_deref().is_none_or(|r| r == root))
@@ -7321,6 +7372,10 @@ struct Placed {
     /// Its name was chosen; absent in layouts from before names followed programs.
     #[serde(skip_serializing_if = "Option::is_none")]
     named: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside: Option<Outside>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    told: BTreeSet<u64>,
 }
 
 /// What a terminal takes to the next server besides its program: its screen, status
@@ -7429,14 +7484,16 @@ impl Core {
     /// Write every terminal down (not the ledger's earlier runs), for the next server.
     fn save_layout(&self) {
         let saved_env = self.config.restore_env.as_deref() == Some("saved");
-        // A wrapped agent only while it runs (or is expected back): one that ended
-        // can't be started from here, and its turns come back with the ledger.
+        // A wrapped agent only while it runs (or is expected back), and one in a window
+        // of its own only while it runs: one that ended can't be started from here, and
+        // its turns come back with the ledger.
         let terms: Vec<Placed> = self
             .terms
             .values()
             .filter(|t| {
                 !t.restored
                     && (!t.wrapped || matches!(t.life, Life::Running { .. } | Life::Waiting { .. }))
+                    && (t.outside.is_none() || matches!(t.life, Life::Running { .. }))
             })
             .map(|t| {
                 let (rows, cols) = t.emu.size();
@@ -7460,6 +7517,8 @@ impl Core {
                     reviewer: t.reviewer,
                     worktree: t.worktree.clone(),
                     named: Some(t.named),
+                    outside: t.outside.clone(),
+                    told: t.told.clone(),
                 }
             })
             .collect();
@@ -7508,7 +7567,9 @@ async fn let_go(shared: &Shared) -> usize {
     let dir = core.held_dir.clone();
     let mut n = 0;
     for t in core.terms.values_mut() {
-        if (t.holder.is_none() && !t.wrapped) || !matches!(t.life, Life::Running { .. }) {
+        if (t.holder.is_none() && !t.wrapped && t.outside.is_none())
+            || !matches!(t.life, Life::Running { .. })
+        {
             continue;
         }
         // Whoever had its size on loan asks the next server for it again.
@@ -7549,6 +7610,14 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         if p.id == 0 || p.argv.is_empty() || core.terms.contains_key(&p.id) {
             continue;
         }
+        // One in a window of its own that ended meanwhile: its turns come back with the
+        // ledger, as an earlier run's.
+        let outside = p.outside.as_ref().map(Outside::still_runs);
+        if outside == Some(None) {
+            let _ = Kept::take(&core.held_dir, p.id);
+            core.next_id = core.next_id.max(p.id + 1);
+            continue;
+        }
         let env = p.env.clone().unwrap_or_else(|| core.login_env.clone());
         let mut t = Term::new(
             p.id,
@@ -7581,7 +7650,14 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         if let Some(h) = &p.holder {
             listed.insert(h.clone());
         }
-        if p.wrapped {
+        t.outside = p.outside.clone();
+        t.told = p.told.clone();
+        if let Some(Some(pid)) = outside {
+            t.life = Life::Running { pid };
+            if let Some(k) = Kept::take(&core.held_dir, p.id) {
+                k.apply(&mut t);
+            }
+        } else if p.wrapped {
             t.life = Life::Waiting { since_ms: now };
             if let Some(k) = Kept::take(&core.held_dir, p.id) {
                 k.apply(&mut t);
@@ -8063,6 +8139,10 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             for id in gone {
                 core.hang_up(id);
             }
+            // Agents in windows of their own, by their processes and their files.
+            if !core.stopping {
+                outside::look(&mut core, &ticker, now);
+            }
             // What runs in each terminal: its name, if no one named it, and its project.
             if now.saturating_sub(core.looked_ms) >= LOOK_EVERY_MS {
                 core.looked_ms = now;
@@ -8155,6 +8235,7 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
             core.stopping = true;
             core.terms
                 .values_mut()
+                .filter(|t| t.outside.is_none())
                 .filter_map(|t| {
                     t.stop_requested = true;
                     t.pid()

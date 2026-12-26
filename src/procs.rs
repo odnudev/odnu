@@ -8,6 +8,7 @@ use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 pub struct Info {
     pub zombie: bool,
+    pub parent: u32,
     /// When it started, in milliseconds since the epoch.
     pub start_ms: u64,
 }
@@ -31,6 +32,7 @@ pub fn info(pid: u32) -> Option<Info> {
     }
     Some(Info {
         zombie: bsd.pbi_status == libc::SZOMB,
+        parent: bsd.pbi_ppid,
         start_ms: bsd.pbi_start_tvsec * 1000 + bsd.pbi_start_tvusec / 1000,
     })
 }

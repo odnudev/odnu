@@ -53,6 +53,29 @@ publishes. What they check:
     turn's prompt.
   - The wrapper goes by the agent's name, so herdr can see the agent. Its command
     line stays Odnu's.
+- **Agents in windows of their own:**
+  - A process tells of itself through the API, and has a terminal with its status, what
+    it asks and its turns. The answer to its prompt comes with the start's snapshot
+    taken, and says which of its turns were undone or brought back, once.
+  - Nothing is typed into it, ended or started again from Odnu, and neither forgetting
+    it nor `odnu server stop --kill` ends it.
+  - What hooks leave out is read from the files Claude Code keeps: a question, its
+    answer, an interrupt, and a turn that goes on after its end was announced. So it is
+    where there is only a session log.
+  - It outlives the server with its turn open. Once its process is gone it leaves every
+    list and its turns stay; the same conversation in another process goes on in the same
+    terminal, and one that ended while no server ran comes back as an earlier run.
+  - The Claude Code plugin's own scripts start the server, record a turn, answer
+    `/odnu:undo` and `/odnu:turns`, and tell of the undo with the next prompt. With no
+    Odnu, or one from before 0.28, they say so when a session starts, and never stop a
+    prompt. An agent another one started is part of its turn.
+  - On the phone's page and in the TUI it is read, not typed to; notifications on the
+    desktop come only when the config asks for them.
+- **The MCP server (`odnu mcp`):** run by an agent in a window of its own, it lists its
+  turns and the agents, shows a turn or one file of it, undoes it, brings it back, refuses
+  to undo what changed since, and leaves a note under the agent's name. Unit tests cover
+  the protocol with its handshake and without, what a reviewer is offered, and answers too
+  long to give whole.
 - **Desktop notifications (OSC 777):** Termaxa's exact bytes, both terminators, split
   reads, `;` inside the body, the field limit, text that tries to reorder or control
   the screen, and hidden characters, marked. A notice is attention until acked, a permission prompt
@@ -144,6 +167,13 @@ publishes. What they check:
   in the middle of a turn left it running and `working`, and the turn ended on the
   new server as one turn, with the file written before the restart and the one after,
   and both calls.
+- **The Claude Code plugin with real Claude Code 2.1.358**, against a stand-in model
+  (Dec 26, 2026): prompts, a permission given, a question left with Esc, an interrupt, a
+  message sent while it worked, a background command whose end started a turn, `/clear`, a
+  killed process, and its conversation taken up again with `claude --resume -p` each did
+  what they should. `/odnu:undo` brought back a file a shell command had removed, with no
+  call to the model, and the next prompt carried word of it. Claude Code used the MCP
+  server's tools. With no Odnu, and with 0.27.0, prompts went through as without the plugin.
 - **Five more agents, against a stand-in model** (December 2026): Crush 1.0.0, Qwen
   Code 0.30.0, pi 1.10.0, OpenCode 2.5.1 and goose 1.63.0 each reported its status in
   an Odnu terminal. Each of two turns was recorded with the file it wrote, and undoing

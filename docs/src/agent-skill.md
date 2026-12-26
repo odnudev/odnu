@@ -12,6 +12,8 @@ Install it for every agent on this machine:
 npx skills add odnudev/odnu --skill odnu -g
 ```
 
+Claude Code gets it with [Odnu's plugin](claude-code.md).
+
 Without `-g`, it goes into the project you run it in, for everyone who works on it.
 [skills.sh](https://skills.sh) has more on `npx skills`.
 

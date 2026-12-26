@@ -34,6 +34,9 @@ pub struct Config {
     /// The terminals of the other machines in the config too, followed from here: on
     /// unless `false`.
     pub machines: Option<bool>,
+    /// Agents in windows of their own too: off unless `true`, as each tells whoever sits
+    /// at its window itself. A paired phone hears of them either way.
+    pub outside: Option<bool>,
     /// A paired phone hears of it once nobody has typed at the computer for this many
     /// seconds ([`PHONE_AFTER_S`] when unset).
     pub phone_after: Option<u64>,
@@ -49,6 +52,11 @@ pub const REASONS: &[&str] = &[
 const DEFAULT_REASONS: &[&str] = &["blocked", "error", "exited", "notice", "overlap", "done"];
 
 impl Config {
+    /// Whether what a terminal needs is told at the computer.
+    pub fn tells_here(&self, outside: bool) -> bool {
+        !outside || self.outside == Some(true)
+    }
+
     pub fn wants(&self, reason: &str) -> bool {
         match &self.reasons {
             Some(r) => r.iter().any(|x| x == reason),
@@ -327,6 +335,7 @@ async fn follow_one(m: Machine, follow: far::Follow, cfg: Config, notifier: Noti
                         rules.forget(&ev.terminal.id);
                     } else if let Some(note) =
                         rules.check(&cfg, far_moment(&ev.terminal, &m.name), now_ms())
+                        && cfg.tells_here(ev.terminal.outside)
                     {
                         notifier.send(note);
                     }
@@ -1363,6 +1372,7 @@ mod tests {
             ],
             reasons: None,
             machines: None,
+            outside: None,
             phone_after: None,
         };
         let env: Vec<(String, String)> = std::env::vars().collect();
@@ -1419,6 +1429,7 @@ mod tests {
             ],
             reasons: None,
             machines: None,
+            outside: None,
             phone_after: None,
         };
         let env: Vec<(String, String)> = std::env::vars().collect();

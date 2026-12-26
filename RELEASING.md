@@ -31,6 +31,8 @@ anyone's machine.
    `v0.14.0: a second opinion on every turn`:
    - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
      both committed;
+   - the same `version` in `plugin/.claude-plugin/plugin.json`, or nobody who has the
+     Claude Code plugin gets what changed in it (a test refuses one that is behind);
    - the line counts in `docs/src/design.md` recounted (below), and the test counts
      in `docs/src/testing.md` set to the totals `cargo test` prints.
 

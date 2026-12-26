@@ -1,0 +1,16 @@
+{
+  "name": "odnu",
+  "owner": {
+    "name": "Odnu",
+    "url": "https://github.com/odnudev"
+  },
+  "description": "Odnu's plugin for Claude Code",
+  "plugins": [
+    {
+      "name": "odnu",
+      "source": "./plugin",
+      "description": "Undo one Claude Code turn and keep the rest: every turn recorded as a diff, wherever Claude Code runs.",
+      "category": "productivity"
+    }
+  ]
+}

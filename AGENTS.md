@@ -56,7 +56,7 @@ cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
 cargo package --locked --target-dir target/crate
-shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh
+shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh
 ```
 
 When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
@@ -133,6 +133,9 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
 | `src/sandbox.rs` | Agents in Docker Sandboxes: what `sbx` is asked for, the folders a sandbox shares, and Termaxa in there |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
+| `src/server/outside.rs` | Agents in windows of their own: a terminal for each from what its hooks say (`agent.event`), followed by its process and its own files |
+| `src/hook.rs` | `odnu hook claude-code`: Claude Code's events in Odnu's words, the plugin's commands, and what Claude is told of an undo |
+| `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
 | `src/proto.rs` | Wire types and compatibility rules |
@@ -164,6 +167,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
 | `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
+| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server, with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it |
 
 ## Security
 

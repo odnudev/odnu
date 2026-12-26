@@ -2,7 +2,9 @@
 //! the session's socket, starting a detached server if none answers, or speaks
 //! over any command's stdio (`--via "ssh box odnu connect"`).
 
+use crate::agentlog;
 use crate::paths;
+use crate::proto::TerminalInfo;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -294,8 +296,34 @@ pub fn refuse_other_user(stream: &UnixStream, socket: &std::path::Path) -> Resul
     Ok(())
 }
 
+/// The terminal this process works for: the one it runs in, or that of the agent, in a
+/// window of its own, that started it. What started it says so better than its
+/// environment, which an editor or a tmux opened from a terminal hands on.
+pub async fn own_terminal(client: &Client) -> Option<TerminalInfo> {
+    let listed = client.call("terminal.list", json!({})).await.ok()?;
+    let all: Vec<TerminalInfo> = serde_json::from_value(listed).ok()?;
+    let mut above = Some(std::os::unix::process::parent_id());
+    for _ in 0..64 {
+        let Some(pid) = above.filter(|p| *p > 1) else {
+            break;
+        };
+        if let Some(own) = all.iter().find(|t| t.pid == Some(pid)) {
+            return Some(own.clone());
+        }
+        above = agentlog::parent(pid);
+    }
+    let named = std::env::var("ODNU_TERMINAL_ID").ok()?;
+    all.into_iter().find(|t| t.id == named)
+}
+
 /// Start `odnu server run` detached from this terminal, logging to the session log.
 pub fn start_server(session: &str) -> Result<()> {
+    start_server_in(session, None)
+}
+
+/// The same, in the environment given instead of this process's own, but for where
+/// Odnu keeps its files.
+pub fn start_server_in(session: &str, env: Option<HashMap<String, String>>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let dir = paths::runtime_dir();
     paths::ensure_private_dir(&dir)?;
@@ -307,6 +335,11 @@ pub fn start_server(session: &str) -> Result<()> {
     // starts the upgraded server.
     let exe = crate::hold::exe();
     let mut cmd = std::process::Command::new(exe);
+    if let Some(env) = env {
+        let ours = ["ODNU_RUNTIME_DIR", "ODNU_STATE_DIR", "ODNU_CONFIG"];
+        let ours = ours.iter().filter_map(|k| Some((k, std::env::var_os(k)?)));
+        cmd.env_clear().envs(env).envs(ours);
+    }
     cmd.args(["server", "run", "--session", session])
         .env("ODNU_SERVER_SOCKET", paths::socket_path(session))
         .stdin(std::process::Stdio::null())

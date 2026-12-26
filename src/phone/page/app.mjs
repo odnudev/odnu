@@ -1009,15 +1009,18 @@ function terminal(id) {
     if (asked && asks.textContent !== words(t)) asks.textContent = words(t);
     keys.toggleAttribute("data-asked", asked);
     turnsLink.hidden = !t.brief;
-    for (const part of [keys, say]) part.hidden = ended();
-    rest.hidden = !ended();
+    // An agent in a window of its own is read here, and typed to there.
+    const elsewhere = ended() || !!t.outside;
+    for (const part of [keys, say]) part.hidden = elsewhere;
+    rest.hidden = !elsewhere;
     if (ended() && cursor[0] >= 0) {
       // A program that ended has no cursor.
       draw(lines.childNodes[cursor[0]], shown[cursor[0]], cols);
       cursor = [-1, -1];
     }
-    rest.firstChild.textContent = { restarting: "It starts again by itself.", waiting: "It waits for its window on the computer." }[t.life] ?? "It isn't running.";
-    again.hidden = t.wrapped || t.life === "restarting";
+    const why = { running: "It runs in a window of its own on the computer: type to it there.", restarting: "It starts again by itself.", waiting: "It waits for its window on the computer." };
+    rest.firstChild.textContent = why[t.life] ?? "It isn't running.";
+    again.hidden = t.wrapped || t.outside || t.life === "restarting";
     text.placeholder = t.board.agent ? `Message ${t.name}` : "Type a command";
   };
 

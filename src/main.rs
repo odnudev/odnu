@@ -24,8 +24,10 @@ mod client;
 mod far;
 mod flags;
 mod hold;
+mod hook;
 mod ledger;
 mod machines;
+mod mcp;
 mod notify;
 mod paths;
 mod phone;
@@ -433,6 +435,16 @@ pub enum Cmd {
     },
     /// Bridge stdin/stdout to the local server (for `ssh host odnu connect`).
     Connect,
+    /// What an agent's own hooks run, so that its turns are recorded in whatever window
+    /// it is in. The Claude Code plugin sets this up (AGENT: claude-code).
+    Hook { agent: String },
+    /// Odnu's turns as tools, for an agent that speaks the Model Context Protocol (MCP),
+    /// on standard input and output.
+    Mcp {
+        /// Only what a reviewer needs: reading a turn, and noting what it found.
+        #[arg(long)]
+        review: bool,
+    },
     #[command(name = "__print-env", hide = true)]
     PrintEnv,
     /// Keep one terminal's program alive while servers come and go (started by the

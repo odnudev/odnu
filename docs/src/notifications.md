@@ -25,6 +25,8 @@ machine when it isn't this one. Its text is what the program said.
 #                     # ODNU_REASON, ODNU_KIND, ODNU_ID, ODNU_NAME, ODNU_LINK
 #                     # and, for a terminal on another machine, ODNU_MACHINE set
 # machines = false    # not for the other machines' terminals
+# outside = true      # for Claude Code in a window of its own too, which tells you
+#                     # there itself
 # phone_after = 120   # a phone hears of it once nobody has typed here for this many
 #                     # seconds (0: at once)
 ```
