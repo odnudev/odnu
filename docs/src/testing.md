@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 285 unit tests and 145 end-to-end tests against a real server process.
+`cargo test` runs 306 unit tests and 159 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -174,6 +174,8 @@ publishes. What they check:
   what they should. `/odnu:undo` brought back a file a shell command had removed, with no
   call to the model, and the next prompt carried word of it. Claude Code used the MCP
   server's tools. With no Odnu, and with 0.27.0, prompts went through as without the plugin.
+  The same day, on WSL and with a real model, it recorded a turn that made a file and undid
+  it, and Claude, asked, said what had been undone.
 - **Five more agents, against a stand-in model** (December 2026): Crush 1.0.0, Qwen
   Code 0.30.0, pi 1.10.0, OpenCode 2.5.1 and goose 1.63.0 each reported its status in
   an Odnu terminal. Each of two turns was recorded with the file it wrote, and undoing

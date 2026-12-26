@@ -54,6 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **स्थिति ख़ुद एजेंट बताते हैं।** Claude Code और Codex इसे OSC 7501 से बताते हैं, और जो नहीं बताता उसकी स्थिति का Odnu अनुमान लगाता है। आपको दिखता है कि किसे आपकी ज़रूरत है।
 - **फ़ोन पर भी।** `odnu phone` आपके अपने निजी नेटवर्क से फ़ोन पर दिखाता है कि किसे आपकी ज़रूरत है, हर टर्मिनल, और हर टर्न को रखने या वापस लेने के बटन। आप दूर हों और किसी एजेंट को आपकी ज़रूरत पड़े, तो फ़ोन बता देता है। [कैसे](https://odnu.dev/docs/phone.html)।
 - **tmux या Herdr इस्तेमाल करते हैं? करते रहिए।** किसी भी पेन में `odnu wrap -- claude` उस एजेंट के टर्न दर्ज करता है और स्क्रीन वैसी ही रहती है। [कैसे](https://odnu.dev/docs/wrap.html)।
+- **Claude Code किसी भी विंडो में, एक प्लगइन के साथ।** आप Claude Code जहाँ भी चलाएँ, उसके टर्न दर्ज होते हैं, और `/odnu:undo` बातचीत छोड़े बिना एक टर्न वापस लेता है: `/plugin install odnu --marketplace odnudev/odnu`। [कैसे](https://odnu.dev/docs/claude-code.html)।
 - **चाहें तो सैंडबॉक्स में।** `odnu run --sandbox -- claude` एजेंट को [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) में चलाता है और उसके टर्न भी दर्ज करता है।
 - **आपकी रिपॉज़िटरी जैसी की तैसी।** स्नैपशॉट Odnu के अपने एक ref के नीचे git tree हैं: ब्रांच, index, HEAD और `git status` नहीं बदलते।
 

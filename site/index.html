@@ -562,7 +562,7 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
   </div>
   <div>
     <h3>Bring your own terminal</h3>
-    <p>Already living in tmux or herdr? <code>odnu wrap</code> records an agent in any terminal pane, with the same status, attention and review queue. Its screen is untouched, and with no server to reach, the agent runs anyway.</p>
+    <p>Already living in tmux or herdr? <code>odnu wrap</code> records an agent in any terminal pane, with the same status, attention and review queue. Its screen is untouched, and with no server to reach, the agent runs anyway. For Claude Code there's also a <a href="/docs/claude-code.html">plugin</a>: nothing to start it through, and <code>/odnu:undo</code> in the conversation.</p>
     <pre><span class="p">$</span> odnu wrap -- claude</pre>
   </div>
 </section>
@@ -590,7 +590,7 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
     <p>Agents that speak OSC 7501 report their own status, and the rest get an inferred one, marked as such. For Claude Code, Codex and Gemini CLI, each turn also lists what the agent did, read from its own log: every command, edit, read and fetch, and what failed.</p>
   </div>
   <div class="agents">
-    <div><h3>Claude Code</h3><p class="st c-green">✓ reports its status</p><p>The best tested, in trials with real sessions.</p></div>
+    <div><h3>Claude Code</h3><p class="st c-green">✓ reports its status</p><p>The best tested, in trials with real sessions. A <a href="/docs/claude-code.html">plugin</a> records its turns in any window.</p></div>
     <div><h3>Codex</h3><p class="st c-green">✓ reports its status</p><p>Its turns land in the same review queue.</p></div>
     <div><h3>Gemini CLI</h3><p class="st c-blue">~ inferred status</p><p>Its turns are inferred from typing and from output timing.</p></div>
   </div>

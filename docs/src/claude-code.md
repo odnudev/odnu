@@ -15,8 +15,11 @@ keep the rest, without leaving the conversation:
    /plugin install odnu --marketplace odnudev/odnu
    ```
 
-The next session you start says that your turns are recorded. That needs a git repository,
-as everywhere in Odnu, and changes nothing in it.
+   It asks whether to add the marketplace (`y`), then where to install the plugin: **Install
+   for you** has it in every project.
+
+Your turns are recorded from the next prompt on. That needs a git repository, as everywhere
+in Odnu, and changes nothing in it.
 
 ## In the conversation
 

@@ -54,6 +54,7 @@ Um agente de código acerta alguns turnos e então um deles quebra alguma coisa.
 - **O status vem dos próprios agentes.** O Claude Code e o Codex informam o deles por OSC 7501, e o Odnu deduz o de quem não informa. Assim você vê qual precisa de você.
 - **No celular também.** `odnu phone` mostra no seu celular o que precisa de você, todos os terminais e os botões para manter ou desfazer cada turno, por uma rede privada só sua. Ele avisa quando um agente precisa de você e você está longe. [Como](https://odnu.dev/docs/phone.html).
 - **Já usa tmux ou Herdr? Continue com ele.** `odnu wrap -- claude` em qualquer painel registra os turnos daquele agente e não altera a tela dele. [Como](https://odnu.dev/docs/wrap.html).
+- **Claude Code em qualquer janela, com um plugin.** Ele registra os turnos onde quer que você use o Claude Code, e `/odnu:undo` desfaz um deles sem sair da conversa: `/plugin install odnu --marketplace odnudev/odnu`. [Como](https://odnu.dev/docs/claude-code.html).
 - **Um sandbox quando você quiser.** `odnu run --sandbox -- claude` roda o agente em um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) e registra os turnos dele.
 - **Seu repositório intacto.** Os snapshots são árvores do git em uma única ref do próprio Odnu: seus branches, o índice, o HEAD e o `git status` ficam como estavam.
 
