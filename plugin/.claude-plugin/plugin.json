@@ -1,7 +1,7 @@
 {
   "name": "odnu",
   "displayName": "Odnu",
-  "version": "0.28.1",
+  "version": "0.29.0",
   "description": "Undo one Claude Code turn and keep the rest. Odnu records every turn as a diff, edits made through shell commands included, wherever Claude Code runs.",
   "author": {
     "name": "Odnu",
@@ -16,5 +16,5 @@
   "supportUrl": "https://github.com/odnudev/odnu/issues",
   "privacyPolicyUrl": "https://odnu.dev/docs/privacy.html",
   "network": { "hosts": [] },
-  "engines": { "claude-code": ">=2.1.335" }
+  "engines": { "claude-code": ">=2.1.337" }
 }

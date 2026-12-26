@@ -1,6 +1,6 @@
 ---
 name: turns
-description: List the turns here and what each changed
+description: Show the turns here, each with its diff and an Undo
 disable-model-invocation: true
 ---
 

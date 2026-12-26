@@ -38,6 +38,9 @@ check and undo its turns or to run other agents, has a skill for that:
   what it shows of a message while it isn't open. `python3 tests/phone/browsers.py` uses
   the page as a thumb does, in Chromium and in WebKit, Safari's engine; the file says what
   it needs. A change to the page comes with its test there.
+- `claude plugin test plugin` tests what the Claude Code plugin draws, and what a click does,
+  in Claude Code's own test kit: no session, no sign-in. `claude --plugin-dir plugin` tries it
+  in a real one, which loads every change as it is saved.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -57,6 +60,7 @@ cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
 cargo package --locked --target-dir target/crate
 shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh
+claude plugin validate --strict plugin && claude plugin test plugin   # with Claude Code installed
 ```
 
 When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
@@ -167,7 +171,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
 | `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
-| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server, with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it |
+| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server, with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/` |
 
 ## Security
 

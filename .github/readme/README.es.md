@@ -54,7 +54,7 @@ Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo.
 - **El estado lo dan los propios agentes.** Claude Code y Codex informan del suyo por OSC 7501, y Odnu lo deduce para los que no lo hacen, así que ves cuál te necesita.
 - **También en el móvil.** `odnu phone` te muestra en el móvil lo que te necesita, todas las terminales y los botones para conservar o deshacer cada turno, a través de una red privada tuya. Te avisa cuando un agente te necesita y no estás delante. [Cómo](https://odnu.dev/docs/phone.html).
 - **¿Ya usas tmux o Herdr? Quédate con él.** `odnu wrap -- claude` en cualquier panel registra los turnos de ese agente sin alterar su pantalla. [Cómo](https://odnu.dev/docs/wrap.html).
-- **Claude Code en cualquier ventana, con un plugin.** Registra los turnos dondequiera que uses Claude Code, y `/odnu:undo` deshace uno sin salir de la conversación: `/plugin install odnu --marketplace odnudev/odnu`. [Cómo](https://odnu.dev/docs/claude-code.html).
+- **Claude Code en cualquier ventana, con un plugin.** Registra los turnos dondequiera que uses Claude Code, y cada uno que cambió archivos termina con un Undo en el que hacer clic, en la propia conversación: `/plugin install odnu --marketplace odnudev/odnu`. [Cómo](https://odnu.dev/docs/claude-code.html).
 - **Un sandbox cuando lo quieras.** `odnu run --sandbox -- claude` ejecuta el agente en un [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) y registra sus turnos.
 - **Tu repositorio, intacto.** Las instantáneas son árboles de git bajo una única ref propia de Odnu: tus ramas, el índice, HEAD y `git status` quedan como estaban.
 

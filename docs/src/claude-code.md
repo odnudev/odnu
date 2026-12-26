@@ -1,15 +1,13 @@
 # Claude Code, in any window
 
 With Odnu's plugin, Claude Code's turns are recorded wherever you run it, with nothing to
-start it through: a plain terminal, a tmux or Herdr pane, an editor. Take back one turn and
-keep the rest, without leaving the conversation:
+start it through: a plain terminal, a tmux or Herdr pane, an editor. Each turn that changed
+files ends with an Undo, right in the conversation. It takes back that turn and keeps the rest.
 
-```text
-/odnu:undo
-```
+![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button. A pane beside the conversation shows the second turn: what was asked, what Claude said, and the diff, with an Undo of its own.](claude-code.png)
 
 1. [Install Odnu](install.md), 0.28 or later. The plugin only talks to it.
-2. In Claude Code (2.1.335 or later):
+2. In Claude Code (2.1.337 or later):
 
    ```text
    /plugin install odnu --marketplace odnudev/odnu
@@ -17,6 +15,8 @@ keep the rest, without leaving the conversation:
 
    It asks whether to add the marketplace (`y`), then where to install the plugin: **Install
    for you** has it in every project.
+3. If your turns then end with a command instead of a button, send `/tui fullscreen`: Claude
+   Code's classic renderer takes no clicks.
 
 Your turns are recorded from the next prompt on. That needs a git repository, as everywhere
 in Odnu, and changes nothing in it. In a folder without one the plugin says so, and `git init`
@@ -24,15 +24,27 @@ is enough.
 
 ## In the conversation
 
+- **Undo**, at the end of a turn, puts the files that turn changed back as they were before it.
+  Every other turn stays. A turn you stop midway has one too, for what it changed so far. The
+  button says **Redo** from then on, and brings the turn back.
+- **The files beside it** open the turn's diff, in a pane with all your turns here, the latest
+  first. Each has its diff and its Undo there.
+- **`/odnu:turns`** opens that pane too, and closes it.
+
+An undo stops when a file has changed since that turn, when another agent wrote it too, or
+while an agent is at work in the same folder. It says which, and **Undo anyway** does it and
+keeps a backup of what was there.
+
+The same as commands:
+
 | | |
 |---|---|
-| `/odnu:undo` | takes back the latest turn that changed files; `/odnu:undo 3` takes back turn 3 and keeps every other |
+| `/odnu:undo` | takes back the latest turn that changed files; `/odnu:undo 3` takes back turn 3, and `/odnu:undo 3 --force` does it anyway |
 | `/odnu:redo` | brings back the turn undone last, or the one you name |
-| `/odnu:turns` | lists the turns, with what each changed |
+| `/odnu:turns` | opens or closes the pane; with `claude -p`, lists the turns |
 
-The plugin answers these itself. Claude doesn't see them, so they cost no turn and no
-tokens. An undo refuses when a file has changed since that turn, and says which one;
-`/odnu:undo 3 --force` does it anyway and keeps a backup.
+The plugin answers all of this itself. Claude doesn't see it, so it costs no turn and no
+tokens.
 
 **Claude hears of it.** With your next message it is told which of its turns you undid, or
 brought back, so it doesn't count on work that's gone, or do it again.
@@ -40,6 +52,12 @@ brought back, so it doesn't count on work that's gone, or do it again.
 This isn't Claude Code's own `/undo`, which goes back to a point in the conversation:
 everything after that point goes, and files that shell commands changed stay as they are.
 Odnu takes back one turn, whatever changed the files, and leaves the conversation alone.
+Claude Code's own `/diff` doesn't hear of that: it shows the files as they were until Claude
+next edits one or runs a command.
+
+**Without a mouse:** `/odnu:turns` opens the pane, Tab goes to the next button and Enter
+presses it. Without Claude Code's fullscreen rendering the pane sits above the prompt, and in
+a terminal with fewer than 110 columns it takes the whole window: Esc closes it in both.
 
 ## Everywhere else
 
@@ -78,10 +96,15 @@ skill](agent-skill.md) comes with it too.
 - `odnu hook` starts Odnu's server if it isn't running. A prompt waits until the files the
   turn starts from are recorded: usually under a tenth of a second, and three at most. If
   anything goes wrong, Claude Code goes on without it.
+- The buttons and the pane are drawn by a module in Claude Code (a "mod",
+  [`hooks/register.js`](https://github.com/odnudev/odnu/blob/main/plugin/hooks/register.js)).
+  It asks Odnu for your turns through `odnu connect`: when a turn starts and ends, when you
+  click, and every four seconds while the pane is open. For when you take a conversation up
+  again, it keeps which line of it ends which turn, in Claude Code's own folder.
 - Between those, Odnu reads what Claude Code keeps on your disk: its session file, for
   whether it is at work, and its session log, for what a turn ran.
-- **Your turns stay on your computer.** The plugin reaches no network; it's a few small
-  scripts and Markdown files, in
+- **Your turns stay on your computer.** The plugin reaches no network; it's that module, a few
+  small scripts and Markdown files, in
   [`plugin/`](https://github.com/odnudev/odnu/tree/main/plugin). Claude is told which turns
   you undid, and what it looks up with the tools. [Privacy](privacy.md) has the rest.
 
@@ -100,13 +123,29 @@ If Claude answers `/odnu:undo` instead of the plugin, `odnu` is missing or too o
 are turned off: look for `disableAllHooks` in Claude Code's settings. If Claude Code doesn't
 know the command, see in `/plugin` that Odnu is enabled, then run `/reload-plugins`.
 
+If a turn has no Undo at its end, it changed no files, or it is from before the plugin drew
+one: the pane has those. If none has one and the commands work, your organization may allow no
+mods but its own.
+
 ## What it doesn't do
 
 - Windows without WSL: Odnu itself doesn't run there yet.
 - Claude Code in the cloud, or on another machine: install Odnu and the plugin where it
   runs.
 - It is tested with Claude Code in a terminal and with `claude -p`. The extensions for VS
-  Code and JetBrains and the desktop app run the same hooks, but nobody has tried them with
-  Odnu yet: [tell us](https://github.com/odnudev/odnu/issues) how it goes.
+  Code and JetBrains and the desktop app run the same hooks, and the pane is made for them
+  too, but nobody has tried them with Odnu yet:
+  [tell us](https://github.com/odnudev/odnu/issues) how it goes.
 
-To remove it: `/plugin uninstall odnu@odnu`. The turns recorded so far stay in Odnu.
+## Update it, or remove it
+
+The plugin has a new version with each of Odnu's. In a shell:
+
+```sh
+claude plugin update odnu@odnu
+```
+
+Then `/reload-plugins` in each Claude Code that is open. Or let Claude Code do it: `/plugin`,
+**Marketplaces**, `odnu`, and turn on auto-update.
+
+`/plugin uninstall odnu@odnu` removes it. The turns recorded so far stay in Odnu.

@@ -2,3 +2,6 @@ target/
 __pycache__/
 # Trial results, from the docker commands in the README
 trial-out/
+# Claude Code's types for a plugin it loads from a folder (claude --plugin-dir plugin)
+/plugin/tsconfig.json
+/plugin/.claude-plugin/types/

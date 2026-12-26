@@ -143,6 +143,9 @@ and undo work, not to prove what happened.
   either.
 - **The TUI's panes.** `odnu ui` keeps its panes, and the id and name of the terminal
   each shows, in a file only you can read in the same state folder.
+- **The Claude Code plugin's.** Which line of a conversation ends which turn, for the latest
+  2,000 of them, is kept by Claude Code, in the plugin's own file under
+  `~/.claude/plugins/store`: ids and turn numbers, no words of yours.
 - **What programs print** goes through Odnu's terminal emulator. A status report that
   carries a control character is thrown away, and notification text is shown on one
   line with control characters, and characters that reorder text, removed. The

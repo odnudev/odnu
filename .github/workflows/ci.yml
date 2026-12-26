@@ -97,6 +97,26 @@ jobs:
       - name: Tests
         run: python3 tests/phone/browsers.py
 
+  # What the plugin draws in Claude Code, and what a click there does, in Claude Code's own
+  # test kit: no session, no sign-in. With the oldest version the plugin takes, and a newer one.
+  plugin:
+    name: the Claude Code plugin
+    runs-on: ubuntu-latest
+    env:
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: |
+          oldest=$(jq -r '.engines["claude-code"] | ltrimstr(">=")' plugin/.claude-plugin/plugin.json)
+          for version in "$oldest" 2.1.358; do
+            npm install --prefix "$RUNNER_TEMP/$version" --no-audit --no-fund "@anthropic-ai/claude-code@$version"
+            claude="$RUNNER_TEMP/$version/node_modules/.bin/claude"
+            "$claude" plugin validate --strict .
+            "$claude" plugin validate --strict plugin
+            "$claude" plugin test plugin
+          done
+
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
   site:

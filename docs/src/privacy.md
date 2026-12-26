@@ -16,6 +16,8 @@ All of this stays on your computer:
 - **Its own state,** in `~/.local/state/odnu`: each terminal's name, folder and command,
   which repositories have turns, and the phones you paired. What is on a running terminal's
   screen is kept until its program ends.
+- **The Claude Code plugin's.** Which line of a conversation ends which turn, by their ids,
+  in Claude Code's own folder.
 
 To forget a repository's turns, stop Odnu and run `git update-ref -d refs/odnu/ledger`
 there. [What Odnu writes, and
