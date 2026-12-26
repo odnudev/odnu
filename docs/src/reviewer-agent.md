@@ -20,16 +20,19 @@ the same is:
 ```sh
 odnu run --bg --name reviewer --cwd ~/code/app --worktree -- claude \
   --setting-sources user --strict-mcp-config --permission-mode dontAsk \
+  --mcp-config '{"mcpServers":{"odnu":{"command":"odnu","args":["mcp","--review"],"alwaysLoad":true}}}' \
   --disallowedTools Edit Write NotebookEdit \
-  --allowedTools "Bash(odnu show *)" "Bash(odnu note *)" "Bash(cargo test *)"
+  --allowedTools mcp__odnu__show_turn mcp__odnu__note_turn "Bash(cargo test *)"
 odnu attach reviewer      # once: past Claude Code's first questions, then Ctrl-b d
 odnu reviewer reviewer
 ```
 
 From then on, each turn of another agent in the project that changes files waits for
 it. When it is free, Odnu types in the next task: one line that names the turn, says
-to read it with `odnu show ID TURN` (what the agent was asked, what it ran and what it
-changed) and to answer with `odnu note ID TURN --verdict ...`. Turns of one agent
+to read it (what the agent was asked, what it ran and what it changed) and to answer
+with a verdict and what it found. It reads and answers with [Odnu's tools](mcp.md),
+`show_turn` and `note_turn`, if it was started with them as above, else with `odnu show
+ID TURN` and `odnu note ID TURN --verdict ...` in its shell. Turns of one agent
 that wait together go as one task, up to five. `odnu ask` and `a` go to the turn's
 project's reviewer too, ahead of the rest, and the review command's `every_turn`
 waits in a project that has one. A turn in a project with no reviewer gets none.
@@ -59,8 +62,8 @@ waiting: nothing
 - **Finishing, it doesn't need you.** What it found is on the turns, so a review it
   finishes puts no `!` beside it, no `needs you` on its project's line, and sends no
   notification. A question it asks does, and so does an error.
-- **What `--start` lets it run,** besides reading and `odnu show` and `odnu note`:
-  the checks the project's files show. For `package.json`, what installs its
+- **What `--start` lets it run,** besides reading and Odnu's two tools: the checks the
+  project's files show. For `package.json`, what installs its
   packages in the copy (`npm ci` with a `package-lock.json`, else `npm install`;
   pnpm, yarn and bun by their lock files) and its `test`, `lint`, `typecheck`,
   `check` and `build` scripts; for `Cargo.toml`, `cargo test` and `cargo clippy`; for
@@ -95,12 +98,17 @@ waiting: nothing
   checks, nothing more. Taking away Claude Code's tools that edit isn't enough: it can
   still write through a shell command (one ran `cargo update`). In `dontAsk` mode
   Claude Code refuses, without asking, every call that would otherwise ask, so the
-  flags above leave it reading files, the shell's read-only commands, `odnu show`,
-  `odnu note` and `cargo test`. Its folder holds what the agents wrote, `.claude/`
+  flags above leave it reading files, the shell's read-only commands, Odnu's two tools
+  and `cargo test`. Its folder holds what the agents wrote, `.claude/`
   and `.mcp.json` included: `--setting-sources user` and `--strict-mcp-config` keep
   Claude Code from taking hooks and servers from there. What it reads can carry text
   aimed at it, so the worst a fooled reviewer can do is write a wrong note, or run the
   tests (which run the agents' code, as you would to check it).
+- **It answers with Odnu's tools, not in its shell.** Claude Code's rules for the shell
+  refuse a command with a backtick or a `$` in double quotes, and what a review finds
+  often has one. A reviewer that Odnu started before 0.29 goes on in its shell, as it
+  did. To give it the tools, remove it with `odnu rm reviewer --force` and run
+  `odnu reviewer --start` again.
 - **A ✓ keeps a turn; ⚑ and ✗ stay yours.** A turn it finds fine keeps itself, as
   long as nothing before it in the checkout still waits. One it flags waits for you in
   the review queue, and so do the turns after it ([Nothing waits on

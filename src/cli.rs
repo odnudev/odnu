@@ -1933,14 +1933,21 @@ fn reviewer_checks(root: &std::path::Path) -> Vec<String> {
 }
 
 /// Claude Code as a reviewer: no project settings or MCP servers of the folder it
-/// reads, nothing written, asking nothing, and only `odnu show`, `odnu note` and the
-/// project's `checks` run.
-fn reviewer_argv(checks: &[String]) -> Vec<String> {
+/// reads, nothing written, asking nothing, and only the project's `checks` run. It reads
+/// a turn and answers with the two tools of `odnu mcp --review`: the shell's rules refuse
+/// a command with a backtick or a `$` in double quotes, and a finding has both. `odnu` is
+/// how that server is started.
+fn reviewer_argv(odnu: &str, checks: &[String]) -> Vec<String> {
+    // Always loaded: it has no other tools to search for.
+    let server = json!({"command": odnu, "args": ["mcp", "--review"], "alwaysLoad": true});
+    let servers = json!({"mcpServers": {"odnu": server}}).to_string();
     let mut argv: Vec<String> = [
         "claude",
         "--setting-sources",
         "user",
         "--strict-mcp-config",
+        "--mcp-config",
+        &servers,
         "--permission-mode",
         "dontAsk",
         "--disallowedTools",
@@ -1948,13 +1955,25 @@ fn reviewer_argv(checks: &[String]) -> Vec<String> {
         "Write",
         "NotebookEdit",
         "--allowedTools",
-        "Bash(odnu show *)",
-        "Bash(odnu note *)",
+        "mcp__odnu__show_turn",
+        "mcp__odnu__note_turn",
     ]
     .map(String::from)
     .into();
     argv.extend(checks.iter().map(|c| format!("Bash({c})")));
     argv
+}
+
+/// How a program started later finds this very one: by its name when that is what the
+/// PATH has, as an upgrade may move it (Homebrew's does), else by its path.
+fn own_command() -> String {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let exe = crate::hold::exe();
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    match crate::termaxa::which("odnu", &env) {
+        Some(found) if real(&found).is_some() && real(&found) == real(&exe) => "odnu".into(),
+        _ => exe.display().to_string(),
+    }
 }
 
 /// `odnu reviewer --start`: a reviewer for the project this folder is in, in a
@@ -1995,7 +2014,10 @@ async fn start_reviewer(client: &Client, local: bool, argv: Vec<String>) -> Resu
     }
     let claude = argv.is_empty();
     let checks = reviewer_checks(&root);
-    let argv = if claude { reviewer_argv(&checks) } else { argv };
+    let argv = match claude {
+        true => reviewer_argv(&own_command(), &checks),
+        false => argv,
+    };
     let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((120, 40));
     let params = json!({
         "argv": argv, "cwd": root.display().to_string(),
@@ -2344,7 +2366,7 @@ mod tests {
             ["cargo test *", "cargo clippy *", "make test"]
         );
         // Claude Code, reading, writing nothing, asking nothing, and running those.
-        let argv = reviewer_argv(&["npm test *".into()]);
+        let argv = reviewer_argv("odnu", &["npm test *".into()]);
         assert_eq!(argv[0], "claude");
         assert!(
             argv.windows(2)
@@ -2354,8 +2376,23 @@ mod tests {
             argv.windows(4)
                 .any(|w| w == ["--disallowedTools", "Edit", "Write", "NotebookEdit"])
         );
-        assert!(argv.contains(&"Bash(odnu note *)".to_string()));
-        assert_eq!(argv.last().unwrap(), "Bash(npm test *)");
+        // Odnu's own server and no other, and of it the two tools a reviewer needs.
+        let at = argv.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(argv[at - 1], "--strict-mcp-config");
+        let servers: serde_json::Value = serde_json::from_str(&argv[at + 1]).unwrap();
+        let server = &servers["mcpServers"]["odnu"];
+        assert_eq!(server["command"], "odnu");
+        assert_eq!(server["args"], serde_json::json!(["mcp", "--review"]));
+        assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            argv[argv.len() - 4..],
+            [
+                "--allowedTools",
+                "mcp__odnu__show_turn",
+                "mcp__odnu__note_turn",
+                "Bash(npm test *)"
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

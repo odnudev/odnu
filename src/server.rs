@@ -1450,8 +1450,25 @@ struct ReviewSend {
     /// None when the reviewer has no copy (it wasn't started in a worktree of its
     /// own); else the copy to make, or the turn and why it can't be.
     copy: Option<std::result::Result<CopyPlan, (u32, String)>>,
-    /// What it may run there besides `odnu show` and `odnu note` ([`allowed_commands`]).
-    may_run: Vec<String>,
+    may: MayUse,
+}
+
+/// What a reviewer was started with, as its task names it.
+#[derive(Default)]
+struct MayUse {
+    /// Odnu's MCP tools, to read a turn and answer; else `odnu show` and `odnu note`.
+    tools: bool,
+    /// The commands it may run besides those ([`allowed_commands`]).
+    run: Vec<String>,
+}
+
+impl MayUse {
+    fn of(argv: &[String]) -> MayUse {
+        MayUse {
+            tools: has_review_tools(argv),
+            run: allowed_commands(argv),
+        }
+    }
 }
 
 /// Where the reviewer's copy comes from: a turn's end snapshot (and its start's, for
@@ -6390,7 +6407,7 @@ fn review_task_text(
     me: (&str, &str),
     again: &[(u32, u32, String)],
     copy: &Copy,
-    may_run: &[String],
+    may: &MayUse,
 ) -> String {
     let and = |items: Vec<String>| match items.split_last() {
         Some((last, [])) => last.clone(),
@@ -6401,14 +6418,26 @@ fn review_task_text(
         .iter()
         .map(|n| format!("`odnu show {label} {n}`"))
         .collect());
-    let (what, read, answer) = match turns {
-        [n] => (
-            format!("turn {n}"),
-            format!("Read it with {shows}"),
-            format!("`odnu note {label} {n} --verdict ok|look|problem \"what you found\"`"),
+    let numbers = and(turns.iter().map(u32::to_string).collect());
+    let one = turns.len() == 1;
+    let what = format!("turn{} {numbers}", if one { "" } else { "s" });
+    let (read, answer) = match (may.tools, one) {
+        (true, true) => (
+            format!("Read it with Odnu's `show_turn` tool (terminal {label}, turn {numbers})"),
+            "its `note_turn` tool, for the same turn, with a verdict".to_string(),
         ),
-        _ => (
-            format!("turns {}", and(turns.iter().map(u32::to_string).collect())),
+        (true, false) => (
+            format!(
+                "Read each with Odnu's `show_turn` tool (terminal {label}, turn {})",
+                numbers.replace(" and ", ", then ")
+            ),
+            "its `note_turn` tool, once for each turn, with a verdict".to_string(),
+        ),
+        (false, true) => (
+            format!("Read it with {shows}"),
+            format!("`odnu note {label} {numbers} --verdict ok|look|problem \"what you found\"`"),
+        ),
+        (false, false) => (
             format!("Read each with {shows}"),
             format!(
                 "`odnu note {label} TURN --verdict ok|look|problem \"what you found\"` for each turn"
@@ -6420,10 +6449,14 @@ fn review_task_text(
     let again: String = again
         .iter()
         .map(|(n, later, said)| {
+            let with = match may.tools {
+                true => "`show_turn`".to_string(),
+                false => format!("`odnu show {label} {later}`"),
+            };
             format!(
                 "Turn {n} again: its last verdict was {said}, and turn {later} came after it \
-                 and may answer that, so read turn {later} with `odnu show {label} {later}` \
-                 and note turn {n} again. "
+                 and may answer that, so read turn {later} with {with} and note turn {n} \
+                 again. "
             )
         })
         .collect();
@@ -6436,7 +6469,7 @@ fn review_task_text(
              git ignores, such as `.env` files, don't come with the copy: a check that \
              fails for want of one says nothing about the turn. Change nothing outside \
              your folder.",
-            checks_text(may_run)
+            checks_text(may)
         ),
         Copy::Stale(n, why) => format!(
             "Read other files if you need to, and change nothing. Odnu couldn't put turn \
@@ -6459,32 +6492,37 @@ fn review_task_text(
 /// How the task speaks of the checks: those a reviewer started with `--allowedTools`
 /// may run, by name, or tests and a build. A reviewer that knew only that a command
 /// was refused took it that every command was, and ran none.
-fn checks_text(may_run: &[String]) -> String {
+fn checks_text(may: &MayUse) -> String {
     let trust = "rather than trust what the agent says it ran.";
-    if may_run.is_empty() {
+    if may.run.is_empty() {
         return format!("(tests, a build) {trust}");
     }
-    let list: Vec<String> = may_run.iter().map(|c| format!("`{c}`")).collect();
+    let list: Vec<String> = may.run.iter().map(|c| format!("`{c}`")).collect();
     let list = match list.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         None => String::new(),
     };
-    let any = if may_run.iter().any(|c| c.contains('*')) {
+    let any = if may.run.iter().any(|c| c.contains('*')) {
         "; `*` stands for any arguments"
     } else {
         ""
     };
-    let install = may_run
+    let install = may
+        .run
         .iter()
         .find(|c| installs(c))
         .map(|c| format!(" Run `{c}` first if your folder doesn't have the packages yet."))
         .unwrap_or_default();
+    let you = match may.tools {
+        true => "You",
+        false => "Besides `odnu show` and `odnu note`, you",
+    };
     format!(
-        "{trust} Besides `odnu show` and `odnu note`, you may run {list} there, each as \
-         a command of its own{any}.{install} Read-only commands run as well, such as \
-         `git diff HEAD~1`, which shows the change. Another command may be refused, and \
-         one refusal says nothing about the others."
+        "{trust} {you} may run {list} there, each as a command of its own{any}.{install} \
+         Read-only commands run as well, such as `git diff HEAD~1`, which shows the \
+         change. Another command may be refused, and one refusal says nothing about the \
+         others."
     )
 }
 
@@ -6495,10 +6533,9 @@ fn installs(command: &str) -> bool {
         if ["npm", "pnpm", "yarn", "bun"].contains(tool) && ["ci", "install"].contains(verb))
 }
 
-/// What a reviewer may run besides `odnu show` and `odnu note`: the `Bash(...)` rules
-/// of the `--allowedTools` its program was started with (Claude Code's, as `odnu
-/// reviewer --start` writes them), as written there. None without that flag.
-fn allowed_commands(argv: &[String]) -> Vec<String> {
+/// The rules of the `--allowedTools` a program was started with (Claude Code's, as `odnu
+/// reviewer --start` writes them), as written there.
+fn allowed_tools(argv: &[String]) -> Vec<String> {
     let mut rules: Vec<String> = Vec::new();
     let mut taking = false;
     for arg in argv {
@@ -6514,8 +6551,22 @@ fn allowed_commands(argv: &[String]) -> Vec<String> {
             rules.extend(split_rules(arg));
         }
     }
+    rules
+}
+
+/// Whether a reviewer was started with Odnu's MCP tools to read and answer with.
+fn has_review_tools(argv: &[String]) -> bool {
+    let all = ["mcp__odnu", "mcp__odnu__*", "mcp__odnu__note_turn"];
+    allowed_tools(argv)
+        .iter()
+        .any(|rule| all.contains(&rule.as_str()))
+}
+
+/// What a reviewer may run besides `odnu show` and `odnu note`: the `Bash(...)` rules
+/// among its [`allowed_tools`]. None without that flag.
+fn allowed_commands(argv: &[String]) -> Vec<String> {
     let mut commands: Vec<String> = Vec::new();
-    for rule in rules {
+    for rule in allowed_tools(argv) {
         let Some(command) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
             continue;
         };
@@ -6697,7 +6748,7 @@ fn next_review_task(core: &mut Core, r: u64, now: u64) -> Option<ReviewSend> {
             me: (me.name.clone(), me.label()),
             again,
             copy,
-            may_run: allowed_commands(&me.spec.argv),
+            may: MayUse::of(&me.spec.argv),
         };
         core.review_tasks.insert(
             r,
@@ -6814,7 +6865,7 @@ async fn send_review_task(shared: &Shared, task: ReviewSend) {
         (&task.me.0, &task.me.1),
         &task.again,
         &copy,
-        &task.may_run,
+        &task.may,
     );
     let to = format!("t{}", task.reviewer);
     if let Err((_, e)) = send(shared, json!({"id": to, "text": text, "enter": true})).await {
@@ -8277,12 +8328,12 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, Review, Saved, Spec, Term, Turn,
+        Copy, INPUT_MAX, Job, Keys, LEDGER_KEEP_MS, Life, MayUse, Review, Saved, Spec, Term, Turn,
         TurnRecord, WorktreeInfo, allowed_commands, asked_to_review, base_name, capture_input,
-        clean_input, credit, infers_by_default, installs, is_agent, is_shell, listed_runs,
-        looks_automatic, looks_like_id, merge_message, merged, name_of, own_output, owner,
-        program_name, quiet_close, review_task_text, reviews_from, save_due, shares, take_share,
-        typed,
+        clean_input, credit, has_review_tools, infers_by_default, installs, is_agent, is_shell,
+        listed_runs, looks_automatic, looks_like_id, merge_message, merged, name_of, own_output,
+        owner, program_name, quiet_close, review_task_text, reviews_from, save_due, shares,
+        take_share, typed,
     };
     use crate::ledger::FileChange;
     use crate::paths;
@@ -8396,13 +8447,32 @@ mod tests {
         ]);
         assert_eq!(allowed_commands(&after), ["make test"]);
         assert!(allowed_commands(&argv(&["sh", "fake-reviewer.sh"])).is_empty());
+        assert!(!has_review_tools(&started) && !has_review_tools(&joined));
+        // With Odnu's own tools instead of its commands, as it starts one now.
+        for rules in [
+            &[
+                "mcp__odnu__show_turn",
+                "mcp__odnu__note_turn",
+                "Bash(npm ci)",
+            ][..],
+            &["mcp__odnu", "Bash(npm ci)"],
+            &["mcp__odnu__*,Bash(npm ci)"],
+        ] {
+            let started = [&argv(&["claude", "--allowedTools"])[..], &argv(rules)].concat();
+            assert!(has_review_tools(&started), "{rules:?}");
+            assert_eq!(allowed_commands(&started), ["npm ci"]);
+        }
+        // Reading alone is no answer.
+        let reads = argv(&["claude", "--allowedTools", "mcp__odnu__show_turn"]);
+        assert!(!has_review_tools(&reads));
         assert!(installs("npm ci") && installs("pnpm install --frozen-lockfile"));
         assert!(!installs("npm test *") && !installs("cargo test *"));
     }
 
     #[test]
     fn a_review_task_is_one_line_that_names_each_turn() {
-        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"), &[], &Copy::No, &[]);
+        let shell = MayUse::default();
+        let one = review_task_text("alpha", "t1", &[3], ("rev", "t2"), &[], &Copy::No, &shell);
         assert!(one.starts_with(
             "You are rev (t2), the reviewer: a change credited to t2, or made in its turns, \
              is your own. Odnu asks you to review alpha (t1) turn 3. Read it with \
@@ -8418,7 +8488,7 @@ mod tests {
             ("rev", "t2"),
             &[],
             &Copy::No,
-            &[],
+            &shell,
         );
         assert!(three.contains(
             "Odnu asks you to review alpha (t1) turns 2, 3 and 4. Read each with \
@@ -8435,7 +8505,7 @@ mod tests {
             ("rev", "t2"),
             &[(2, 3, "⚑ worth a look".into())],
             &Copy::No,
-            &[],
+            &shell,
         );
         assert!(again.contains(
             "Odnu asks you to review alpha (t1) turn 2. Turn 2 again: its last verdict was ⚑ \
@@ -8454,7 +8524,7 @@ mod tests {
             ("rev", "t2"),
             &[],
             &Copy::Fresh("/code/app.worktrees/rev".into(), 2),
-            &[],
+            &shell,
         );
         assert!(fresh.contains(
             "what it ran and what it changed. Your own folder, /code/app.worktrees/rev, holds \
@@ -8465,8 +8535,11 @@ mod tests {
              your folder. Then answer"
         ));
         // Started with --allowedTools: the checks it may run, by name.
-        let may_run =
-            ["npm ci", "npm test *", "npm run lint *", "npm run build *"].map(String::from);
+        let runs = |commands: &[&str]| MayUse {
+            run: commands.iter().map(|c| c.to_string()).collect(),
+            ..MayUse::default()
+        };
+        let may_run = runs(&["npm ci", "npm test *", "npm run lint *", "npm run build *"]);
         let listed = review_task_text(
             "alpha",
             "t1",
@@ -8492,7 +8565,7 @@ mod tests {
             ("rev", "t2"),
             &[],
             &Copy::Fresh("/code/app.worktrees/rev".into(), 2),
-            &["make test".to_string()],
+            &runs(&["make test"]),
         );
         assert!(one_check.contains(
             "you may run `make test` there, each as a command of its own. Read-only commands"
@@ -8504,7 +8577,7 @@ mod tests {
             ("rev", "t2"),
             &[],
             &Copy::Stale(2, "alpha t1 works there too".into()),
-            &[],
+            &shell,
         );
         assert!(stale.contains(
             "Read other files if you need to, and change nothing. Odnu couldn't put turn 2's \
@@ -8517,9 +8590,44 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_with_odnus_tools_is_told_of_them_and_of_no_command_of_odnus() {
+        let may = MayUse {
+            tools: true,
+            run: vec!["cargo test *".into()],
+        };
+        let task = |turns: &[u32], again: &[(u32, u32, String)], copy: Copy| {
+            review_task_text("alpha", "t1", turns, ("rev", "t2"), again, &copy, &may)
+        };
+        let one = task(&[3], &[], Copy::No);
+        assert!(one.contains(
+            "Odnu asks you to review alpha (t1) turn 3. Read it with Odnu's `show_turn` tool \
+             (terminal t1, turn 3): what the agent was asked"
+        ));
+        assert!(one.contains(
+            "Then answer with its `note_turn` tool, for the same turn, with a verdict: ok if it"
+        ));
+        let three = task(&[2, 3, 4], &[], Copy::No);
+        assert!(three.contains(
+            "review alpha (t1) turns 2, 3 and 4. Read each with Odnu's `show_turn` tool \
+             (terminal t1, turn 2, 3, then 4): "
+        ));
+        assert!(three.contains("`note_turn` tool, once for each turn, with a verdict: ok if"));
+        let again = [(2, 3, "⚑ worth a look".into())];
+        let again = task(&[2], &again, Copy::No);
+        assert!(again.contains("so read turn 3 with `show_turn` and note turn 2 again. Read it"));
+        let fresh = task(&[2], &[], Copy::Fresh("/code/app.worktrees/rev".into(), 2));
+        assert!(fresh.contains("says it ran. You may run `cargo test *` there"));
+        for text in [one, three, again, fresh] {
+            assert!(!text.contains('\n') && !text.contains("  "), "{text}");
+            assert!(!text.contains("`odnu "), "{text}");
+        }
+    }
+
+    #[test]
     fn a_review_task_is_shown_by_the_turns_it_is_about() {
         let task = |name: &str, turns: &[u32], again: &[(u32, u32, String)]| {
-            review_task_text(name, "t12", turns, ("rev", "t2"), again, &Copy::No, &[])
+            let may = MayUse::default();
+            review_task_text(name, "t12", turns, ("rev", "t2"), again, &Copy::No, &may)
         };
         let shown = |task: &str| asked_to_review(task);
         assert_eq!(
