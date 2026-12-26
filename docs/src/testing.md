@@ -177,7 +177,8 @@ publishes. What they check:
   server's tools. With no Odnu, and with 0.27.0, prompts went through as without the plugin.
   In a folder without git the plugin said so, and recorded the turn after `git init`.
   The same day, on WSL and with a real model, it recorded a turn that made a file and undid
-  it, and Claude, asked, said what had been undone.
+  it, and Claude, asked, said what had been undone. Installed from GitHub, it did what each
+  of the examples in its README says.
 - **The reviewer that `odnu reviewer --start` starts, with real Claude Code 2.1.358**,
   against a stand-in model (Dec 26, 2026): with nothing allowed but Odnu's two tools and
   the project's checks, it read a turn and left a note with a backtick, quotes, `$5` and
