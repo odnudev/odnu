@@ -937,13 +937,11 @@ impl File {
                         }
                     }
                     // A search has no other entry, whoever called it.
-                    Some("WebSearch" | "Extension")
-                        if new && let Some(query) = item["query"].as_str() =>
-                    {
+                    Some("WebSearch" | "Extension") if new && item["query"].is_string() => {
                         self.code_called(id, began_ms);
                         let (tool, what) = match item["action"]["url"].as_str() {
                             Some(url) => ("web_fetch", url),
-                            None => ("web_search", query),
+                            None => ("web_search", item["query"].as_str().unwrap_or("")),
                         };
                         let what = shown(what.as_bytes(), WHAT_MAX);
                         self.call(id.to_string(), id, tool, what, began_ms);
