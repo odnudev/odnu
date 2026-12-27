@@ -1,8 +1,9 @@
 # Claude Code, in any window
 
 With Odnu's plugin, Claude Code's turns are recorded wherever you run it, with nothing to
-start it through: a plain terminal, a tmux or Herdr pane, an editor. Each turn that changed
-files ends with an Undo, right in the conversation. It takes back that turn and keeps the rest.
+start it through: a plain terminal, a tmux or Herdr pane, an editor, [T3 Code](#in-t3-code).
+Each turn that changed files ends with an Undo, right in the conversation. It takes back that
+turn and keeps the rest.
 
 ![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button. A pane beside the conversation shows the second turn: what was asked, what Claude said, and the diff, with an Undo of its own.](claude-code.png)
 
@@ -41,7 +42,7 @@ The same as commands:
 |---|---|
 | `/odnu:undo` | takes back the latest turn that changed files; `/odnu:undo 3` takes back turn 3, and `/odnu:undo 3 --force` does it anyway |
 | `/odnu:redo` | brings back the turn undone last, or the one you name |
-| `/odnu:turns` | opens or closes the pane; with `claude -p`, lists the turns |
+| `/odnu:turns` | opens or closes the pane; with `claude -p` and in T3 Code, lists the turns |
 
 The plugin answers all of this itself. Claude doesn't see it, so it costs no turn and no
 tokens.
@@ -60,6 +61,24 @@ next edits one or runs a command.
 **Without a mouse:** `/odnu:turns` opens the pane, Tab goes to the next button and Enter
 presses it. Without Claude Code's fullscreen rendering the pane sits above the prompt, and in
 a terminal with fewer than 110 columns it takes the whole window: Esc closes it in both.
+
+## In T3 Code
+
+[T3 Code](https://t3.codes) is an app that runs the Claude Code on your computer, its plugins
+included. Once Odnu's is installed as above, Claude's turns there are recorded too. T3 Code
+needs no setting for it.
+
+- **Send `/odnu:undo`, `/odnu:redo` or `/odnu:turns`** in the chat. A menu opens as you type:
+  Enter picks the command there, and a second Enter sends it. T3 Code draws no button of a
+  plugin's and no pane, so `/odnu:turns` answers with a list.
+- **T3 Code's own *Edit from here*** goes back to before a message. Everything since then goes
+  too, and it puts files back only in a thread with a worktree of its own. Odnu takes back one
+  turn and keeps the rest, in the project's folder too.
+- **Install Odnu where T3 Code runs the agent**: on that machine, or in that WSL.
+- **If nothing is recorded**, `/odnu:turns` says why. T3 Code doesn't show what a plugin says
+  when a session starts.
+
+Odnu doesn't record the other agents T3 Code runs.
 
 ## Everywhere else
 
@@ -134,9 +153,9 @@ mods but its own.
 - Windows without WSL: Odnu itself doesn't run there yet.
 - Claude Code in the cloud, or on another machine: install Odnu and the plugin where it
   runs.
-- It is tested with Claude Code in a terminal and with `claude -p`. The extensions for VS
-  Code and JetBrains and the desktop app run the same hooks, and the pane is made for them
-  too, but nobody has tried them with Odnu yet:
+- It is tested with Claude Code in a terminal, with `claude -p`, and in T3 Code 0.1.18, in its
+  web page. The extensions for VS Code and JetBrains and the desktop app run the same hooks,
+  and the pane is made for them too, but nobody has tried them with Odnu yet:
   [tell us](https://github.com/odnudev/odnu/issues) how it goes.
 
 ## Update it, or remove it

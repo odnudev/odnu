@@ -2,8 +2,8 @@
 
 Undo one Claude Code turn and keep the rest. [Odnu](https://odnu.dev) records every turn as
 a diff, edits made through shell commands included, wherever you run Claude Code: a
-terminal, tmux, an editor. Each turn that changed files ends with an Undo. It is free and
-open source, and your turns stay on your computer.
+terminal, tmux, an editor, T3 Code. Each turn that changed files ends with an Undo. It is
+free and open source, and your turns stay on your computer.
 
 ![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](https://odnu.dev/docs/claude-code.png)
 
@@ -22,7 +22,8 @@ next message what you undid. And `odnu`, in any terminal, shows all your agents,
 turn changed, and which of them need you.
 
 Clicking needs Claude Code's fullscreen rendering (`/tui fullscreen`). Without it each turn
-ends with its command instead.
+ends with its command instead. In [T3 Code](https://t3.codes) you send the commands, and
+`/odnu:turns` answers with a list.
 
 ## Set it up
 
@@ -33,9 +34,9 @@ ends with its command instead.
    `/plugin install odnu --marketplace odnudev/odnu`.
 3. Work in a git repository. Turns are recorded from your next prompt on.
 
-It is made for Claude Code, and tested with it in a terminal; the editor extensions and the
-desktop app's Code tab run the same hooks. In chat and Cowork there is nothing for it to
-record.
+It is made for Claude Code, and tested with it in a terminal and in T3 Code; the editor
+extensions and the desktop app's Code tab run the same hooks. In chat and Cowork there is
+nothing for it to record.
 
 ## Try it
 

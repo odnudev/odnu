@@ -70,6 +70,7 @@ publishes. What they check:
     Odnu, or one from before 0.28, they say so when a session starts, and never stop a
     prompt. In a folder without a git repository they say that nothing is recorded, and
     after `git init` the next turn is. An agent another one started is part of its turn.
+    An answer that an app draws as Markdown, as T3 Code does, keeps its lines and names.
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
@@ -193,6 +194,13 @@ publishes. What they check:
   The same day, on WSL and with a real model, it recorded a turn that made a file and undid
   it, and Claude, asked, said what had been undone. Installed from GitHub, it did what each
   of the examples in its README says.
+- **The plugin in real T3 Code 0.1.18**, in its web page on Linux, with Claude Code 2.1.358
+  against a stand-in model (Dec 27, 2026): turns in the project's folder and in worktrees
+  that T3 Code made, two at once; one stopped halfway; a command it had to approve, which
+  showed in Odnu as waiting; undo, redo and the list of turns, typed and picked from its
+  menu; the same chat after T3 Code had quit and started again, and after its own rewind; a
+  folder without git; and prompts sent by a script, which go by what they ask. The next
+  prompt told Claude of an undo.
 - **Its Undo and its pane in real Claude Code**, against a stand-in model (Dec 26, 2026),
   with clicks and keys. With 2.1.337, the oldest it takes, and 2.1.358: an undo from a
   turn's own line and from the pane; one refused because a file had changed, and done

@@ -67,7 +67,8 @@ Odnu records every turn as it ends.
   agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
 - **Claude Code in any window, with a plugin.** It records the turns wherever you run
   Claude Code, and each one that changed files ends with an Undo to click, right in the
-  conversation. [How](https://odnu.dev/docs/claude-code.html).
+  conversation. In T3 Code, send `/odnu:undo` instead.
+  [How](https://odnu.dev/docs/claude-code.html).
 - **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
   [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), with its turns recorded.
 - **Your repository untouched.** Snapshots are git trees under one ref of Odnu's own:
