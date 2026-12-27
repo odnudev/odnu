@@ -1,0 +1,5 @@
+interface:
+  display_name: "Odnu redo"
+  short_description: "Bring back a turn you undid"
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,29 @@
+{
+  "name": "odnu",
+  "version": "1.0.0",
+  "description": "Undo one Codex turn and keep the rest. Odnu records every turn as a diff, edits made through shell commands included, wherever Codex runs.",
+  "author": {
+    "name": "Odnu",
+    "url": "https://github.com/odnudev"
+  },
+  "homepage": "https://odnu.dev",
+  "repository": "https://github.com/odnudev/odnu",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "undo",
+    "diff",
+    "checkpoint",
+    "review",
+    "git",
+    "turns",
+    "agents"
+  ],
+  "interface": {
+    "displayName": "Odnu",
+    "shortDescription": "Undo one Codex turn and keep the rest",
+    "developerName": "Odnu",
+    "category": "Developer Tools",
+    "websiteURL": "https://odnu.dev",
+    "privacyPolicyURL": "https://odnu.dev/docs/privacy.html"
+  }
+}

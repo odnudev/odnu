@@ -1,0 +1,5 @@
+interface:
+  display_name: "Odnu turns"
+  short_description: "List the turns here and what each changed"
+policy:
+  allow_implicit_invocation: false

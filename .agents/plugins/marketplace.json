@@ -1,0 +1,16 @@
+{
+  "name": "odnu",
+  "interface": {
+    "displayName": "Odnu"
+  },
+  "plugins": [
+    {
+      "name": "odnu",
+      "source": {
+        "source": "local",
+        "path": "./codex-plugin"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

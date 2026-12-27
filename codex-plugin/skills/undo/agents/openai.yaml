@@ -1,0 +1,5 @@
+interface:
+  display_name: "Odnu undo"
+  short_description: "Undo one turn, the latest or N, and keep the rest"
+policy:
+  allow_implicit_invocation: false
