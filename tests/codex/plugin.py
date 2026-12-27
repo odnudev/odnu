@@ -129,8 +129,8 @@ class Window:
         )
         return ran.stdout
 
-    def shows(self, text):
-        until = time.time() + SECONDS
+    def shows(self, text, seconds=SECONDS):
+        until = time.time() + seconds
         while time.time() < until:
             # Without its spaces, as a line may be wrapped anywhere.
             screen = self.does("capture-pane", "-p")
@@ -141,6 +141,20 @@ class Window:
 
     def press(self, key):
         self.does("send-keys", key)
+
+    def choose(self, choice):
+        """Goes down to a choice and takes it."""
+        until = time.time() + SECONDS
+        while True:
+            # Codex shows a question, and then drops what was typed before it did. So a key
+            # that comes right behind the question may be lost.
+            self.press("Down")
+            try:
+                self.shows(f"› {choice}", 2)
+                return self.press("Enter")
+            except AssertionError:
+                if time.time() > until:
+                    raise
 
     def send(self, text):
         self.does("send-keys", "-l", text)
@@ -273,9 +287,7 @@ enabled = false
         self.addCleanup(subprocess.run, ends, check=False)
         self.addCleanup(window.close)
         window.shows("Hooks need review")
-        window.press("Down")
-        window.shows("› 2. Trust all and continue")
-        window.press("Enter")
+        window.choose("2. Trust all and continue")
         window.shows("Ask Codex to do anything")
         window.send("Add a header")
         window.shows("header.html +1 · odnu undo 1 takes this back")
