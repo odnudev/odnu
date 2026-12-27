@@ -13,13 +13,15 @@
 //! running), which is how an agent in a window of its own is followed between what its
 //! hooks tell of ([`doing`]).
 //!
-//! Codex (0.175) keeps a rollout per thread, `<home>/sessions/YYYY/MM/DD/
+//! Codex (0.180) keeps a rollout per thread, `<home>/sessions/YYYY/MM/DD/
 //! rollout-<time>-<thread>.jsonl`, `<home>` being `$CODEX_HOME` or `~/.codex`. Its
 //! app-server daemon writes it, outside the terminal's process session. Each line has a
 //! `timestamp`, a `type` and a `payload`: a call is a `function_call` (or
 //! `custom_tool_call`, `local_shell_call`) `response_item`, a command's end an
 //! `item_completed` `event_msg` with its exit code, and the prompt an
-//! `item_completed` `UserMessage`; the first line, `session_meta`, has the folder.
+//! `item_completed` `UserMessage`; the first line, `session_meta`, has the folder. The
+//! models since gpt-5.6 make their calls from code: the call in the log is `exec`, with
+//! JavaScript as its input, and what the code called has its `item_completed` alone.
 //! Gemini CLI (0.73) keeps a chat per session, `<home>/.gemini/tmp/<project>/chats/
 //! session-<time>-<id>.jsonl`, `<home>` being `$GEMINI_CLI_HOME` or `~`, and
 //! `<project>/.project_root` names the folder. Its `user` and `gemini` messages each
@@ -36,7 +38,7 @@ use crate::status;
 use crate::term::shown;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -46,6 +48,8 @@ pub const RAN_MAX: usize = 400;
 const WHAT_MAX: usize = 1000;
 /// How much of a failed call's result is kept, in characters.
 const ERROR_MAX: usize = 300;
+/// How many calls that are code are kept to be found again by what they called.
+const CODES_MAX: usize = 50;
 /// How much of a log's end is read for how its latest turn stands.
 const TAIL_BYTES: u64 = 256 * 1024;
 
@@ -154,7 +158,8 @@ pub fn codex_latest(log: &Path) -> Option<Latest> {
         }),
         "turn_aborted" => Stands::Over(status::State::Idle, None),
         _ if p["error"].is_null() => {
-            Stands::Over(status::State::Done, text(&p["last_agent_message"]))
+            let said = text(&p["last_agent_message"]);
+            Stands::Over(status::State::Done, said.map(|said| without_paths(&said)))
         }
         _ => Stands::Over(status::State::Error, text(&p["error"]["message"])),
     };
@@ -576,6 +581,16 @@ struct File {
     prompts: Vec<(u64, String)>,
     /// The folder the session works in, when the log says (Codex).
     cwd: Option<String>,
+    /// The latest calls of Codex's that are code.
+    codes: VecDeque<Code>,
+}
+
+/// A call of Codex's that is code, and makes the calls proper.
+struct Code {
+    id: String,
+    at_ms: u64,
+    /// The files its patches name.
+    patches: Vec<String>,
 }
 
 /// The parts of a log entry that matter here.
@@ -755,19 +770,26 @@ impl File {
             Some("custom_tool_call") => serde_json::json!({ "input": p["input"] }),
             Some("local_shell_call") => serde_json::json!({ "command": p["action"]["command"] }),
             Some("function_call_output" | "custom_tool_call_output") => {
+                let out = match &p["output"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    v => v["output"].as_str().unwrap_or("").to_string(),
+                };
                 // The command's own end (`item_completed`) comes first and says it better.
-                if !self.results.contains_key(id) {
-                    let out = match &p["output"] {
-                        Value::String(s) => s.clone(),
-                        v => v["output"].as_str().unwrap_or("").to_string(),
-                    };
-                    self.results.insert(id.to_string(), exit_error(&out));
+                if !self.code_over(id, &out) && !self.results.contains_key(id) {
+                    let error = exit_error(&out).or_else(|| unfit(&out));
+                    self.results.insert(id.to_string(), error);
                 }
                 return;
             }
             _ => return,
         };
-        if id.is_empty() {
+        // To wait for code that runs is no call of its own.
+        if id.is_empty() || name == "wait" && input.get("cell_id").is_some() {
             return;
         }
         let name = if p["type"] == "local_shell_call" {
@@ -775,28 +797,95 @@ impl File {
         } else {
             name
         };
-        // A patch, as a tool or through the shell: one call per file it writes.
-        if let Some(files) = patch_files(&input) {
-            for f in files {
-                self.call(format!("{id}\0{f}"), id, "apply_patch", f, at_ms);
+        if p["type"] == "custom_tool_call" && name == "exec" {
+            let code = p["input"].as_str().unwrap_or("");
+            // In quotes, a line ends with a backslash and an n.
+            let lines = serde_json::json!({ "patch": code.replace("\\n", "\n") });
+            self.codes.push_back(Code {
+                id: id.to_string(),
+                at_ms,
+                patches: patch_files(&lines).unwrap_or_default(),
+            });
+            if self.codes.len() > CODES_MAX {
+                self.codes.pop_front();
             }
+            let what = shown(code.trim().replace('\n', " ⏎ ").as_bytes(), WHAT_MAX);
+            self.call(id.to_string(), id, name, what, at_ms);
             return;
         }
-        let what = what_of(name, &input);
-        self.call(id.to_string(), id, name, what, at_ms);
+        self.codex_call(id, name, &input, at_ms);
+    }
+
+    /// A call of a tool. A patch, as a tool or through the shell, is one call per file it
+    /// writes.
+    fn codex_call(&mut self, id: &str, name: &str, input: &Value, at_ms: u64) {
+        match patch_files(input) {
+            Some(files) => self.patched(id, files, at_ms),
+            None => self.call(id.to_string(), id, name, what_of(name, input), at_ms),
+        }
+    }
+
+    fn patched(&mut self, id: &str, files: Vec<String>, at_ms: u64) {
+        for f in files {
+            self.call(format!("{id}\0{f}"), id, "apply_patch", f, at_ms);
+        }
+    }
+
+    /// Whether a call that has ended was code, and what is known of it then.
+    fn code_over(&mut self, id: &str, out: &str) -> bool {
+        let Some(code) = self.codes.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        // It goes on, and the model waits for it with other calls.
+        if out.starts_with("Script running") {
+            return true;
+        }
+        let (at_ms, patches) = (code.at_ms, std::mem::take(&mut code.patches));
+        // A patch that doesn't fit has no entry of its own: only what the code got back
+        // tells of it.
+        if let Some(why) = unfit(out) {
+            let wrote = |f: &String| {
+                let after = |c: &Call| c.tool == "apply_patch" && c.at_ms >= at_ms;
+                let same = |c: &Call| Path::new(&c.what).ends_with(f);
+                self.calls.iter().any(|c| after(c) && same(c))
+            };
+            let files: Vec<String> = patches.into_iter().filter(|f| !wrote(f)).collect();
+            if !files.is_empty() {
+                self.calls.retain(|c| c.id != id);
+                self.patched(&format!("{id}\0"), files, at_ms);
+                self.results.insert(format!("{id}\0"), Some(why));
+                return true;
+            }
+        }
+        let error = out.strip_prefix("Script failed").map(|rest| {
+            let said = rest.split_once("Output:").map_or(rest, |(_, said)| said);
+            result_text(&Value::String(said.to_string()))
+        });
+        self.results.insert(id.to_string(), error);
+        true
+    }
+
+    /// What was called from code says more than the code, which goes from the list. A
+    /// command may end long after the code that started it.
+    fn code_called(&mut self, id: &str, began_ms: u64) {
+        let before = |c: &&Code| id.starts_with("exec-") && c.at_ms <= began_ms;
+        if let Some(code) = self.codes.iter().rev().find(before) {
+            self.calls.retain(|c| c.id != code.id);
+        }
     }
 
     fn codex_event(&mut self, p: &Value, at_ms: u64) {
         match p["type"].as_str() {
             Some("item_completed") => {
                 let item = &p["item"];
+                let id = item["id"].as_str().unwrap_or("");
+                // One that the model called itself is there already, by what it asked for.
+                let new = !self.calls.iter().any(|c| c.id == id);
+                let began_ms = p["started_at_ms"].as_u64().unwrap_or(at_ms);
+                let status = item["status"].as_str().unwrap_or("");
                 match item["type"].as_str() {
                     Some("CommandExecution") => {
-                        let Some(id) = item["id"].as_str() else {
-                            return;
-                        };
                         let code = item["exit_code"].as_i64();
-                        let status = item["status"].as_str().unwrap_or("");
                         let failed =
                             matches!(status, "failed" | "declined") || code.is_some_and(|c| c != 0);
                         let error = failed.then(|| {
@@ -807,6 +896,58 @@ impl File {
                             with_output(&head, &result_text(&item["aggregated_output"]))
                         });
                         self.results.insert(id.to_string(), error);
+                        // A command of the person's own, and more of one that runs, are none
+                        // of these.
+                        let source = item["source"].as_str().unwrap_or("");
+                        if new && !["user_shell", "unified_exec_interaction"].contains(&source) {
+                            self.code_called(id, began_ms);
+                            let input = serde_json::json!({ "command": item["command"] });
+                            self.codex_call(id, "exec_command", &input, began_ms);
+                        }
+                    }
+                    Some("FileChange") => {
+                        let error = matches!(status, "failed" | "declined")
+                            .then(|| with_output(status, &result_text(&item["stderr"])));
+                        self.results.insert(id.to_string(), error);
+                        if new && let Some(changes) = item["changes"].as_object() {
+                            self.code_called(id, began_ms);
+                            let moved = changes.values().filter_map(|c| c["move_path"].as_str());
+                            let files = changes.keys().map(String::as_str).chain(moved);
+                            let mut files: Vec<String> =
+                                files.map(|f| shown(f.as_bytes(), WHAT_MAX)).collect();
+                            files.sort();
+                            self.patched(id, files, began_ms);
+                        }
+                    }
+                    Some("McpToolCall") => {
+                        let error =
+                            (status == "failed" || item["result"]["isError"] == true).then(|| {
+                                match item["error"]["message"].as_str() {
+                                    Some(why) => result_text(&Value::String(why.to_string())),
+                                    None => result_text(&item["result"]["content"]),
+                                }
+                            });
+                        self.results.insert(id.to_string(), error);
+                        if new {
+                            self.code_called(id, began_ms);
+                            let named = |k: &str| item[k].as_str().unwrap_or("?").to_string();
+                            let tool = format!("mcp__{}__{}", named("server"), named("tool"));
+                            let what = what_of(&tool, &item["arguments"]);
+                            self.call(id.to_string(), id, &tool, what, began_ms);
+                        }
+                    }
+                    // A search has no other entry, whoever called it.
+                    Some("WebSearch" | "Extension")
+                        if new && let Some(query) = item["query"].as_str() =>
+                    {
+                        self.code_called(id, began_ms);
+                        let (tool, what) = match item["action"]["url"].as_str() {
+                            Some(url) => ("web_fetch", url),
+                            None => ("web_search", query),
+                        };
+                        let what = shown(what.as_bytes(), WHAT_MAX);
+                        self.call(id.to_string(), id, tool, what, began_ms);
+                        self.results.insert(id.to_string(), None);
                     }
                     Some("UserMessage") => {
                         if let Some(text) = first_text(&item["content"]) {
@@ -951,6 +1092,40 @@ fn with_output(head: &str, out: &str) -> String {
         true => head.to_string(),
         false => shown(format!("{head} · {out}").as_bytes(), ERROR_MAX),
     }
+}
+
+/// Why Codex didn't take a patch, from what the call gave back.
+fn unfit(out: &str) -> Option<String> {
+    let said = out
+        .lines()
+        .find(|l| l.contains("apply_patch verification failed"))?;
+    Some(shown(said.trim().as_bytes(), ERROR_MAX))
+}
+
+/// What an agent said, with the names of files alone where it made links of them, as Codex
+/// does: `[a.html](/home/you/app/a.html)`. A web address stays.
+pub(crate) fn without_paths(said: &str) -> String {
+    let mut out = String::with_capacity(said.len());
+    let mut rest = said;
+    while let Some(open) = rest.find('[') {
+        let (before, from) = rest.split_at(open);
+        out.push_str(before);
+        let link = from[1..].split_once("](").and_then(|(name, to)| {
+            // A path with a space in it is in `<` and `>`.
+            let (to, after, spaces) = match to.strip_prefix('<') {
+                Some(to) => to.split_once(">)").map(|(to, after)| (to, after, true))?,
+                None => to.split_once(')').map(|(to, after)| (to, after, false))?,
+            };
+            let file = !to.contains("://") && (spaces || !to.contains(char::is_whitespace));
+            let named = !name.is_empty() && !name.contains(['[', '\n']);
+            (file && named).then_some((name, after))
+        });
+        (out, rest) = match link {
+            Some((name, after)) => (out + name, after),
+            None => (out + "[", &from[1..]),
+        };
+    }
+    out + rest
 }
 
 /// The files a Codex patch writes, when a call carries one: as `apply_patch`'s input,
@@ -2372,6 +2547,224 @@ mod tests {
                 (T0 + 1700, "and test it".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn what_a_codex_model_calls_from_code_is_listed_in_place_of_the_code() {
+        let d = dir();
+        let root = d.join("repo");
+        let log = d.join("rollout-2026-12-27T14-49-16-thread.jsonl");
+        let code = |ms: u64, id: &str, code: &str| {
+            let call =
+                json!({"type": "custom_tool_call", "name": "exec", "input": code, "call_id": id});
+            codex(ms, call, "response_item")
+        };
+        let gave = |ms: u64, id: &str, head: &str, said: &str| {
+            let head = format!("Script {head}\nWall time 0.1 seconds\nOutput:\n");
+            let parts = [head.as_str(), said].map(|t| json!({"type": "input_text", "text": t}));
+            let gave = json!({"type": "custom_tool_call_output", "call_id": id, "output": parts});
+            codex(ms, gave, "response_item")
+        };
+        let item = |ms: u64, began: u64, item: Value| {
+            let done = json!({"type": "item_completed", "item": item, "started_at_ms": T0 + began});
+            codex(ms, done, "event_msg")
+        };
+        let ran = |id: &str, command: &str, code: i64, source: &str| {
+            let status = if code == 0 { "completed" } else { "failed" };
+            json!({"type": "CommandExecution", "id": id, "command": ["/bin/bash", "-lc", command],
+                "source": source, "status": status, "exit_code": code, "aggregated_output": "no\n"})
+        };
+        let agents = "unified_exec_startup";
+        let file = |name: &str| root.join(name).display().to_string();
+        append(
+            &log,
+            &[
+                code(
+                    1000,
+                    "c1",
+                    "const r = await tools.exec_command({cmd: \"make\"});",
+                ),
+                item(1300, 1100, ran("exec-1", "make", 0, agents)),
+                gave(1301, "c1", "completed", "no"),
+                // Two in one, one of which fails.
+                code(2000, "c2", "await Promise.all([…]);"),
+                item(2200, 2100, ran("exec-2", "cat a", 0, agents)),
+                item(2201, 2101, ran("exec-3", "ls b", 2, agents)),
+                gave(2202, "c2", "completed", ""),
+                // A patch, and one that doesn't fit, which has no entry of its own.
+                code(
+                    3000,
+                    "c3",
+                    "await tools.apply_patch(`*** Begin Patch\n*** Add File: a.rs\n…",
+                ),
+                item(
+                    3100,
+                    3050,
+                    json!({"type": "FileChange", "id": "exec-4", "status": "completed", "changes": {
+                        file("b.rs"): {"type": "update", "move_path": file("c.rs")},
+                        file("a.rs"): {"type": "add", "content": ""}}}),
+                ),
+                gave(3101, "c3", "completed", "{}"),
+                code(
+                    3200,
+                    "c4",
+                    r#"for (const patch of [
+                        "*** Begin Patch\n*** Update File: e.rs\n@@\n",
+                        "*** Begin Patch\n*** Update File: d.rs\n@@\n",
+                    ]) text(await tools.apply_patch(patch));"#,
+                ),
+                item(
+                    3200,
+                    3200,
+                    json!({"type": "FileChange", "id": "exec-8", "status": "completed",
+                        "changes": {file("e.rs"): {"type": "update"}}}),
+                ),
+                gave(
+                    3201,
+                    "c4",
+                    "failed",
+                    "apply_patch verification failed: no d.rs",
+                ),
+                // A command that ends long after its code, and after the model called more.
+                code(4000, "c5", "await tools.exec_command({cmd: \"serve\"});"),
+                gave(4100, "c5", "running with cell ID 7", ""),
+                codex(
+                    4101,
+                    json!({"type": "function_call", "name": "wait", "arguments": "{\"cell_id\":\"7\"}", "call_id": "w"}),
+                    "response_item",
+                ),
+                code(4200, "c6", "text(\n  ALL_TOOLS);"),
+                gave(4201, "c6", "completed", ""),
+                item(4300, 4050, ran("exec-5", "serve", 0, agents)),
+                item(
+                    4301,
+                    4060,
+                    ran("exec-6", "serve", 0, "unified_exec_interaction"),
+                ),
+                code(5000, "c7", "throw new Error();"),
+                gave(5001, "c7", "failed", "Script error:\nError"),
+                code(5100, "c8", "await tools.mcp__odnu__turns({});"),
+                item(
+                    5200,
+                    5150,
+                    json!({"type": "McpToolCall", "id": "exec-7", "server": "odnu", "tool": "turns",
+                        "arguments": {}, "status": "failed",
+                        "result": {"isError": true, "content": [{"type": "text", "text": "No."}]}}),
+                ),
+                gave(5201, "c8", "completed", ""),
+                // A search, which has only this, and a command of the person's own.
+                item(
+                    6000,
+                    6000,
+                    json!({"type": "WebSearch", "id": "ws_1", "query": "tea"}),
+                ),
+                item(6100, 6100, ran("u1", "top", 0, "user_shell")),
+            ],
+        );
+        let mut logs = Logs::default();
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            [
+                "exec_command make",
+                "exec_command cat a",
+                "✗ exec_command ls b",
+                "apply_patch a.rs",
+                "apply_patch b.rs",
+                "apply_patch c.rs",
+                "apply_patch e.rs",
+                "✗ apply_patch d.rs",
+                "exec_command serve",
+                "exec text( ⏎ ALL_TOOLS);",
+                "✗ exec throw new Error();",
+                "✗ mcp__odnu__turns ",
+                "web_search tea",
+            ]
+        );
+        let whys: Vec<&str> = calls.iter().filter_map(|c| c.error.as_deref()).collect();
+        assert_eq!(
+            whys,
+            [
+                "exit code 2 · no",
+                "apply_patch verification failed: no d.rs",
+                "Script error: · Error",
+                "No.",
+            ]
+        );
+        assert_eq!(calls[0].at_ms, T0 + 1100);
+
+        // Before the command has ended, its code stands for it.
+        let log = d.join("rollout-2026-12-27T14-50-00-thread.jsonl");
+        append(
+            &log,
+            &[code(
+                1000,
+                "c1",
+                "await tools.exec_command({cmd: \"make\"});",
+            )],
+        );
+        append(&log, &[gave(1100, "c1", "running with cell ID 1", "")]);
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].tool.as_str(), calls[0].ok), ("exec", None));
+        append(&log, &[item(1300, 1100, ran("exec-1", "make", 0, agents))]);
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(shown_calls(&calls), ["exec_command make"]);
+
+        // A patch the model made itself is there once, and says so when it didn't fit.
+        let log = d.join("rollout-2026-12-27T14-51-00-thread.jsonl");
+        let patch = |ms: u64, id: &str, file: &str| {
+            let patch = format!("*** Begin Patch\n*** Update File: {file}\n*** End Patch");
+            let call = json!({"type": "custom_tool_call", "name": "apply_patch", "input": patch, "call_id": id});
+            codex(ms, call, "response_item")
+        };
+        let output = |ms: u64, id: &str, said: &str| {
+            let gave = json!({"type": "custom_tool_call_output", "call_id": id, "output": said});
+            codex(ms, gave, "response_item")
+        };
+        append(
+            &log,
+            &[
+                patch(1000, "p1", "a.rs"),
+                item(
+                    1100,
+                    1050,
+                    json!({"type": "FileChange", "id": "p1", "status": "completed",
+                        "changes": {file("a.rs"): {"type": "update"}}}),
+                ),
+                output(1101, "p1", "Success."),
+                patch(1200, "p2", "b.rs"),
+                output(1201, "p2", "apply_patch verification failed: no b.rs"),
+            ],
+        );
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            ["apply_patch a.rs", "✗ apply_patch b.rs"]
+        );
+    }
+
+    #[test]
+    fn what_an_agent_said_has_the_names_of_files_without_their_paths() {
+        for (said, plain) in [
+            (
+                "Created [a.html](/home/you/app/a.html), a page.",
+                "Created a.html, a page.",
+            ),
+            ("[a](/x/a) and [b.rs:3](/x/b.rs#L3)", "a and b.rs:3"),
+            ("See [tea and co](</x/tea and co>).", "See tea and co."),
+            // What isn't a file stays as it is.
+            (
+                "See [the docs](https://odnu.dev/docs).",
+                "See [the docs](https://odnu.dev/docs).",
+            ),
+            ("list[0](x y) [ ] [done", "list[0](x y) [ ] [done"),
+            ("[](/x) [ ] [[a](/x/a)", "[](/x) [ ] [a"),
+            ("Ça [é](/x/é) ◆", "Ça é ◆"),
+            ("", ""),
+        ] {
+            assert_eq!(without_paths(said), plain, "{said}");
+        }
     }
 
     #[test]

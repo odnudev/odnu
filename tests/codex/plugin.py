@@ -33,6 +33,20 @@ WORK = {
     "Add a header": "echo '<h1>Tea</h1>' > header.html",
     "Add a footer": "echo '<p>Open every day</p>' > footer.html",
 }
+# The same as code, which is how the models since gpt-5.6 call their tools.
+CODE = {
+    "Put up a sign": """\
+const [sign, old] = await Promise.all([
+  tools.exec_command({cmd: "echo open > sign.txt"}),
+  tools.exec_command({cmd: "cat old.txt"}),
+]);
+text(old.output);
+text(await tools.apply_patch(`*** Begin Patch
+*** Add File: hours.txt
++9 to 6
+*** End Patch`));
+""",
+}
 
 
 class Model(BaseHTTPRequestHandler):
@@ -79,17 +93,19 @@ class Model(BaseHTTPRequestHandler):
     @staticmethod
     def answer(conversation):
         for item in reversed(conversation):
-            if item.get("type") == "function_call_output":
+            if item.get("type", "").endswith("call_output"):
                 break
+            if item.get("role") != "user":
+                continue
             for part in item.get("content") or []:
-                command = WORK.get(part.get("text", "").strip())
-                if command and item.get("role") == "user":
-                    arguments = json.dumps({"cmd": command})
-                    call = {"type": "function_call", "name": "exec_command", "id": "f1"}
-                    return call | {
-                        "call_id": f"c{time.time_ns()}",
-                        "arguments": arguments,
-                    }
+                asked = part.get("text", "").strip()
+                call = {"id": "f1", "call_id": f"c{time.time_ns()}"}
+                if asked in WORK:
+                    call |= {"type": "function_call", "name": "exec_command"}
+                    return call | {"arguments": json.dumps({"cmd": WORK[asked]})}
+                if asked in CODE:
+                    call |= {"type": "custom_tool_call", "name": "exec"}
+                    return call | {"input": CODE[asked]}
         said = [{"type": "output_text", "text": "Done.", "annotations": []}]
         return {"type": "message", "role": "assistant", "id": "m1", "content": said}
 
@@ -237,6 +253,18 @@ enabled = false
         self.codex(*again, "What is left?")
         told = 'The user undid your turn 1 ("Add a header", which changed header.html)'
         self.assertTrue(told in self.model.asked[-1], self.model.asked[-1][-1500:])
+
+    def test_what_a_model_calls_from_code_is_listed_by_what_it_called(self):
+        run = ["exec", "--dangerously-bypass-hook-trust", "--model", "gpt-5.6-sol"]
+        self.assertEqual(self.codex(*run, "Put up a sign"), "Done.")
+        [turn] = json.loads(self.odnu("turns", "--json"))
+        ran = [(call["tool"], call["what"], call["ok"]) for call in turn["ran"]]
+        expected = [
+            ("exec_command", "echo open > sign.txt", True),
+            ("exec_command", "cat old.txt", False),
+            ("apply_patch", "hours.txt", True),
+        ]
+        self.assertEqual(sorted(ran), sorted(expected))
 
     def test_a_turn_in_codexs_window_ends_with_how_to_take_it_back(self):
         window = Window(self.dir, self.app, self.env)

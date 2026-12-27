@@ -541,7 +541,7 @@ RanInfo:
 
 | field | meaning |
 |---|---|
-| `tool` | the agent's own name for it: `Bash`, `Edit`, `Write`, `Read`, `Grep`, `Glob`, `Agent`, `WebFetch`, an MCP tool's name... for Claude Code; `exec_command`, `apply_patch` (one call per file the patch writes), `shell`... for Codex; `run_shell_command`, `write_file`, `replace`, `read_file`... for Gemini CLI |
+| `tool` | the agent's own name for it: `Bash`, `Edit`, `Write`, `Read`, `Grep`, `Glob`, `Agent`, `WebFetch`, an MCP tool's name... for Claude Code; `exec_command`, `apply_patch` (one call per file the patch writes), `web_search`... for Codex, and `exec` for code that called nothing its log tells of; `run_shell_command`, `write_file`, `replace`, `read_file`... for Gemini CLI |
 | `what` | what it was given, on one line, at most 1,000 characters: the command (a newline shown as `⏎`), the file (relative to the repository when inside it), the pattern, the URL, a subagent's task |
 | `at_ms` | when the agent made the call, by the log's clock |
 | `ok` | `true` or `false`; absent when the log has no result for it (interrupted, or still running when the turn ended) |

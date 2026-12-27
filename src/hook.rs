@@ -493,7 +493,10 @@ fn claude_code_says(e: &Value) -> Option<Said> {
                 own: false,
             }
         }
-        "Stop" => said("done", text("last_assistant_message")),
+        "Stop" => {
+            let last = text("last_assistant_message");
+            said("done", last.map(|last| agentlog::without_paths(&last)))
+        }
         "StopFailure" => said("error", text("last_assistant_message").or(text("error"))),
         "Interrupt" => said("idle", None),
         // `/clear` and `/resume` go on in the same window with another conversation.
@@ -526,7 +529,10 @@ fn codex_says(e: &Value) -> Option<Said> {
                 ..said("blocked", Some(agentlog::asked_of(tool, &e["tool_input"])))
             }
         }
-        "Stop" => said("done", text("last_assistant_message")),
+        "Stop" => {
+            let last = text("last_assistant_message");
+            said("done", last.map(|last| agentlog::without_paths(&last)))
+        }
         "Interrupt" => said("idle", None),
         "SessionEnd" => said("exit", None),
         _ => return None,
@@ -1126,9 +1132,14 @@ mod tests {
         let said = says(asks).unwrap();
         assert_eq!((said.event, said.kind), ("blocked", Some("permission")));
         assert_eq!(said.text.as_deref(), Some("Bash: npm publish"));
-        let stop = json!({"hook_event_name": "Stop", "last_assistant_message": "Fixed."});
+        // It writes the names of files as links to where they are.
+        let last = "Fixed [a.rs](/x/a.rs).";
+        let stop = json!({"hook_event_name": "Stop", "last_assistant_message": last});
         let said = says(stop).unwrap();
-        assert_eq!((said.event, said.text.as_deref()), ("done", Some("Fixed.")));
+        assert_eq!(
+            (said.event, said.text.as_deref()),
+            ("done", Some("Fixed a.rs."))
+        );
         for (event, want) in [
             ("Interrupt", Some("idle")),
             ("SessionEnd", Some("exit")),

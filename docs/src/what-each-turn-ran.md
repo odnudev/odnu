@@ -44,6 +44,9 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   [Odnu's plugin](codex.md), Codex says itself which log is its. When no
   prompt matches (an answer typed at an approval menu opened Gemini CLI's turn, say),
   the turn reads the log the terminal's turns came from so far.
+- **Codex's newer models write code** that calls their tools, several at once at times. The
+  list has what that code called: each command, patch, search and MCP tool, and how it
+  ended. Code that called nothing the log tells of shows as it is, as `exec`.
 - **What a turn gets.** The calls made while it was open, plus any made after the
   turn before ended (by a subagent left running, say), marked as made before the
   turn. Up to 400 calls, each argument up to 1,000 characters on one line, and each
