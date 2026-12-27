@@ -1,9 +1,10 @@
 # Odnu for Claude Code
 
-Undo one Claude Code turn and keep the rest. [Odnu](https://odnu.dev) records every turn as
-a diff, edits made through shell commands included, wherever you run Claude Code: a
-terminal, tmux, an editor, T3 Code. Each turn that changed files ends with an Undo. It is
-free and open source, and your turns stay on your computer.
+[Odnu](https://odnu.dev) is execution infrastructure for AI coding agents: one integration
+to run, observe, review, and recover agent executions. This plugin brings it into Claude
+Code, wherever you run it: a terminal, tmux, an editor, T3 Code. It records every turn as a
+diff, edits made through shell commands included, and each turn that changed files ends with
+an Undo. It is free and open source, and your turns stay on your computer.
 
 ![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](https://odnu.dev/docs/claude-code.png)
 

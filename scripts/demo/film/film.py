@@ -409,7 +409,7 @@ class Film:
             sx = abs(math.cos(angle))
             lockup(ctx, word, colour, 230, WIDTH / 2, 540, jumps, sx)
             font(ctx, SANS_SB, 66)
-            s = "Every agent turn, a diff you can keep or undo."
+            s = "Execution infrastructure for AI coding agents."
             ctx.set_source_rgba(*rgb(BRIGHT, line))
             ctx.move_to(WIDTH / 2 - width(ctx, s) / 2, 720 + (1 - line) * 10)
             ctx.show_text(s)

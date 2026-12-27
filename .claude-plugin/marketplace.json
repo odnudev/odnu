@@ -9,7 +9,7 @@
     {
       "name": "odnu",
       "source": "./plugin",
-      "description": "Undo one Claude Code turn and keep the rest: every turn recorded as a diff, wherever Claude Code runs.",
+      "description": "Execution infrastructure for AI coding agents, in Claude Code: every turn recorded as a diff to review, undo or redo, wherever Claude Code runs.",
       "category": "productivity"
     }
   ]

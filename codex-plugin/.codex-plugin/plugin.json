@@ -1,7 +1,7 @@
 {
   "name": "odnu",
   "version": "1.0.0",
-  "description": "Undo one Codex turn and keep the rest. Odnu records every turn as a diff, edits made through shell commands included, wherever Codex runs.",
+  "description": "Odnu is execution infrastructure for AI coding agents. In Codex, it records every turn as a diff, edits made through shell commands included, to review, undo or redo, wherever Codex runs.",
   "author": {
     "name": "Odnu",
     "url": "https://github.com/odnudev"
@@ -20,7 +20,7 @@
   ],
   "interface": {
     "displayName": "Odnu",
-    "shortDescription": "Undo one Codex turn and keep the rest",
+    "shortDescription": "Execution infrastructure for AI coding agents, in Codex",
     "developerName": "Odnu",
     "category": "Developer Tools",
     "websiteURL": "https://odnu.dev",

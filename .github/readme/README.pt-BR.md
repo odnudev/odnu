@@ -5,10 +5,10 @@
   </picture>
 </h1>
 
-<h3 align="center">Desfaça qualquer turno de um agente.</h3>
+<h3 align="center">Infraestrutura de execução para agentes de código com IA.</h3>
 
 <p align="center">
-  Um multiplexador de terminal para agentes de código em que cada turno é um diff que você pode manter ou desfazer.
+  Uma única integração para executar, observar, revisar e recuperar as execuções dos seus agentes.
 </p>
 
 <p align="center">
@@ -44,19 +44,15 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ## Por que o Odnu
 
-**O tmux mantém seus agentes rodando, mas não consegue desfazer o turno que quebrou algo. O Odnu faz as duas coisas.**
+**Um agente de código pode fazer dez turnos de bom trabalho e um ruim. Com o Odnu, você mantém os dez e desfaz esse um.**
 
-Um agente de código acerta alguns turnos e então um deles quebra alguma coisa. Voltar para logo antes dele dá trabalho: os agentes não fazem commit depois de cada turno, e os checkpoints do Claude Code deixam de fora os arquivos alterados só por comandos de shell e a maioria das edições dos subagentes. O Odnu registra cada turno assim que ele termina.
-
-- **Desfaça um turno, não a sessão.** Cada turno é um diff, incluindo as edições feitas pelo shell. Desfazer restaura só os arquivos daquele turno e não mexe em nada se você editou algum deles depois.
-- **Uma única fila de revisão para todos os agentes.** Claude Code, Codex e Gemini CLI: cada turno com o prompt, o diff, o que ele executou e o seu veredito.
-- **Agentes que continuam rodando** depois que você fecha a janela e mesmo que o próprio Odnu reinicie, seja atualizado ou trave.
-- **O status vem dos próprios agentes.** O Claude Code e o Codex informam o deles por OSC 7501, e o Odnu deduz o de quem não informa. Assim você vê qual precisa de você.
-- **No celular também.** `odnu phone` mostra no seu celular o que precisa de você, todos os terminais e os botões para manter ou desfazer cada turno, por uma rede privada só sua. Ele avisa quando um agente precisa de você e você está longe. [Como](https://odnu.dev/docs/phone.html).
-- **Já usa tmux ou Herdr? Continue com ele.** `odnu wrap -- claude` em qualquer painel registra os turnos daquele agente e não altera a tela dele. [Como](https://odnu.dev/docs/wrap.html).
-- **Claude Code e Codex em qualquer janela, com um plugin.** Ele registra os turnos onde quer que você os use, também no T3 Code. Cada turno que mudou arquivos termina, no Claude Code, com um Undo para clicar e, no Codex, com a mensagem que o desfaz. Como: [Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html).
-- **Um sandbox quando você quiser.** `odnu run --sandbox -- claude` roda o agente em um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) e registra os turnos dele.
-- **Seu repositório intacto.** Os snapshots são árvores do git em uma única ref do próprio Odnu: seus branches, o índice, o HEAD e o `git status` ficam como estavam.
+- **Cada turno é registrado.** O Odnu captura cada turno de um agente assim que ele termina: o prompt, as mudanças nos arquivos e os comandos. Edições feitas pelo shell também contam, incluindo mudanças de subagentes que os checkpoints comuns dos agentes podem deixar passar.
+- **Desfaça um turno, não a sessão.** Cada turno é o seu próprio diff. Desfazer restaura apenas os arquivos daquele turno, sem mexer no resto do trabalho. Se você editou algum deles desde então, o Odnu não toca em nada.
+- **Uma única fila de revisão para todos os agentes.** Claude Code, Codex e Gemini CLI, juntos no mesmo lugar. Cada turno tem seu prompt, diff, comandos e o seu veredito. Revise o trabalho de todos os agentes sem alternar entre os históricos de cada um.
+- **Seus agentes continuam rodando.** Feche o terminal, reinicie o Odnu, atualize-o ou recupere-o de uma falha: seus agentes em execução e as sessões deles continuam lá.
+- **Saiba qual agente precisa de você.** Os agentes informam o próprio status por OSC 7501 quando têm suporte. O Odnu deduz o status dos que não informam. Receba notificações e revise, mantenha ou desfaça pelo celular com `odnu phone`, pela sua própria rede privada. [Como](https://odnu.dev/docs/phone.html).
+- **Se encaixa no jeito como você já trabalha.** Continue com o tmux ou o Herdr. Use `odnu wrap -- claude` para registrar turnos em qualquer painel sem mudar a tela dele ([como](https://odnu.dev/docs/wrap.html)). Use os plugins para Claude Code e Codex para ter Desfazer por turno direto no seu agente ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Rode em um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quando precisar de isolamento.
+- **Seu repositório continua sendo seu.** O Odnu guarda os snapshots como árvores do Git sob uma ref própria. Suas branches, o HEAD, o índice e o estado da árvore de trabalho ficam intactos.
 
 ## Undo, dentro do Claude Code e do Codex
 

@@ -5,10 +5,10 @@
   </picture>
 </h1>
 
-<h3 align="center">Undo for every agent turn.</h3>
+<h3 align="center">Execution infrastructure for AI coding agents.</h3>
 
 <p align="center">
-  A terminal multiplexer for coding agents that makes every turn a diff you can keep or undo.
+  One integration to run, observe, review, and recover agent executions.
 </p>
 
 <p align="center">
@@ -44,36 +44,32 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ## Why Odnu
 
-**tmux keeps your agents running, but it can't undo the turn that broke things. Odnu does
-both.**
+**A coding agent can do ten turns of good work and one bad one. Odnu lets you keep the
+ten and undo the one.**
 
-A coding agent does a few turns of good work, then one turn breaks something. Getting
-back to just before it is messy: agents don't commit after every turn, and Claude Code's
-checkpoints miss files that only shell commands changed, and most edits of subagents.
-Odnu records every turn as it ends.
-
-- **Undo one turn, not the session.** Each turn is a diff, shell edits included. Undo
-  puts back just that turn's files, and touches nothing if you've edited one since.
-- **One review queue for every agent.** Claude Code, Codex and Gemini CLI, each turn
-  with its prompt, its diff, what it ran and your verdict.
-- **Agents that keep running** after you close the window, and through a restart,
-  upgrade or crash of Odnu itself.
-- **Status from the agents themselves.** Claude Code and Codex report theirs over OSC
-  7501, and Odnu infers it for an agent that doesn't, so you see which one needs you.
-- **On your phone too.** `odnu phone` puts what needs you, every terminal, and Keep and
-  Undo for each turn on your phone, over a private network of your own. It buzzes when an
-  agent needs you and you're away. [How](https://odnu.dev/docs/phone.html).
-- **Already use tmux or Herdr? Keep it.** `odnu wrap -- claude` in any pane records that
-  agent's turns, and leaves its screen untouched. [How](https://odnu.dev/docs/wrap.html).
-- **Claude Code and Codex in any window, with a plugin.** It records the turns wherever
-  you run them, T3 Code included. Each one that changed files ends with an Undo to click
-  in Claude Code, and with the message that takes it back in Codex. How:
-  [Claude Code](https://odnu.dev/docs/claude-code.html),
-  [Codex](https://odnu.dev/docs/codex.html).
-- **A sandbox when you want one.** `odnu run --sandbox -- claude` runs the agent in a
-  [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), with its turns recorded.
-- **Your repository untouched.** Snapshots are git trees under one ref of Odnu's own:
-  your branches, index, HEAD and `git status` stay as they were.
+- **Every turn is recorded.** Odnu captures each agent turn as it ends: its prompt, file
+  changes and commands. Shell edits count too, including changes made by subagents that
+  ordinary agent checkpoints can miss.
+- **Undo one turn, not the session.** Each turn is its own diff. Undo restores just that
+  turn's files, without disturbing other work. If you've edited one of them since, Odnu
+  touches nothing.
+- **One review queue for every agent.** Claude Code, Codex and Gemini CLI, together in
+  one place. Every turn has its prompt, diff, commands and your verdict. Review work
+  across agents without switching between their histories.
+- **Your agents keep running.** Close the terminal, restart Odnu, upgrade it, or recover
+  from a crash. Your running agents and their sessions persist.
+- **Know which agent needs you.** Agents report their own status through OSC 7501 where
+  supported. Odnu infers status for agents that don't. Get notified, and review, Keep or
+  Undo from your phone with `odnu phone`, over your own private network.
+  [How](https://odnu.dev/docs/phone.html).
+- **Fits the way you already work.** Keep tmux or Herdr. Use `odnu wrap -- claude` to
+  record turns inside any pane without changing its screen
+  ([how](https://odnu.dev/docs/wrap.html)). Use the Claude Code and Codex plugins to get
+  turn-level Undo directly in your agent ([Claude Code](https://odnu.dev/docs/claude-code.html),
+  [Codex](https://odnu.dev/docs/codex.html)). Run in a
+  [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) when you need isolation.
+- **Your repository stays yours.** Odnu stores snapshots as Git trees under its own ref.
+  Your branches, HEAD, index and working-tree state remain untouched.
 
 ## Undo, inside Claude Code and Codex
 

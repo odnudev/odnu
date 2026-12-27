@@ -5,10 +5,10 @@
   </picture>
 </h1>
 
-<h3 align="center">Jeder Agenten-Turn lässt sich rückgängig machen.</h3>
+<h3 align="center">Ausführungsinfrastruktur für KI-Coding-Agenten.</h3>
 
 <p align="center">
-  Ein Terminal-Multiplexer für Coding-Agenten, der jeden Turn zu einem Diff macht, den du behältst oder rückgängig machst.
+  Eine Integration, um Agentenläufe zu starten, zu beobachten, zu prüfen und wiederherzustellen.
 </p>
 
 <p align="center">
@@ -44,19 +44,15 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ## Warum Odnu
 
-**tmux hält deine Agenten am Laufen, kann aber den Turn nicht rückgängig machen, der etwas kaputt gemacht hat. Odnu kann beides.**
+**Ein Coding-Agent kann zehn Turns gute Arbeit leisten und einen schlechten. Mit Odnu behältst du die zehn und machst den einen rückgängig.**
 
-Ein Coding-Agent arbeitet ein paar Turns lang gut, dann macht einer etwas kaputt. Genau zum Stand davor zurückzukommen ist mühsam: Agenten committen nicht nach jedem Turn, und in den Checkpoints von Claude Code fehlen Dateien, die nur Shell-Befehle geändert haben, und die meisten Änderungen von Subagenten. Odnu zeichnet jeden Turn auf, sobald er endet.
-
-- **Einen Turn rückgängig machen, nicht die Sitzung.** Jeder Turn ist ein Diff, auch mit Änderungen über die Shell. Nur die Dateien dieses Turns werden zurückgesetzt, und gar nichts, wenn du eine davon seitdem bearbeitet hast.
-- **Eine Review-Warteschlange für alle Agenten.** Claude Code, Codex und Gemini CLI: jeder Turn mit Prompt, Diff, ausgeführten Befehlen und deinem Urteil.
-- **Agenten, die weiterlaufen,** wenn du das Fenster schließt, und auch, wenn Odnu selbst neu startet, aktualisiert wird oder abstürzt.
-- **Der Status kommt von den Agenten selbst.** Claude Code und Codex melden ihren über OSC 7501, bei allen anderen leitet Odnu ihn ab. So siehst du, wer dich braucht.
-- **Auch auf dem Handy.** `odnu phone` zeigt dir auf dem Handy, was dich braucht, jedes Terminal und die Knöpfe, mit denen du jeden Turn behältst oder rückgängig machst, über dein eigenes privates Netz. Es meldet sich, wenn ein Agent dich braucht und du nicht am Rechner bist. [So geht’s](https://odnu.dev/docs/phone.html).
-- **Du nutzt schon tmux oder Herdr? Bleib dabei.** `odnu wrap -- claude` zeichnet in jedem Pane die Turns dieses Agenten auf und lässt seinen Bildschirm unverändert. [So geht’s](https://odnu.dev/docs/wrap.html).
-- **Claude Code und Codex in jedem Fenster, mit einem Plugin.** Es zeichnet die Turns auf, wo immer du die beiden benutzt, auch in T3 Code. Jeder, der Dateien geändert hat, endet in Claude Code mit einem Undo zum Anklicken und in Codex mit der Nachricht, die ihn rückgängig macht. So geht’s: [Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html).
-- **Eine Sandbox, wenn du sie willst.** `odnu run --sandbox -- claude` startet den Agenten in einer [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) und zeichnet seine Turns auf.
-- **Dein Repository bleibt unberührt.** Snapshots sind Git-Trees unter einer einzigen, Odnu eigenen Ref: Branches, Index, HEAD und `git status` bleiben, wie sie waren.
+- **Jeder Turn wird aufgezeichnet.** Odnu hält jeden Turn eines Agenten fest, sobald er endet: seinen Prompt, die Dateiänderungen und die Befehle. Änderungen über die Shell zählen auch, einschließlich solcher von Subagenten, die gewöhnliche Agenten-Checkpoints übersehen können.
+- **Einen Turn rückgängig machen, nicht die Sitzung.** Jeder Turn ist ein eigener Diff. Undo setzt nur die Dateien dieses Turns zurück, ohne andere Arbeit zu stören. Hast du eine davon seitdem bearbeitet, rührt Odnu nichts an.
+- **Eine Review-Warteschlange für alle Agenten.** Claude Code, Codex und Gemini CLI an einem Ort. Jeder Turn hat seinen Prompt, seinen Diff, seine Befehle und dein Urteil. Prüfe die Arbeit aller Agenten, ohne zwischen ihren Verläufen zu wechseln.
+- **Deine Agenten laufen weiter.** Schließ das Terminal, starte Odnu neu, aktualisiere es, oder es stürzt ab: Deine laufenden Agenten und ihre Sitzungen bleiben erhalten.
+- **Sieh, welcher Agent dich braucht.** Agenten melden ihren Status selbst über OSC 7501, wo sie es unterstützen. Bei Agenten, die das nicht tun, leitet Odnu ihn ab. Lass dich benachrichtigen, und prüfe Turns auf dem Handy, behalte sie oder mach sie rückgängig, mit `odnu phone` über dein eigenes privates Netz. [So geht’s](https://odnu.dev/docs/phone.html).
+- **Passt dazu, wie du schon arbeitest.** Bleib bei tmux oder Herdr. Mit `odnu wrap -- claude` zeichnest du in jedem Pane Turns auf, ohne seinen Bildschirm zu verändern ([so geht’s](https://odnu.dev/docs/wrap.html)). Mit den Plugins für Claude Code und Codex bekommst du Undo für einzelne Turns direkt in deinem Agenten ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Starte ihn in einer [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), wenn du Isolation brauchst.
+- **Dein Repository bleibt deins.** Odnu speichert Snapshots als Git-Trees unter einer eigenen Ref. Deine Branches, HEAD, der Index und der Zustand des Arbeitsverzeichnisses bleiben unberührt.
 
 ## Undo, direkt in Claude Code und Codex
 

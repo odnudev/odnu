@@ -5,10 +5,10 @@
   </picture>
 </h1>
 
-<h3 align="center">智能体的每一轮，都能撤销。</h3>
+<h3 align="center">面向 AI 编程智能体的执行基础设施。</h3>
 
 <p align="center">
-  面向编程智能体的终端复用器：每一轮都是一份 diff，可以保留，也可以撤销。
+  一次集成，即可运行、观测、审查并恢复智能体的每一次执行。
 </p>
 
 <p align="center">
@@ -44,19 +44,15 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ## 为什么用 Odnu
 
-**tmux 能让智能体一直运行，但撤销不了搞坏代码的那一轮。Odnu 两样都行。**
+**编程智能体可能做了十轮好工作，却有一轮做坏了。Odnu 让你保留那十轮，只撤销那一轮。**
 
-编程智能体顺利完成几轮工作后，某一轮把东西弄坏了。要回到那一轮之前很麻烦：智能体不会每轮都提交，而 Claude Code 的检查点不包含只由 shell 命令修改的文件，也不包含子智能体的大部分修改。Odnu 会在每一轮结束时把它记录下来。
-
-- **撤销一轮，而不是整个会话。** 每一轮都是一份 diff，包括通过 shell 做的修改。撤销只还原这一轮改过的文件；如果之后你改过其中某个文件，它什么都不会动。
-- **所有智能体共用一个审查队列。** Claude Code、Codex 和 Gemini CLI 的每一轮，都带有提示词、diff、执行过的命令和你的结论。
-- **智能体持续运行。** 关闭窗口后不会停，Odnu 自身重启、升级或崩溃时也不会停。
-- **状态来自智能体自己。** Claude Code 和 Codex 通过 OSC 7501 报告状态；对不报告的智能体，Odnu 会推断。谁在等你，一眼就能看到。
-- **手机上也能用。** `odnu phone` 通过你自己的私有网络，把等你处理的事、每个终端，以及每一轮的保留和撤销都放到手机上。你不在电脑前时，有智能体需要你，手机就会提醒你。[用法](https://odnu.dev/docs/phone.html)。
-- **已经在用 tmux 或 Herdr？继续用。** 在任意窗格中运行 `odnu wrap -- claude`，就会记录该智能体的每一轮，屏幕显示保持原样。[用法](https://odnu.dev/docs/wrap.html)。
-- **任意窗口里的 Claude Code 和 Codex，装个插件就行。** 无论在哪里运行它们，包括 T3 Code，插件都会记录每一轮。凡是改动过文件的轮次，在 Claude Code 里末尾有一个 Undo 按钮，点一下就能撤销；在 Codex 里末尾会写明撤销它要发送的消息。用法：[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)。
-- **需要时可以用沙箱。** `odnu run --sandbox -- claude` 在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行智能体，并照样记录每一轮。
-- **不动你的仓库。** 快照是 git tree，保存在 Odnu 自己的一个 ref 下：分支、索引、HEAD 和 `git status` 都保持原样。
+- **每一轮都有记录。** 智能体的每一轮一结束，Odnu 就会记录下来：它的提示、文件改动和执行的命令。通过 shell 做的修改也算在内，包括普通智能体检查点可能漏掉的子智能体改动。
+- **撤销一轮，而不是整个会话。** 每一轮都是独立的 diff。撤销只还原这一轮的文件，不影响其他工作。如果你之后编辑过其中任何一个文件，Odnu 什么都不会动。
+- **所有智能体共用一个审查队列。** Claude Code、Codex 和 Gemini CLI 集中在一处。每一轮都有它的提示、diff、命令和你的判定。审查所有智能体的工作，无需在它们各自的历史之间来回切换。
+- **你的智能体会一直运行。** 关闭终端、重启或升级 Odnu，或从崩溃中恢复，正在运行的智能体和它们的会话都会保留。
+- **知道哪个智能体需要你。** 支持的智能体会通过 OSC 7501 报告自己的状态，不支持的由 Odnu 推断。收到通知后，用 `odnu phone` 在手机上审查、保留或撤销，全程走你自己的私有网络。[用法](https://odnu.dev/docs/phone.html)。
+- **契合你现有的工作方式。** 继续用 tmux 或 Herdr。用 `odnu wrap -- claude` 就能在任意窗格里记录每一轮，而不改变它的画面（[用法](https://odnu.dev/docs/wrap.html)）。用 Claude Code 和 Codex 的插件，直接在智能体里按轮撤销（[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)）。需要隔离时，可以在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行。
+- **仓库仍然是你的。** Odnu 把快照存为 Git 树，放在它自己的 ref 下。你的分支、HEAD、索引和工作区状态都不会被改动。
 
 ## 在 Claude Code 和 Codex 里直接 Undo
 
