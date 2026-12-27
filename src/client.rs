@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone)]
@@ -127,9 +126,7 @@ impl Client {
     }
 
     pub async fn connect(socket: &std::path::Path) -> Result<Client> {
-        let stream = UnixStream::connect(socket).await?;
-        refuse_other_user(&stream, socket)?;
-        let (r, w) = stream.into_split();
+        let (r, w) = crate::ipc::split(crate::ipc::connect(socket).await?);
         Ok(Client::from_io(r, w, None))
     }
 
@@ -138,7 +135,7 @@ impl Client {
         let socket = paths::socket_path(session);
         match Client::connect(&socket).await {
             Ok(c) => return Ok(c),
-            Err(e) if e.is::<OtherUser>() => return Err(e),
+            Err(e) if e.is::<crate::ipc::OtherUser>() => return Err(e),
             Err(_) => {}
         }
         start_server(session)?;
@@ -156,9 +153,7 @@ impl Client {
 
     /// Speak the protocol over a command's stdin/stdout.
     pub async fn via(command: &str) -> Result<Client> {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut child = shell(command)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -172,9 +167,7 @@ impl Client {
     /// `via`, with what the command writes to stderr kept rather than shown: for asking
     /// several machines at once, where an ssh error is worth a line, not a screen.
     pub async fn via_quiet(command: &str) -> Result<Client> {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut child = shell(command)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -253,7 +246,8 @@ impl Client {
     }
 
     /// Send a notification: no id, so no reply. Callable from any thread; it fails
-    /// only once the connection is gone.
+    /// only once the connection is gone. (On Windows, nothing sends one yet.)
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
         let line = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
         self.tx
@@ -271,29 +265,20 @@ impl Client {
     }
 }
 
-/// A socket that another user's process listens on.
-#[derive(Debug)]
-pub struct OtherUser(String);
-
-impl std::fmt::Display for OtherUser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+/// A command line, as this system's shell runs it: `sh -c`, or `cmd /C` on Windows.
+fn shell(command: &str) -> tokio::process::Command {
+    #[cfg(unix)]
+    {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
     }
-}
-
-impl std::error::Error for OtherUser {}
-
-/// Never talk to another user's server: what is typed and shown would go to them.
-pub fn refuse_other_user(stream: &UnixStream, socket: &std::path::Path) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    if let Some(uid) = paths::other_user(stream.as_raw_fd())? {
-        return Err(OtherUser(format!(
-            "{} belongs to uid {uid}, another user; not using it",
-            socket.display()
-        ))
-        .into());
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.arg("/C").raw_arg(command);
+        cmd
     }
-    Ok(())
 }
 
 /// The terminal this process works for: the one it runs in, or that of the agent, in a
@@ -303,7 +288,7 @@ pub fn refuse_other_user(stream: &UnixStream, socket: &std::path::Path) -> Resul
 pub async fn own_terminal(client: &Client) -> Option<TerminalInfo> {
     let listed = client.call("terminal.list", json!({})).await.ok()?;
     let all: Vec<TerminalInfo> = serde_json::from_value(listed).ok()?;
-    let mut above = Some(std::os::unix::process::parent_id());
+    let mut above = Some(crate::sys::parent_id());
     for _ in 0..64 {
         let Some(pid) = above.filter(|p| *p > 1) else {
             break;
@@ -330,7 +315,6 @@ pub fn start_server(session: &str) -> Result<()> {
 /// The same, in the environment given instead of this process's own, but for where
 /// Odnu keeps its files.
 pub fn start_server_in(session: &str, env: Option<HashMap<String, String>>) -> Result<()> {
-    use std::os::unix::process::CommandExt;
     let dir = paths::runtime_dir();
     paths::ensure_private_dir(&dir)?;
     let log = std::fs::OpenOptions::new()
@@ -351,13 +335,7 @@ pub fn start_server_in(session: &str, env: Option<HashMap<String, String>>) -> R
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().context("starting the server")?;
+    let mut child = crate::sys::spawn_detached(&mut cmd).context("starting the server")?;
     // Reap it if it ever exits while we are still around.
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -371,8 +349,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_after_the_server_hung_up_fails_instead_of_waiting() {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        let (r, w) = ours.into_split();
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(ours);
         let client = Client::from_io(r, w, None);
         drop(theirs);
         // The client hears the hang-up before it makes its call, as when a server

@@ -15,7 +15,6 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -490,8 +489,7 @@ pub fn find_desktop(
 }
 
 pub(crate) fn runnable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    crate::sys::runnable(p).is_some()
 }
 
 /// What Windows runs for an `odnu:` link (`click::handlers`), in this distro, as this
@@ -672,11 +670,12 @@ fn command(way: &Way, n: &Note, env: &[(String, String)]) -> Command {
     } else if let Some(home) = home.filter(|h| h.is_dir()) {
         c.current_dir(home);
     }
-    c.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        // What goes wrong is in the server's log.
-        .stderr(Stdio::inherit())
-        .process_group(0);
+    crate::sys::own_group(
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            // What goes wrong is in the server's log.
+            .stderr(Stdio::inherit()),
+    );
     c
 }
 
@@ -801,7 +800,7 @@ impl Lane {
                 true
             }
             Ok(None) if started.elapsed() > TIMEOUT => {
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                crate::sys::kill_group(child.id());
                 let _ = child.wait();
                 eprintln!(
                     "notify: {} still ran after {}s, ended",
@@ -1358,6 +1357,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_command_runs_with_the_notification_in_its_environment() {
         let dir = std::env::temp_dir().join(format!("odnu-notify-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1413,6 +1413,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn each_way_sends_in_the_order_things_happened_however_long_one_takes() {
         let dir = std::env::temp_dir().join(format!("odnu-notify-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

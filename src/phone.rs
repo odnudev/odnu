@@ -1094,7 +1094,6 @@ impl Phone {
 
     /// Write down what a phone did, and never what it typed.
     fn record(&self, who: &Paired, method: &str, params: &Value, failed: Option<&str>) {
-        use std::os::unix::fs::OpenOptionsExt;
         let mut entry =
             json!({"at_ms": now_ms(), "phone": who.id, "name": who.name, "did": method});
         for (k, v) in params.as_object().into_iter().flatten() {
@@ -1117,10 +1116,7 @@ impl Phone {
             .parent()
             .map_or(Ok(()), paths::ensure_private_dir)
             .and_then(|()| {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
+                crate::sys::private(std::fs::OpenOptions::new().append(true).create(true))
                     .open(&self.log)
             })
             .and_then(|mut f| writeln!(f, "{entry}"));
@@ -1267,13 +1263,7 @@ fn lighter(turn: &mut Value) {
 
 /// This machine's name, without the network's part of it.
 fn machine() -> String {
-    let mut buf = [0u8; 256];
-    let got = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
-    let name = match got {
-        0 => String::from_utf8_lossy(&buf[..buf.iter().position(|b| *b == 0).unwrap_or(0)])
-            .into_owned(),
-        _ => String::new(),
-    };
+    let name = crate::sys::hostname().unwrap_or_default();
     match name.split('.').next().unwrap_or("") {
         "" => "this computer".into(),
         short => short.into(),

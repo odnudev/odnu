@@ -378,10 +378,15 @@ pub fn differ(repo: &Repo, a: &str, b: &str, paths: &[String]) -> Result<Vec<Str
         .collect())
 }
 
-fn write_blob(repo: &Repo, sha: &str, mode: &str, dest: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// Write `path` as `sha` has it, the way a checkout writes it: with the line endings and
+/// filters the repository asks for there. A snapshot took those away, as `git add` does:
+/// a file with Windows's line endings, in a repository that keeps them so, gets them back.
+fn write_blob(repo: &Repo, path: &str, sha: &str, mode: &str, dest: &Path) -> Result<()> {
     let mut c = git(&repo.root, None);
-    c.args(["cat-file", "blob", sha]);
+    match mode {
+        "120000" => c.args(["cat-file", "blob", sha]),
+        _ => c.args(["cat-file", "--filters", &format!("--path={path}"), sha]),
+    };
     let bytes = run(c, "cat-file")?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -392,9 +397,11 @@ fn write_blob(repo: &Repo, sha: &str, mode: &str, dest: &Path) -> Result<()> {
         }
         std::fs::remove_file(dest)?;
     }
+    // A link. Windows makes links only with a setting most people don't have, so there
+    // it is a file that holds where the link pointed, as git itself leaves it there.
+    #[cfg(unix)]
     if mode == "120000" {
-        use std::os::unix::ffi::OsStrExt;
-        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&bytes), dest)?;
+        std::os::unix::fs::symlink(crate::sys::path_from_bytes(&bytes), dest)?;
         return Ok(());
     }
     let tmp = dest.with_file_name(format!(
@@ -402,10 +409,7 @@ fn write_blob(repo: &Repo, sha: &str, mode: &str, dest: &Path) -> Result<()> {
         dest.file_name().unwrap_or_default().to_string_lossy()
     ));
     std::fs::write(&tmp, &bytes)?;
-    std::fs::set_permissions(
-        &tmp,
-        std::fs::Permissions::from_mode(if mode == "100755" { 0o755 } else { 0o644 }),
-    )?;
+    crate::sys::set_mode(&tmp, if mode == "100755" { 0o755 } else { 0o644 })?;
     std::fs::rename(&tmp, dest)?;
     Ok(())
 }
@@ -439,7 +443,7 @@ pub fn restore(
         let dest = repo.root.join(path);
         match entries.get(path) {
             Some((mode, _)) if mode == "160000" => out.skipped.push(format!("{path} (submodule)")),
-            Some((mode, sha)) => match write_blob(repo, sha, mode, &dest) {
+            Some((mode, sha)) => match write_blob(repo, path, sha, mode, &dest) {
                 Ok(()) => out.restored.push(path.clone()),
                 Err(e) => out.skipped.push(format!("{path} ({e})")),
             },
@@ -586,6 +590,9 @@ mod tests {
             let scratch = dir.join(".scratch");
             fs::create_dir_all(&scratch).unwrap();
             sh(&dir, &["git", "init", "-q"]);
+            // Files as they were written, whatever line endings this system's git gives
+            // them (Git for Windows writes `\r\n` where it was set up to).
+            sh(&dir, &["git", "config", "core.autocrlf", "false"]);
             fs::write(dir.join(".gitignore"), ".scratch/\ntarget/\n").unwrap();
             fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
             if commit {
@@ -723,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn undo_puts_files_back_and_redo_reapplies_them() {
         use std::os::unix::fs::PermissionsExt;
         let r = TempRepo::new(true);
@@ -799,6 +807,29 @@ mod tests {
     }
 
     #[test]
+    fn a_file_comes_back_with_the_line_endings_a_checkout_gives_it() {
+        let r = TempRepo::new(true);
+        sh(&r.dir, &["git", "config", "core.autocrlf", "true"]);
+        r.write("notes.txt", "one\r\ntwo\r\n");
+        let base = r.snap();
+        r.write("notes.txt", "changed\r\n");
+        let head = r.snap();
+        let paths = vec!["notes.txt".to_string()];
+        restore(&r.repo(), &r.scratch, &base.tree, &head.tree, &paths, false).unwrap();
+        assert_eq!(r.read("notes.txt").unwrap(), "one\r\ntwo\r\n");
+        // A file kept as it is comes back as it is.
+        sh(&r.dir, &["git", "config", "core.autocrlf", "false"]);
+        r.write("lf.txt", "one\ntwo\n");
+        let base = r.snap();
+        r.write("lf.txt", "changed\n");
+        let head = r.snap();
+        let paths = vec!["lf.txt".to_string()];
+        restore(&r.repo(), &r.scratch, &base.tree, &head.tree, &paths, false).unwrap();
+        assert_eq!(r.read("lf.txt").unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn symlinks_round_trip() {
         let r = TempRepo::new(true);
         let base = r.snap();
@@ -818,12 +849,18 @@ mod tests {
     fn paths_with_glob_characters_are_literal() {
         let r = TempRepo::new(true);
         let base = r.snap();
-        r.write("weird [1]*.txt", "x\n");
+        // Windows takes no `*` in a name; `[1]` alone is a pattern that matches too.
+        let weird = if cfg!(windows) {
+            "weird [1]x.txt"
+        } else {
+            "weird [1]*.txt"
+        };
+        r.write(weird, "x\n");
         r.write("weird 1x.txt", "should stay\n");
         let head = r.snap();
-        let paths = vec!["weird [1]*.txt".to_string()];
+        let paths = vec![weird.to_string()];
         restore(&r.repo(), &r.scratch, &base.tree, &head.tree, &paths, true).unwrap();
-        assert!(r.read("weird [1]*.txt").is_none());
+        assert!(r.read(weird).is_none());
         assert_eq!(r.read("weird 1x.txt").unwrap(), "should stay\n");
     }
 

@@ -124,10 +124,7 @@ pub fn command(
 
 /// Make `dir`, and what leads to it, for its owner alone.
 fn own_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
+    crate::sys::private_dir(std::fs::DirBuilder::new().recursive(true))
         .create(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
@@ -247,7 +244,6 @@ fn without(name: &str) -> String {
 /// each replaced whole, as a hook in another sandbox may be running it. False for a
 /// Mac's `termaxa`, which no sandbox can run.
 fn put_tools(dir: &Path, termaxa: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
     let program = std::fs::read(termaxa)?;
     // Mach-O, for one processor or for several.
     if program.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
@@ -267,7 +263,7 @@ fn put_tools(dir: &Path, termaxa: &Path) -> std::io::Result<bool> {
         }
         let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
         std::fs::write(&tmp, bytes)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        crate::sys::set_mode(&tmp, mode)?;
         std::fs::rename(&tmp, &file)?;
     }
     Ok(true)
@@ -456,7 +452,7 @@ pub fn logs(labels: &BTreeMap<String, String>) -> Option<PathBuf> {
     Some(logs_dir(&paths::state_dir(), of(labels)?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -284,7 +284,6 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> (Arc<Mutex<Vec<u8>>>, mps
 /// outside every terminal: Odnu's variables from the server's own start are not
 /// passed on, so nothing it runs reports on a terminal it isn't in.
 pub fn run(cfg: &ReviewConfig, cwd: &Path, input: String) -> Result<String, String> {
-    use std::os::unix::process::CommandExt;
     let (program, args) = cfg
         .command
         .split_first()
@@ -292,13 +291,14 @@ pub fn run(cfg: &ReviewConfig, cwd: &Path, input: String) -> Result<String, Stri
     if !cwd.is_dir() {
         return Err(format!("{} is gone", cwd.display()));
     }
-    let mut child = command(program, args, cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
+    let mut child = crate::sys::own_group(
+        command(program, args, cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .map_err(|e| format!("{program}: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
@@ -312,7 +312,7 @@ pub fn run(cfg: &ReviewConfig, cwd: &Path, input: String) -> Result<String, Stri
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                crate::sys::kill_group(child.id());
                 let _ = child.wait();
                 break Err(format!(
                     "it took over {}s, and was stopped",
@@ -466,6 +466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_command_gets_the_input_and_one_that_fails_or_hangs_says_why() {
         let dir = std::env::temp_dir();
         let cfg = |argv: &[&str], timeout| ReviewConfig {

@@ -105,7 +105,7 @@ fn repo_of(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let (Some(root), Some(common)) = (lines.next(), lines.next()) else {
         return Err(format!("{} is not in a git repository", dir.display()));
     };
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let canon = |p: &str| crate::sys::real(p).unwrap_or_else(|_| PathBuf::from(p));
     Ok((canon(root), canon(common)))
 }
 
@@ -133,7 +133,7 @@ pub fn project_root(dir: &Path) -> Option<PathBuf> {
             return Some(at.to_path_buf());
         };
         let common = gitdir.join(common.trim());
-        let common = std::fs::canonicalize(&common).unwrap_or(common);
+        let common = crate::sys::real(&common).unwrap_or(common);
         // `REPO/.git` names REPO; a bare repository is its own folder.
         return match common.file_name() {
             Some(n) if n == ".git" => common.parent().map(Path::to_path_buf),
@@ -147,7 +147,7 @@ pub fn project_root(dir: &Path) -> Option<PathBuf> {
 /// its own from the commit checked out there, or found from an earlier run. A folder
 /// of that name that is something else is refused.
 pub fn ensure(cwd: &Path, name: &str) -> Result<Made, String> {
-    let cwd = std::fs::canonicalize(cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
+    let cwd = crate::sys::real(cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
     let (root, common) = repo_of(&cwd)?;
     let rel = cwd
         .strip_prefix(&root)
@@ -207,7 +207,7 @@ pub fn ensure(cwd: &Path, name: &str) -> Result<Made, String> {
     let mut status = git(&root);
     status.args(["status", "--porcelain", "--untracked-files=normal"]);
     let dirty = out(status).is_ok_and(|s| !s.is_empty());
-    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let dir = crate::sys::real(&dir).unwrap_or(dir);
     Ok(Made {
         cwd: inside(&dir, &rel),
         root: dir,
@@ -665,6 +665,11 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "{args:?}");
+        // Files as they were written, whatever line endings this system's git gives them
+        // (Git for Windows writes `\r\n` where it was set up to).
+        if args.starts_with(&["git", "init"]) {
+            sh(dir, &["git", "config", "core.autocrlf", "false"]);
+        }
     }
 
     /// A tree of what is in `dir` now, as a snapshot would be (not ignored files).
@@ -708,7 +713,7 @@ mod tests {
                 "init",
             ],
         );
-        let repo = fs::canonicalize(&repo).unwrap();
+        let repo = crate::sys::real(&repo).unwrap();
         assert_eq!(project_root(&repo), Some(repo.clone()));
         assert_eq!(project_root(&repo.join("src/deep")), Some(repo.clone()));
         // A worktree Odnu makes beside it, and a folder in it.
@@ -837,6 +842,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_worktree_is_made_beside_the_repository_and_found_again() {
         let base = std::env::temp_dir().join(format!("odnu-wt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -875,7 +881,7 @@ mod tests {
         sh(&repo, &["chmod", "+x", hook.to_str().unwrap()]);
         let made = ensure(&repo.join("src"), "alpha").unwrap();
         assert!(!base.join("ran").exists(), "a hook ran");
-        let base = fs::canonicalize(&base).unwrap();
+        let base = crate::sys::real(&base).unwrap();
         assert_eq!(made.root, base.join("app.worktrees/alpha"));
         assert_eq!(made.cwd, base.join("app.worktrees/alpha/src"));
         assert_eq!(made.branch, "odnu/alpha");
@@ -1178,7 +1184,7 @@ mod tests {
         // A worktree that never changed anything goes too.
         assert_eq!(remove_if_merged(&idle, &repo, "odnu/idle", None), Ok(None));
         assert!(!base.join("app.worktrees").exists());
-        assert_eq!(main_checkout(&repo), Some(fs::canonicalize(&repo).unwrap()));
+        assert_eq!(main_checkout(&repo), Some(crate::sys::real(&repo).unwrap()));
         let _ = fs::remove_dir_all(&base);
     }
 }

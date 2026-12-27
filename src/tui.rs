@@ -4308,6 +4308,11 @@ impl Ui {
 }
 
 pub async fn run(client: Client, opts: Options) -> Result<i32> {
+    if cfg!(windows) {
+        anyhow::bail!(
+            "odnu ui isn't on Windows yet. Your agents' turns are there with odnu turns, odnu diff and odnu undo"
+        );
+    }
     let mut notes = client.take_notes();
     let (history, instance, terms) = greet(&client).await?;
     let clicked = match opts.clicks {
@@ -4464,7 +4469,7 @@ async fn event_loop(
 ) -> Result<i32> {
     let mut stdin = tokio::io::stdin();
     let mut buf = vec![0u8; 8192];
-    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    let mut winch = crate::sys::Resizes::new()?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut prefix = false;
     let mut dirty = true;
@@ -4526,7 +4531,7 @@ async fn event_loop(
                 }
                 dirty = true;
             }
-            _ = winch.recv() => {
+            _ = winch.next() => {
                 ui.fit().await;
                 terminal.autoresize()?;
                 dirty = true;

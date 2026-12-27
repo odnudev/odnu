@@ -220,7 +220,6 @@ pub struct Ran {
 /// Runs `check` in `dir`, with only `env`, for at most its timeout: what was printed
 /// goes to a file, of which the end is kept.
 pub fn run(check: &Check, dir: &Path, env: &[(String, String)]) -> Ran {
-    use std::os::unix::process::CommandExt;
     let started = std::time::Instant::now();
     let ran = |passed: bool, how: String, tail: String| Ran {
         name: check.name.clone(),
@@ -242,16 +241,17 @@ pub fn run(check: &Check, dir: &Path, env: &[(String, String)]) -> Ran {
         Ok(f) => f,
         Err(e) => return ran(false, format!("not run: {e}"), String::new()),
     };
-    let child = std::process::Command::new(&check.run[0])
-        .args(&check.run[1..])
-        .current_dir(dir)
-        .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .process_group(0)
-        .spawn();
+    let child = crate::sys::own_group(
+        std::process::Command::new(&check.run[0])
+            .args(&check.run[1..])
+            .current_dir(dir)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(err),
+    )
+    .spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -275,7 +275,7 @@ pub fn run(check: &Check, dir: &Path, env: &[(String, String)]) -> Ran {
             }
             Ok(None) if started.elapsed() > limit => {
                 // It, and all it started.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                crate::sys::kill_group(child.id());
                 let _ = child.wait();
                 break Some(format!("didn't finish in {} s", check.timeout));
             }
@@ -342,6 +342,7 @@ pub fn note(hits: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     #[test]
@@ -375,6 +376,7 @@ files = ["antt-project.json"]
 
     /// A repository in a folder of its own, with `files` committed, and the tree of
     /// what's there now after `then` runs in it: the trees before and after.
+    #[cfg(unix)]
     fn changed(name: &str, files: &[(&str, &str)], then: &str) -> (PathBuf, String, String) {
         let dir = std::env::temp_dir().join(format!("odnu-flags-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -406,7 +408,9 @@ files = ["antt-project.json"]
         (dir, a, b)
     }
 
+    #[cfg(unix)]
     const CONTRACT: &str = "pub fn at(v: &Vec, i: usize) -> u8\n    ensures { result == get v i }\n{\n    v.data[i]\n}\n";
+    #[cfg(unix)]
     const FLAGS: &str = r#"
 [[flag]]
 why = "a contract changed"
@@ -419,6 +423,7 @@ files = ["antt-project.json"]
 "#;
 
     #[test]
+    #[cfg(unix)]
     fn a_turn_is_checked_against_the_lines_and_files_the_flags_watch() {
         let files = [
             ("src/vec.rt", CONTRACT),

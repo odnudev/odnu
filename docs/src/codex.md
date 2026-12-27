@@ -116,7 +116,8 @@ off: look for `hooks = false` under `[features]` in Codex's `config.toml`.
 - **A button.** Codex lets no plugin draw one in its window.
 - **A question Codex asks you** in a window of its own doesn't show in Odnu as something that
   needs you. A permission does.
-- **Windows without WSL**: Odnu itself doesn't run there yet. The hooks do nothing there.
+- **Windows without WSL**: not yet. Odnu runs there, but the plugin's hooks do nothing there
+  yet.
 - **Codex in the cloud, or on another machine**: install Odnu and the plugin where it runs.
 - It is tested with Codex 0.148.0 to 0.180.0 in a terminal and with `codex exec`, and in T3
   Code 0.1.18, in its web page, each with a stand-in for the model, and has been used with

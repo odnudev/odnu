@@ -151,7 +151,7 @@ mods but its own.
 
 ## What it doesn't do
 
-- Windows without WSL: Odnu itself doesn't run there yet.
+- Windows without WSL: not yet. Odnu runs there, but the plugin isn't set up for it yet.
 - Claude Code in the cloud, or on another machine: install Odnu and the plugin where it
   runs.
 - It is tested with Claude Code in a terminal, with `claude -p`, and in T3 Code 0.1.18, in its

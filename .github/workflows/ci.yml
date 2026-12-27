@@ -70,6 +70,25 @@ jobs:
           ODNU_INSTALL_DIR="$RUNNER_TEMP/latest" sh < install.sh
           "$RUNNER_TEMP/latest/odnu" --version
 
+  # Windows itself, without WSL, where Odnu records agents in windows of their own. Its own
+  # terminals are Unix only for now, and so are their tests (tests/e2e.rs).
+  windows:
+    name: test (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      # The files as they are in the repository, with Unix line endings, as on the others.
+      - name: Line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --release --locked --no-fail-fast
+
   # How the page for a phone draws a terminal, and shows what it is told while it isn't
   # open: its scripts run in a browser, and here in the Node the runner has.
   page:

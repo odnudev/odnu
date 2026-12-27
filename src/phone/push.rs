@@ -11,8 +11,6 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use ring::{aead, agreement, digest, hkdf};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -245,7 +243,8 @@ pub async fn send(
 
 /// A POST with curl, and the status and the first words it was answered with. The address
 /// and the signature go to curl on its standard input, not on its command line, which
-/// every user of this machine can read, and the body through a pipe of its own.
+/// every user of this machine can read, and the body through a pipe of its own (on
+/// Windows, a file of this user's own).
 async fn post(
     endpoint: &str,
     signed: &str,
@@ -256,11 +255,7 @@ async fn post(
         std::io::ErrorKind::NotFound => "that takes `curl`, which isn't on this computer".into(),
         _ => format!("curl: {e}"),
     };
-    // A pipe has room for all of it (it is under 4,096 bytes), so nothing waits here.
-    let (body_out, mut body_in) = std::io::pipe().map_err(failed)?;
-    body_in.write_all(&body).map_err(failed)?;
-    drop(body_in);
-    let from = body_out.as_raw_fd();
+    let body = Body::new(&body).map_err(failed)?;
     // Urgent, or a phone that sleeps hears of it when it next wakes by itself.
     let asked = format!(
         "url = \"{endpoint}\"\nheader = \"Authorization: {signed}\"\n\
@@ -273,21 +268,16 @@ async fn post(
     let mut curl = tokio::process::Command::new("curl");
     curl.args(["-q", "-sS", "--max-time", &within])
         .args(["-w", "\n%{http_code}", "--data-binary"])
-        .arg(format!("@/dev/fd/{from}"))
+        .arg(body.arg())
         .args(["-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // The pipe stays open past the exec, in curl alone.
-    unsafe {
-        curl.pre_exec(move || match libc::fcntl(from, libc::F_SETFD, 0) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
+    body.hand_to(&mut curl);
     let mut child = curl.spawn().map_err(failed)?;
-    drop(body_out);
+    #[cfg(unix)]
+    drop(body);
     let mut stdin = child.stdin.take().expect("it was piped");
     stdin.write_all(asked.as_bytes()).await.map_err(failed)?;
     drop(stdin);
@@ -300,6 +290,67 @@ async fn post(
     match status.parse() {
         Ok(status @ 100..) if out.status.success() => Ok((status, first_words(said))),
         _ => Err(first_words(&String::from_utf8_lossy(&out.stderr))),
+    }
+}
+
+/// Where curl reads a message's body from: a pipe, which stays open past the exec in curl
+/// alone. A pipe has room for all of it (it is under 4,096 bytes), so nothing waits.
+#[cfg(unix)]
+struct Body(std::io::PipeReader);
+
+#[cfg(unix)]
+impl Body {
+    fn new(body: &[u8]) -> std::io::Result<Body> {
+        use std::io::Write;
+        let (out, mut into) = std::io::pipe()?;
+        into.write_all(body)?;
+        Ok(Body(out))
+    }
+
+    fn arg(&self) -> String {
+        use std::os::fd::AsRawFd;
+        format!("@/dev/fd/{}", self.0.as_raw_fd())
+    }
+
+    fn hand_to(&self, curl: &mut tokio::process::Command) {
+        use std::os::fd::AsRawFd;
+        let from = self.0.as_raw_fd();
+        unsafe {
+            curl.pre_exec(move || match libc::fcntl(from, libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+    }
+}
+
+/// On Windows, a file in Odnu's own folder, gone once curl has read it.
+#[cfg(windows)]
+struct Body(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Body {
+    fn new(body: &[u8]) -> std::io::Result<Body> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = crate::paths::runtime_dir();
+        let path = dir.join(format!("push-{}-{n}.body", std::process::id()));
+        crate::paths::write_private(&path, body)?;
+        Ok(Body(path))
+    }
+
+    fn arg(&self) -> String {
+        format!("@{}", self.0.display())
+    }
+
+    fn hand_to(&self, _: &mut tokio::process::Command) {}
+}
+
+#[cfg(windows)]
+impl Drop for Body {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 

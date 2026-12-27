@@ -1,6 +1,8 @@
 //! End-to-end tests against a real server process, through the public CLI and
 //! the raw protocol. Each test gets its own runtime directory and server.
-//! Needs `sh`, `base64` and `python3` on PATH.
+//! Needs `sh`, `base64` and `python3` on PATH. Unix only: `tests/windows.rs` has
+//! Windows's.
+#![cfg(unix)]
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

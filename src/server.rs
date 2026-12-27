@@ -19,6 +19,7 @@ use crate::review::Keep;
 use crate::sandbox;
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
+use crate::sys::{AsRawFd, OwnedFd};
 use crate::term::{Effect, Emulator, mouse_bytes};
 use crate::termaxa;
 use crate::visible;
@@ -29,14 +30,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 
 mod outside;
@@ -767,7 +768,7 @@ struct Term {
     /// The holder keeping the program alive across server restarts: where it listens,
     /// and the connection to it while this server has the terminal.
     holder: Option<PathBuf>,
-    link: Option<std::os::unix::net::UnixStream>,
+    link: Option<crate::sys::LinkStream>,
     /// Writing here stops the reader, to hand the terminal back to its holder; `idle`
     /// then says the reader reads no more.
     reader_stop: Option<OwnedFd>,
@@ -2056,6 +2057,7 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
 /// Make a program in its holder's terminal this terminal's: read its output, pass it
 /// input, and hear from the holder when it ends. Output that came while no server was
 /// there goes first, then its end if it ended meanwhile.
+#[cfg(unix)]
 fn take_held(shared: &Shared, core: &mut Core, id: u64, held: hold::Held) -> Result<()> {
     let t = core
         .terms
@@ -2124,8 +2126,15 @@ fn take_held(shared: &Shared, core: &mut Core, id: u64, held: hold::Held) -> Res
     Ok(())
 }
 
+/// No holder on Windows hands a terminal over.
+#[cfg(windows)]
+fn take_held(_: &Shared, _: &mut Core, _: u64, held: hold::Held) -> Result<()> {
+    match held.pty {}
+}
+
 /// Read the program's output until its terminal closes, or until `stop` is written
 /// (the terminal goes back to its holder, which reads on from where this left off).
+#[cfg(unix)]
 fn reader_loop(
     shared: Shared,
     id: u64,
@@ -2173,6 +2182,7 @@ fn reader_loop(
 /// Hear from the holder how the program ended, and let it go once that's recorded. A
 /// link that closes without a word means the holder is gone (or this server let the
 /// terminal go): the program then ends when its terminal closes.
+#[cfg(unix)]
 fn link_loop(
     shared: Shared,
     id: u64,
@@ -2205,6 +2215,7 @@ fn link_loop(
 
 /// Every process in the terminal's session (Linux and macOS), so background jobs and
 /// job-control groups go too. Elsewhere, the process group.
+#[cfg(unix)]
 fn session_members(leader: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
@@ -2258,6 +2269,7 @@ fn session_members(leader: u32) -> Vec<i32> {
     }
 }
 
+#[cfg(unix)]
 fn signal_session(leader: u32, sig: i32) {
     if leader == 0 {
         return;
@@ -2268,7 +2280,16 @@ fn signal_session(leader: u32, sig: i32) {
     unsafe { libc::kill(-(leader as i32), sig) };
 }
 
+/// On Windows, at once, with everything each started.
+#[cfg(windows)]
+async fn end_sessions(leaders: Vec<u32>) {
+    for leader in leaders {
+        crate::sys::kill_group(leader);
+    }
+}
+
 /// HUP, then TERM after 1s, then KILL after 2s, to everything in the session.
+#[cfg(unix)]
 async fn end_sessions(leaders: Vec<u32>) {
     if leaders.is_empty() {
         return;
@@ -3276,10 +3297,16 @@ fn name_of(argv: &[String]) -> Option<String> {
 
 /// The process in front in a terminal: the leader of its PTY's foreground process
 /// group, as tmux reads it.
+#[cfg(unix)]
 fn front_of(pty: &OwnedFd) -> Option<i32> {
     // SAFETY: tcgetpgrp only reads, from a descriptor the terminal keeps open.
     let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
     (group > 0).then_some(group)
+}
+
+#[cfg(windows)]
+fn front_of(pty: &OwnedFd) -> Option<i32> {
+    match *pty {}
 }
 
 /// A process's name, by [`name_of`] from its command line.
@@ -3321,9 +3348,9 @@ fn foreground_name(pty: &OwnedFd) -> Option<String> {
 /// ([`worktree::project_root`]), or the folder itself when it is in none. Named after
 /// its folder, `~` for the home folder.
 fn project_for(dir: &Path) -> ProjectInfo {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = crate::sys::real(dir).unwrap_or_else(|_| dir.to_path_buf());
     let root = worktree::project_root(&dir).unwrap_or(dir);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = paths::home_in(|k| std::env::var(k).ok());
     let name = match root.file_name() {
         _ if home.as_deref() == Some(root.as_path()) => "~".to_string(),
         Some(n) => n.to_string_lossy().into_owned(),
@@ -4441,8 +4468,11 @@ async fn wait_task(
     }
 }
 
-async fn handle_conn(shared: Shared, stream: UnixStream, shutdown: Arc<Notify>) {
-    let (rd, wr) = stream.into_split();
+async fn handle_conn<R, W>(shared: Shared, rd: R, wr: W, shutdown: Arc<Notify>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (tx, mut rx) = mpsc::channel::<String>(256);
     let writer = tokio::spawn(async move {
         let mut wr = tokio::io::BufWriter::new(wr);
@@ -7607,6 +7637,16 @@ impl Core {
     }
 }
 
+/// Tell a terminal's reader to stop reading.
+fn stop_reader(stop: &OwnedFd) {
+    #[cfg(unix)]
+    unsafe {
+        libc::write(stop.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1)
+    };
+    #[cfg(windows)]
+    match *stop {}
+}
+
 /// Stop reading every terminal, write down what each shows, and hand each back to its
 /// holder, which keeps the program running and reads on from where this server
 /// stopped. Returns how many were handed back.
@@ -7618,8 +7658,7 @@ async fn let_go(shared: &Shared) -> usize {
         core.terms
             .values()
             .filter_map(|t| {
-                let stop = t.reader_stop.as_ref()?;
-                unsafe { libc::write(stop.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1) };
+                stop_reader(t.reader_stop.as_ref()?);
                 t.reader_idle.clone()
             })
             .collect()
@@ -7991,26 +8030,22 @@ fn start_services(shared: &Shared) {
 /// stopping (letting its terminals go) waits for it; one started while another listens
 /// leaves at once.
 async fn take_lock(socket: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = socket.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let file = crate::sys::private(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
+    .open(&path)
+    .with_context(|| format!("open {}", path.display()))?;
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if crate::sys::try_lock(&file).with_context(|| format!("lock {}", path.display()))? {
             return Ok(file);
         }
-        let e = std::io::Error::last_os_error();
-        if !matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
-            return Err(e).with_context(|| format!("lock {}", path.display()));
-        }
-        if UnixStream::connect(socket).await.is_ok() {
+        if crate::ipc::answers(socket).await {
             anyhow::bail!("a server is already listening on {}", socket.display());
         }
         if Instant::now() > until {
@@ -8026,18 +8061,10 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     paths::check_socket_room(&socket)?;
     paths::ensure_private_dir(dir)?;
     let _lock = take_lock(&socket).await?;
-    if socket.exists() {
-        if UnixStream::connect(&socket).await.is_ok() {
-            anyhow::bail!("a server is already listening on {}", socket.display());
-        }
-        std::fs::remove_file(&socket)?;
+    if crate::ipc::answers(&socket).await {
+        anyhow::bail!("a server is already listening on {}", socket.display());
     }
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let listener = crate::ipc::Listener::bind(&socket)?;
     let config = crate::supervise::load_config(&paths::config_path()).unwrap_or_else(|e| {
         eprintln!("config: {e:#}; continuing without it");
         Config::default()
@@ -8269,27 +8296,22 @@ pub async fn run_server(socket: PathBuf) -> Result<()> {
     });
 
     let shutdown = Arc::new(Notify::new());
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut stops = crate::sys::Stops::new()?;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                // The socket's permissions keep other users out; this keeps them out
-                // even if those permissions are loosened.
-                Ok((stream, _)) => match paths::other_user(stream.as_raw_fd()) {
-                    Ok(None) => { tokio::spawn(handle_conn(shared.clone(), stream, shutdown.clone())); }
-                    Ok(Some(uid)) => eprintln!("refused a connection from uid {uid}, another user"),
-                    Err(e) => eprintln!("refused a connection: {e}"),
-                },
+                Ok(stream) => {
+                    let (rd, wr) = crate::ipc::split(stream);
+                    tokio::spawn(handle_conn(shared.clone(), rd, wr, shutdown.clone()));
+                }
                 Err(e) => eprintln!("accept: {e}"),
             },
             _ = shutdown.notified() => break,
-            _ = term.recv() => break,
-            _ = int.recv() => break,
-            _ = hup.recv() => {} // detached: a closing terminal must not stop us
+            _ = stops.next() => break,
         }
     }
+    // A stopping server takes no one new: what comes now finds the next server.
+    drop(listener);
     // Every client hears whether the terminals stay: wrappers and the TUI come back to
     // the next server, or don't. Marked first, under the same lock: a wrapper that
     // pauses and goes away at once is expected back, not hung up.

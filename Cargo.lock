@@ -605,6 +605,7 @@ dependencies = [
  "toml",
  "vt100",
  "vtsift",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1420,6 +1420,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     "`odnu phone` sets up the machine it runs on: run it there, not with --via or --machine"
                 );
             }
+            if cfg!(windows) && action.is_none() {
+                bail!("the phone's page isn't on Windows yet: run Odnu in WSL for it");
+            }
             let client = open().await?;
             use crate::phone::setup;
             match action {
@@ -1457,6 +1460,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 Ok(0)
             }
             ServerCmd::Autostart { off } => {
+                if cfg!(windows) {
+                    bail!("odnu server autostart isn't on Windows yet");
+                }
                 let said = match off {
                     true => crate::autostart::off(&session)?,
                     false => crate::autostart::on(&session)?,
@@ -1475,9 +1481,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                             Err(e) if e.to_string() == "connection to the server closed" => None,
                             Err(e) => return Err(e),
                         };
-                        // Wait for the socket to go away, so "stopped" means stopped.
+                        // Wait for the server to be gone, so "stopped" means stopped.
                         for _ in 0..100 {
-                            if !paths::socket_path(&session).exists() {
+                            if crate::ipc::gone(&paths::socket_path(&session)) {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1531,23 +1537,27 @@ async fn run(mut cli: Cli) -> Result<i32> {
         }
         Cmd::Connect => {
             let socket = paths::socket_path(&session);
-            let stream = match tokio::net::UnixStream::connect(&socket).await {
+            let stream = match crate::ipc::connect(&socket).await {
                 Ok(s) => s,
+                Err(e) if e.is::<crate::ipc::OtherUser>() => return Err(e),
                 Err(_) => {
                     crate::client::start_server(&session)?;
                     let mut found = None;
                     for _ in 0..200 {
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        if let Ok(s) = tokio::net::UnixStream::connect(&socket).await {
-                            found = Some(s);
-                            break;
+                        match crate::ipc::connect(&socket).await {
+                            Ok(s) => {
+                                found = Some(s);
+                                break;
+                            }
+                            Err(e) if e.is::<crate::ipc::OtherUser>() => return Err(e),
+                            Err(_) => {}
                         }
                     }
                     found.ok_or_else(|| anyhow!("the server did not start"))?
                 }
             };
-            crate::client::refuse_other_user(&stream, &socket)?;
-            let (mut r, mut w) = stream.into_split();
+            let (mut r, mut w) = crate::ipc::split(stream);
             let up =
                 tokio::spawn(async move { tokio::io::copy(&mut tokio::io::stdin(), &mut w).await });
             let mut stdout = tokio::io::stdout();
@@ -1967,7 +1977,7 @@ fn reviewer_argv(odnu: &str, checks: &[String]) -> Vec<String> {
 /// How a program started later finds this very one: by its name when that is what the
 /// PATH has, as an upgrade may move it (Homebrew's does), else by its path.
 fn own_command() -> String {
-    let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let real = |p: &std::path::Path| crate::sys::real(p).ok();
     let exe = crate::hold::exe();
     let env: Vec<(String, String)> = std::env::vars().collect();
     match crate::termaxa::which("odnu", &env) {
@@ -1990,7 +2000,7 @@ async fn start_reviewer(client: &Client, local: bool, argv: Vec<String>) -> Resu
             here.display()
         )
     })?;
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let root = crate::sys::real(&root).unwrap_or(root);
     let r = client.call("turns.reviewer", json!({})).await?;
     let mine = r["reviewers"].as_array().and_then(|list| {
         list.iter()

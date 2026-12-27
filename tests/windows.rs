@@ -1,0 +1,376 @@
+//! Odnu on Windows, end to end: a real server on a named pipe, and agents in windows of
+//! their own, recorded through their hooks as the plugins run them. Each test gets its own
+//! folders and server. Needs `git`. `tests/e2e.rs` has the rest, on Unix.
+#![cfg(windows)]
+
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// Odnu, by the path Windows itself gives it: `cmd` takes no other.
+fn bin() -> String {
+    let real = std::fs::canonicalize(env!("CARGO_BIN_EXE_odnu")).unwrap();
+    let real = real.to_str().unwrap();
+    real.strip_prefix(r"\\?\").unwrap_or(real).to_string()
+}
+
+/// How long a hook may take, when it starts the server too. Claude Code waits a minute.
+const HOOK_WITHIN: Duration = Duration::from_secs(30);
+
+struct Server {
+    dir: PathBuf,
+}
+
+impl Server {
+    /// A folder of its own, for a server that the first hook starts.
+    fn new() -> Server {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("odnu-win-{pid}-{at}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Server { dir }
+    }
+
+    /// A program that finds this test's server, and this test's folders for the agents.
+    fn cmd_of(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.env("ODNU_RUNTIME_DIR", self.dir.join("run"))
+            .env("ODNU_STATE_DIR", self.dir.join("state"))
+            .env("ODNU_CONFIG", self.dir.join("config.toml"))
+            .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
+            .env("CODEX_HOME", self.dir.join("codex"))
+            .env_remove("ODNU_SOCKET")
+            .env_remove("ODNU_TERMINAL_ID")
+            .env_remove("CLAUDE_PID")
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.cmd_of(&bin()).args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.cli(args);
+        assert!(
+            out.status.success(),
+            "odnu {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A git repository with one commit, inside this test's folder. Its files keep the
+    /// line endings they were written with, whatever this computer's git is set up to do.
+    fn repo(&self, name: &str) -> PathBuf {
+        let dir = self.dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        dir
+    }
+
+    fn turns(&self) -> Vec<Value> {
+        serde_json::from_str(&self.ok(&["turns", "--json"])).unwrap()
+    }
+
+    /// Wait until there are `n` turns, the latest closed and its snapshots recorded.
+    fn settled_turn(&self, n: usize) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let turns = self.turns();
+            match turns.get(n - 1) {
+                Some(t) if t["state"] == "finished" && t["review"] != "open" => return t.clone(),
+                _ if Instant::now() > deadline => panic!(
+                    "turn {n} wasn't recorded. Its terminals:\n{}\nIts turns: {turns:?}\nIts log:\n{}",
+                    self.ok(&["ls"]),
+                    std::fs::read_to_string(self.dir.join("run").join("default.log"))
+                        .unwrap_or_default()
+                ),
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.cli(&["server", "stop", "--kill"]);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What a command prints, given this to read, within `within`. It has to end well, and its
+/// output has to end with it: a program it started that holds that output open keeps what
+/// started it waiting, as Claude Code waits for a hook's output to end.
+fn fed(mut command: Command, input: &str, within: Duration) -> String {
+    let what = format!("{command:?}");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that reads nothing may be gone already.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = rx
+        .recv_timeout(within)
+        .unwrap_or_else(|_| panic!("{what}: no end to its output within {within:?}"))
+        .unwrap();
+    assert!(out.status.success(), "{what}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn answer(said: &str) -> Value {
+    match said.trim() {
+        "" => Value::Null,
+        json => serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}")),
+    }
+}
+
+/// Claude Code in a window of its own: this test's process, whose hooks run Odnu.
+struct Claude<'a> {
+    s: &'a Server,
+    cwd: PathBuf,
+    log: PathBuf,
+}
+
+impl Claude<'_> {
+    fn open<'a>(s: &'a Server, cwd: &Path) -> Claude<'a> {
+        let logs = s.dir.join("claude").join("projects").join("app");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("talk.jsonl");
+        std::fs::write(&log, "").unwrap();
+        Claude {
+            s,
+            cwd: cwd.to_path_buf(),
+            log,
+        }
+    }
+
+    /// One of its events, as a hook of the plugin's gives it to Odnu: the answer, or null.
+    fn hook(&self, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hook_event_name": event, "cwd": self.cwd, "transcript_path": self.log,
+            "session_id": "talk",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut hook = self.s.cmd_of(&bin());
+        hook.args(["hook", "claude-code"])
+            .env("CLAUDE_PID", std::process::id().to_string());
+        answer(&fed(hook, &e.to_string(), HOOK_WITHIN))
+    }
+
+    fn asked(&self, prompt: &str, turn: &str) -> Value {
+        self.hook(
+            "UserPromptSubmit",
+            json!({"prompt": prompt, "prompt_id": turn}),
+        )
+    }
+
+    fn done(&self, said: &str) -> Value {
+        self.hook("Stop", json!({"last_assistant_message": said}))
+    }
+}
+
+#[test]
+fn claude_codes_turns_are_recorded_and_undone_through_its_hooks() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let claude = Claude::open(&s, &repo);
+    // The first event starts the server, and its answer comes at once: the server, which
+    // runs on, doesn't hold the hook's output open.
+    let hello = claude.hook("SessionStart", json!({"source": "startup"}));
+    let says = hello["systemMessage"].as_str().unwrap_or("");
+    assert!(says.contains("Odnu records your turns here"), "{hello}");
+    claude.asked("write a greeting", "p1");
+    std::fs::write(repo.join("greeting.txt"), "good morning\r\n").unwrap();
+    claude.done("It greets now.");
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["end_msg"], "It greets now.", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    let id = turn["terminal"].as_str().unwrap().to_string();
+
+    // Its own commands take it back, and bring it back.
+    let undone = claude.asked("/odnu:undo", "p2");
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("Undone: turn 1"), "{undone}");
+    assert!(!repo.join("greeting.txt").exists());
+    let redone = claude.asked("/odnu:redo", "p3");
+    let reason = redone["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("Brought back: turn 1"), "{redone}");
+    let read = |p: &Path| std::fs::read(p).unwrap();
+    assert_eq!(read(&repo.join("greeting.txt")), b"good morning\r\n");
+
+    // So does a command in PowerShell or a terminal.
+    s.ok(&["undo", &id, "1"]);
+    assert!(!repo.join("greeting.txt").exists());
+    s.ok(&["redo", &id, "1"]);
+    assert_eq!(read(&repo.join("greeting.txt")), b"good morning\r\n");
+    let diff = s.ok(&["diff", &id, "1"]);
+    assert!(diff.contains("+good morning"), "{diff}");
+}
+
+#[test]
+fn an_agents_terminal_and_turns_outlive_a_restart_of_the_server() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let claude = Claude::open(&s, &repo);
+    claude.hook("SessionStart", json!({"source": "startup"}));
+    claude.asked("write a greeting", "p1");
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    claude.done("It greets now.");
+    let first = s.settled_turn(1);
+    let said = s.ok(&["server", "stop"]);
+    assert!(said.contains("keep running"), "{said}");
+    // The next prompt starts a server again, which knows the agent and its turns.
+    claude.asked("and in French", "p2");
+    std::fs::write(repo.join("greeting.txt"), "bonjour\n").unwrap();
+    claude.done("Bonjour.");
+    let second = s.settled_turn(2);
+    assert_eq!(second["terminal"], first["terminal"], "{second}");
+    assert_eq!(second["turn"], 2, "{second}");
+    let undone = claude.asked("/odnu:undo", "p3");
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("Undone: turn 2"), "{undone}");
+    let now = std::fs::read_to_string(repo.join("greeting.txt")).unwrap();
+    assert_eq!(now, "good morning\n");
+}
+
+#[test]
+fn codexs_turns_are_recorded_through_hooks_that_cmd_runs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let day = s
+        .dir
+        .join("codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("28");
+    std::fs::create_dir_all(&day).unwrap();
+    let id = "01a2b65c-56e0-7f60-864d-00000000000a";
+    let log = day.join(format!("rollout-2026-12-28T01-00-00-{id}.jsonl"));
+    std::fs::write(&log, "").unwrap();
+    // On Windows, Codex runs a hook's command with `cmd`; Odnu goes past it to Codex,
+    // here this test's process.
+    let hook = |event: &str, more: Value| {
+        let mut e = json!({
+            "hook_event_name": event, "session_id": id, "cwd": repo, "transcript_path": log,
+            "model": "gpt-5.5", "permission_mode": "default",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut cmd = s.cmd_of("cmd");
+        cmd.args(["/C", &bin(), "hook", "codex"]);
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    let hello = hook("SessionStart", json!({"source": "startup"}));
+    let says = hello["systemMessage"].as_str().unwrap_or("");
+    assert!(says.contains("Send `odnu undo`"), "{hello}");
+    hook(
+        "UserPromptSubmit",
+        json!({"prompt": "write a greeting", "turn_id": "t-1"}),
+    );
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    let over = hook(
+        "Stop",
+        json!({"turn_id": "t-1", "last_assistant_message": "It greets now."}),
+    );
+    let says = over["systemMessage"].as_str().unwrap_or("");
+    assert!(says.contains("greeting.txt +1"), "{over}");
+    assert!(says.contains("odnu undo 1 takes this back"), "{over}");
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "codex", "{turn}");
+    let undone = hook(
+        "UserPromptSubmit",
+        json!({"prompt": "odnu undo", "turn_id": "t-2"}),
+    );
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("Undone: turn 1"), "{undone}");
+    assert!(!repo.join("greeting.txt").exists());
+}
+
+#[test]
+fn one_server_listens_for_a_session_and_its_commands_reach_it() {
+    let s = Server::new();
+    s.ok(&["server", "start"]);
+    let status: Value = serde_json::from_str(&s.ok(&["server", "status"])).unwrap();
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"), "{status}");
+    // A second server for the same session leaves at once.
+    let mut second = s.cmd_of(&bin());
+    second.args(["server", "run"]);
+    let out = second.output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("already listening"), "{said}");
+    // Stopped means its process is gone, as an upgrade that replaces Odnu's file needs.
+    let pid = status["pid"].as_u64().unwrap();
+    s.ok(&["server", "stop"]);
+    let listed = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(!listed.contains(&format!("\"{pid}\"")), "{listed}");
+}
+
+#[test]
+fn what_isnt_on_windows_yet_says_so_and_wrap_runs_the_program_as_it_is() {
+    let s = Server::new();
+    let out = s.cli(&["wrap", "--", "cmd", "/C", "exit 3"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("doesn't record"), "{said}");
+    let out = s.cli(&["run", "--", "cmd"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("windows of their own"), "{said}");
+    for args in [vec!["ui"], vec!["phone"], vec!["server", "autostart"]] {
+        let out = s.cli(&args);
+        assert!(!out.status.success(), "{args:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("on Windows yet"), "{args:?}: {said}");
+    }
+}

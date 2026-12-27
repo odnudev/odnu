@@ -399,7 +399,7 @@ fn greeting(agent: &Agent) -> String {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    paths::home_in(|k| std::env::var(k).ok())
 }
 
 /// That no turn can be recorded in this folder, and what to do about it, if so. Not
@@ -408,7 +408,7 @@ fn no_repository(cwd: &Path, home: Option<&Path>, agent: &Agent) -> Option<Strin
     if ledger::find_repo(cwd).is_some() {
         return None;
     }
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| crate::sys::real(p).unwrap_or_else(|_| p.to_path_buf());
     let instead = match home.is_some_and(|h| real(h).starts_with(real(cwd))) {
         true => format!(
             "Start {} in a project's folder to have its turns recorded.",
@@ -476,9 +476,10 @@ fn claude_code_says(e: &Value) -> Option<Said> {
                 "ExitPlanMode" => ("question", "its plan is ready for you to approve".into()),
                 _ => {
                     let what = agentlog::what_of(tool, input);
-                    // A file in the folder it works in goes by its path there.
-                    let folder = format!("{}/", e["cwd"].as_str().unwrap_or(""));
-                    let what = what.strip_prefix(&folder).unwrap_or(&what);
+                    // A file in the folder it works in goes by its path there, on Windows too.
+                    let cwd = e["cwd"].as_str().unwrap_or("");
+                    let inside = |sep| what.strip_prefix(&format!("{cwd}{sep}"));
+                    let what = inside('/').or_else(|| inside('\\')).unwrap_or(&what);
                     let asks = match what.is_empty() {
                         true => tool.to_string(),
                         false => format!("{tool}: {what}"),
@@ -630,7 +631,7 @@ impl Place {
         let socket = paths::socket_path(&self.session);
         match Client::connect(&socket).await {
             Ok(c) => return Some(c),
-            Err(e) if e.is::<client::OtherUser>() || !start => return None,
+            Err(e) if e.is::<crate::ipc::OtherUser>() || !start => return None,
             Err(_) => {}
         }
         let own = std::env::vars_os()
@@ -870,16 +871,37 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
 }
 
 /// The agent a hook runs for, where it doesn't say: the first program above this one
-/// that isn't a shell.
+/// that isn't a shell. On Windows, Claude Code runs hooks in Git Bash or PowerShell, and
+/// Codex in `cmd`.
 fn agent_above() -> Option<u32> {
-    let mut pid = std::os::unix::process::parent_id();
+    const SHELLS: [&str; 10] = [
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "ash",
+        "ksh",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+    ];
+    let mut pid = crate::sys::parent_id();
     for _ in 0..16 {
         if pid <= 1 {
             return None;
         }
         let argv = agentlog::proc_argv(pid)?;
-        let name = argv.first()?.rsplit('/').next()?.trim_start_matches('-');
-        if !["sh", "bash", "dash", "zsh", "ash", "ksh", "fish"].contains(&name) {
+        let name = argv
+            .first()?
+            .rsplit(['/', '\\'])
+            .next()?
+            .trim_start_matches('-');
+        #[cfg(windows)]
+        let name = &name.to_ascii_lowercase();
+        #[cfg(windows)]
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        if !SHELLS.contains(&name) {
             return Some(pid);
         }
         pid = agentlog::parent(pid)?;
@@ -971,7 +993,11 @@ mod tests {
         let says = |cwd: &Path| no_repository(cwd, Some(&home), &CLAUDE).unwrap();
         assert!(says(&project).contains("`git init` makes it one"));
         // Nor a folder that holds it.
-        for cwd in [&home, home.parent().unwrap(), Path::new("/")] {
+        for cwd in [
+            &home,
+            home.parent().unwrap(),
+            home.ancestors().last().unwrap(),
+        ] {
             let said = says(cwd);
             assert!(said.contains("in a project's folder"), "{cwd:?}: {said}");
             assert!(!said.contains("git init"), "{cwd:?}: {said}");
@@ -998,6 +1024,14 @@ mod tests {
             "tool_name": "Write", "tool_input": {"file_path": "/home/ann/app/README.md"},
         });
         assert_eq!(says(e).unwrap().text.as_deref(), Some("Write: README.md"));
+        let e = json!({
+            "hook_event_name": "PermissionRequest", "cwd": r"C:\Users\ann\app",
+            "tool_name": "Write", "tool_input": {"file_path": r"C:\Users\ann\app\src\main.rs"},
+        });
+        assert_eq!(
+            says(e).unwrap().text.as_deref(),
+            Some(r"Write: src\main.rs")
+        );
         let questions = json!({"questions": [{"question": "Which colour?"}]});
         assert_eq!(
             asks("AskUserQuestion", questions),

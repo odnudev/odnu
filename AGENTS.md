@@ -16,7 +16,8 @@ check and undo its turns or to run other agents, has a skill for that:
   repository's own index, HEAD and refs are never touched. `src/status.rs` is OSC 7501.
 - `src/proto.rs`: the wire types, and the lists of methods and features. The CLI
   (`src/cli.rs`) and the TUI (`src/tui.rs`) share the client in `src/client.rs`.
-- `tests/e2e.rs`: end-to-end tests against a real server. Unit tests sit in each module.
+- `tests/e2e.rs`: end-to-end tests against a real server, on Unix; `tests/windows.rs`, on
+  Windows. Unit tests sit in each module.
 - `src/phone.rs` and `src/phone/`: the page for a phone (`odnu phone`), a client of the
   server like the others, and in `src/phone/page/` its files, which go into the program.
 - `examples/`: stand-in agents for tests and trials. `fake-claude.py` keeps a session
@@ -34,6 +35,9 @@ check and undo its turns or to run other agents, has a skill for that:
   `python3` and `tmux`. Three act as another user, which needs root; without it they
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
+- On Windows, `cargo test --release` runs the unit tests and `tests/windows.rs`, which need
+  `git`. Odnu's own terminals, `odnu ui` and the phone's page are Unix only for now: what
+  they use is behind `#[cfg(unix)]`, with a Windows stand-in that says so.
 - `node --test tests/phone/*.test.mjs` tests how the phone's page draws a terminal, and
   what it shows of a message while it isn't open. `python3 tests/phone/browsers.py` uses
   the page as a thumb does, in Chromium and in WebKit, Safari's engine; the file says what
@@ -60,6 +64,7 @@ cargo fmt --all -- --check
 cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
+cargo clippy --release --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # with mingw-w64: what Windows builds
 cargo package --locked --target-dir target/crate
 shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh codex-plugin/scripts/*.sh
 claude plugin validate --strict plugin && claude plugin test plugin   # with Claude Code installed
@@ -145,6 +150,9 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
+| `src/sys.rs` | What Unix and Windows do differently: other processes, files only their owner reads, a program started apart from this one, the server's lock |
+| `src/ipc.rs` | How the CLI and the server reach each other: a Unix socket, or on Windows a named pipe, only this user's at either end |
+| `src/wrap_windows.rs` | `odnu wrap` on Windows, where Odnu has no terminals of its own yet: the program runs as it is |
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
@@ -177,6 +185,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server, with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/` |
 | `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
+| `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, and agents in windows of their own through their hooks |
 
 ## Security
 

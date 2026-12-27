@@ -129,16 +129,16 @@ pub fn still_watched(
     }
 }
 
-/// The first `name` on `env`'s PATH that is a file anyone may run.
+/// The first `name` on `env`'s PATH that is a file anyone may run (on Windows, with
+/// one of the endings it runs, such as `.exe`).
 pub fn which(name: &str, env: &[(String, String)]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
+    let path = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v)?;
     std::env::split_paths(path)
         .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| d.join(name))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find_map(|d| crate::sys::runnable(&d.join(name)))
 }
 
 /// A version in what `termaxa --version` says ("termaxa 0.26.2"), without a pre-release.
@@ -199,7 +199,7 @@ fn settings_files(env: &[(String, String)], cwd: &Path) -> Vec<PathBuf> {
     };
     let user = var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".claude")));
+        .or_else(|| crate::paths::home_in(var).map(|h| h.join(".claude")));
     let mut files = vec![
         PathBuf::from("/etc/claude-code/managed-settings.json"),
         PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
@@ -665,7 +665,7 @@ pub fn save_answer(state: &Path, watch: bool) -> std::io::Result<()> {
 /// tap where `brew` is, else cargo. Never a script piped into a shell.
 pub fn installer(env: &[(String, String)], have: Option<&Path>) -> Option<Vec<String>> {
     let from_brew = have
-        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| crate::sys::real(p).ok())
         .is_some_and(|p| p.to_string_lossy().contains("/Cellar/"));
     let brew = which("brew", env).is_some();
     let cargo = which("cargo", env).is_some();
@@ -726,7 +726,7 @@ pub fn offer_text(version: Option<&str>, new_enough: bool, install: Option<&[Str
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

@@ -8,7 +8,13 @@ what is described here; there is no private client channel.
 - JSON-RPC 2.0. Each message is one JSON object on one line, terminated by `\n`.
 - The default transport is a Unix socket at `$ODNU_SOCKET`, else
   `$XDG_RUNTIME_DIR/odnu/<session>.sock`, else `/tmp/odnu-<uid>/<session>.sock`.
-  The directory is 0700 and the socket is 0600.
+  The directory is 0700 and the socket is 0600. Each end refuses another user at the
+  other.
+- On Windows it is a named pipe, `\\.\pipe\odnu-<session>-<hash>`, where `<hash>` is the
+  first 24 hex digits of the SHA-256 of that path in lowercase (`%TEMP%\odnu\<session>.sock`
+  unless `ODNU_RUNTIME_DIR` or `ODNU_SOCKET` says otherwise). Only its user may open it, and
+  only from this machine; each end refuses a process that Windows doesn't show to be
+  running as the same user.
 - `odnu connect` bridges stdin/stdout to the local socket (starting the server if
   needed), so `ssh host odnu connect` carries the protocol to another machine.
 - Responses can arrive out of order (`terminal.wait` replies when its condition holds);

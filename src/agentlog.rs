@@ -324,16 +324,29 @@ pub fn born(pid: u32) -> Option<u64> {
             .filter(|p| !p.zombie)
             .map(|p| p.start_ms)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::sys::born_ms(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         (unsafe { libc::kill(pid as i32, 0) } == 0).then_some(0)
     }
 }
 
 /// The process session a process is in, by its leader: a terminal's programs share one.
+/// Windows has none.
 pub(crate) fn session(pid: u32) -> Option<u32> {
-    let leader = unsafe { libc::getsid(pid as libc::pid_t) };
-    u32::try_from(leader).ok().filter(|l| *l > 0)
+    #[cfg(unix)]
+    {
+        let leader = unsafe { libc::getsid(pid as libc::pid_t) };
+        u32::try_from(leader).ok().filter(|l| *l > 0)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The process that started this one, or took it over.
@@ -349,7 +362,11 @@ pub(crate) fn parent(pid: u32) -> Option<u32> {
     {
         crate::procs::info(pid).map(|p| p.parent)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::sys::parent(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let _ = pid;
         None
@@ -371,11 +388,7 @@ fn config_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     var("CLAUDE_CONFIG_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            var("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| Path::new(&h).join(".claude"))
-        })
+        .or_else(|| crate::paths::home_in(&var).map(|h| h.join(".claude")))
 }
 
 /// Where Claude Code keeps its files for this program: as its environment says,
@@ -537,7 +550,15 @@ fn in_session(pid: u32, leader: u32, _: Option<&Value>, started_at: Option<u64>)
     started_at.is_none_or(|at| p.start_ms <= at + 1000)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// On Windows, which has no sessions, the process itself, if it didn't start after its
+/// session file says the session began: Windows soon gives a number to another process.
+#[cfg(windows)]
+fn in_session(pid: u32, leader: u32, _: Option<&Value>, started_at: Option<u64>) -> bool {
+    pid == leader
+        && crate::sys::born_ms(pid).is_some_and(|b| started_at.is_none_or(|at| b <= at + 1000))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn in_session(pid: u32, leader: u32, _: Option<&Value>, _: Option<u64>) -> bool {
     pid == leader && unsafe { libc::kill(pid as i32, 0) } == 0
 }
@@ -1359,11 +1380,10 @@ struct Agent {
 fn agent(argv: &[String], env: &HashMap<String, String>, cwd: Option<String>) -> Option<Agent> {
     let kind = kind_of(argv)?;
     let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let user = || crate::paths::home_in(|k| env.get(k).cloned());
     let home = match kind {
-        Kind::Codex => var("CODEX_HOME").or_else(|| Some(var("HOME")?.join(".codex")))?,
-        Kind::Gemini => var("GEMINI_CLI_HOME")
-            .or_else(|| var("HOME"))?
-            .join(".gemini"),
+        Kind::Codex => var("CODEX_HOME").or_else(|| Some(user()?.join(".codex")))?,
+        Kind::Gemini => var("GEMINI_CLI_HOME").or_else(user)?.join(".gemini"),
     };
     Some(Agent { kind, home, cwd })
 }
@@ -1406,7 +1426,11 @@ fn all_pids() -> Vec<u32> {
     {
         crate::procs::all()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::sys::all_pids()
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         Vec::new()
     }
@@ -1455,7 +1479,11 @@ pub(crate) fn proc_argv(pid: u32) -> Option<Vec<String>> {
     {
         crate::procs::argv(pid)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::sys::argv(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let _ = pid;
         None
@@ -1482,9 +1510,9 @@ pub(crate) fn proc_cwd(pid: u32) -> Option<String> {
 /// (macOS's `/tmp` is `/private/tmp`).
 fn same_folder(a: &str, b: &str) -> bool {
     a == b
-        || std::fs::canonicalize(a)
+        || crate::sys::real(a)
             .ok()
-            .is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
+            .is_some_and(|a| crate::sys::real(b).ok() == Some(a))
 }
 
 /// How long before the turn before ended a log may have been written and still count:
@@ -2008,6 +2036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_command_that_runs_was_allowed() {
         let mut shell = std::process::Command::new("sh")
             .args(["-c", "read x; : \"a  b\""])
@@ -2075,6 +2104,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn codexs_background_process_is_the_one_its_file_names_while_it_runs() {
         let home = dir();
         let log = home.join("sessions/2026/12/27/rollout-1.jsonl");
@@ -3037,6 +3067,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn gemini_chats_are_looked_for_in_the_project_of_the_agents_folder() {
         let d = dir();
         for (project, root) in [("app", "/work/app"), ("other", "/work/other")] {
@@ -3089,6 +3120,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_shared_folder_gives_the_log_that_took_the_turns_prompt() {
         let projects = dir();
         let cwd = Path::new("/home/me/code/app");

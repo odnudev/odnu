@@ -12,8 +12,11 @@
 - **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
   Apple silicon runners; the Intel Mac build is built but not run, and nobody has
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
-  process the agent's name, which the Herdr TUI goes by on Linux. Windows is not
-  supported natively; the Docker image runs it there. What `odnu server autostart` sets up is
+  process the agent's name, which the Herdr TUI goes by on Linux. On Windows itself, without
+  WSL, Odnu builds and records the turns of agents in windows of their own as their hooks
+  tell it, and CI tests that on Windows; nobody has used it there yet, and there is no
+  download for it and no plugin set up for it yet. Its own terminals, `odnu ui` and the
+  phone's page need Linux, WSL or macOS. What `odnu server autostart` sets up is
   tested without a real systemd or launchd. On WSL its Windows task has started a server
   on a real Windows 11, run by hand on Dec 20, 2026; none of it has yet been seen to
   start one at a login. Clicking a notification shows its terminal on WSL only,

@@ -19,17 +19,27 @@
 //!
 //! A server that goes away (or closes the socket) leaves the holder reading again.
 //! A second server that connects while one is connected gets `busy`.
+//!
+//! Holders are Unix only for now: on Windows, Odnu records agents that run in windows of
+//! their own, and starts no programs of its own.
 
+// What only the holder process uses goes unused on Windows.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
+
+use crate::sys::{LinkStream, OwnedFd, RawFd};
 use anyhow::{Context, Result, anyhow, bail};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(unix)]
+use {
+    portable_pty::{CommandBuilder, PtySize, native_pty_system},
+    std::os::fd::{AsRawFd, FromRawFd},
+    std::os::unix::net::{UnixListener, UnixStream},
+};
 
 /// The holder protocol's version, sent first.
 pub const VERSION: u32 = 1;
@@ -117,10 +127,26 @@ pub struct Held {
 
 /// The connection to a holder, kept while the server has its terminal.
 pub struct Link {
-    stream: UnixStream,
+    stream: LinkStream,
     pending: Vec<u8>,
 }
 
+#[cfg(windows)]
+impl Link {
+    pub fn next(&mut self) -> Option<Value> {
+        match self.stream {}
+    }
+
+    pub fn done(&self) {
+        match self.stream {}
+    }
+
+    pub fn handle(&self) -> Option<LinkStream> {
+        match self.stream {}
+    }
+}
+
+#[cfg(unix)]
 impl Link {
     /// The holder's next message; None once the connection is gone.
     pub fn next(&mut self) -> Option<Value> {
@@ -148,7 +174,7 @@ impl Link {
     }
 
     /// Another handle on the same connection, to close it from elsewhere.
-    pub fn handle(&self) -> Option<UnixStream> {
+    pub fn handle(&self) -> Option<LinkStream> {
         self.stream.try_clone().ok()
     }
 }
@@ -165,6 +191,7 @@ pub fn exe() -> PathBuf {
 }
 
 /// Start a holder for `spec` and wait until it listens on `spec.socket`.
+#[cfg(unix)]
 pub fn start(spec: &Spec) -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -205,6 +232,7 @@ pub fn start(spec: &Spec) -> Result<()> {
 }
 
 /// Take a terminal over from the holder listening on `socket`.
+#[cfg(unix)]
 pub fn attach(socket: &Path) -> Result<Held> {
     let stream = UnixStream::connect(socket)
         .map_err(|e| match e.kind() {
@@ -264,6 +292,7 @@ pub fn attach(socket: &Path) -> Result<Held> {
 
 /// `odnu __hold`: read the spec, start the program, and hold its terminal until the
 /// program has ended and a server knows it. Prints `ready <pid>` once it listens.
+#[cfg(unix)]
 pub fn main() -> i32 {
     close_inherited_fds();
     let mut line = String::new();
@@ -320,6 +349,7 @@ pub fn main() -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn hold(spec: &Spec, ready: &mut std::fs::File) -> Result<()> {
     set_name("odnu-hold");
     let pair = native_pty_system()
@@ -384,12 +414,14 @@ fn hold(spec: &Spec, ready: &mut std::fs::File) -> Result<()> {
 
 /// What the holder keeps while no server is connected: the newest output, at most
 /// `cap` bytes, and how much fell off the front.
+#[cfg(unix)]
 struct Ring {
     data: VecDeque<u8>,
     cap: usize,
     dropped: u64,
 }
 
+#[cfg(unix)]
 impl Ring {
     fn new(cap: usize) -> Ring {
         Ring {
@@ -414,6 +446,7 @@ impl Ring {
     }
 }
 
+#[cfg(unix)]
 fn serve(
     spec: &Spec,
     (pid, started_ms): (u32, u64),
@@ -550,6 +583,7 @@ fn serve(
 
 // ---- small pieces ------------------------------------------------------------------
 
+#[cfg(unix)]
 fn poll_in(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -561,6 +595,7 @@ fn poll_in(fd: RawFd) -> libc::pollfd {
 /// `poll(2)` for reading, as the holder and the server's readers wait on a terminal.
 /// macOS's `poll` says it doesn't take devices, and a terminal is one, so there it is
 /// `select(2)`, as tmux does there, while every descriptor fits in an `fd_set`.
+#[cfg(unix)]
 pub fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int {
     #[cfg(target_os = "macos")]
     if fds
@@ -606,6 +641,7 @@ pub fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc:
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
 }
 
+#[cfg(unix)]
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -619,6 +655,7 @@ fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
+#[cfg(unix)]
 fn send_line(s: &UnixStream, v: &Value) -> std::io::Result<()> {
     let line = v.to_string() + "\n";
     let mut s = s;
@@ -626,6 +663,7 @@ fn send_line(s: &UnixStream, v: &Value) -> std::io::Result<()> {
 }
 
 /// A pipe whose ends close on exec.
+#[cfg(unix)]
 pub fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -637,6 +675,7 @@ pub fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((rd, wr))
 }
 
+#[cfg(unix)]
 fn cloexec(fd: RawFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -647,6 +686,7 @@ fn cloexec(fd: RawFd) {
 }
 
 /// Send `data` with `fd` attached to its first byte.
+#[cfg(unix)]
 pub fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> std::io::Result<()> {
     let size = std::mem::size_of::<RawFd>();
     let space = unsafe { libc::CMSG_SPACE(size as u32) } as usize;
@@ -691,6 +731,7 @@ pub fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> std::io::Result<()> 
 
 /// Receive into `buf`, and the descriptor that came with it if one did. It closes on
 /// exec, so programs started later don't keep it.
+#[cfg(unix)]
 pub fn recv_with_fd(sock: RawFd, buf: &mut [u8]) -> std::io::Result<(usize, Option<OwnedFd>)> {
     let size = std::mem::size_of::<RawFd>();
     let space = unsafe { libc::CMSG_SPACE((size * 4) as u32) } as usize;
@@ -743,6 +784,7 @@ pub fn recv_with_fd(sock: RawFd, buf: &mut [u8]) -> std::io::Result<(usize, Opti
 
 /// Descriptors the server had open and didn't mark close-on-exec stay out of the
 /// holder, so nothing of the server's (another terminal, a client) lives on in it.
+#[cfg(unix)]
 fn close_inherited_fds() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -767,6 +809,7 @@ fn close_inherited_fds() {
     }
 }
 
+#[cfg(unix)]
 fn null_stdio() {
     if let Ok(null) = std::fs::OpenOptions::new()
         .read(true)
@@ -780,6 +823,7 @@ fn null_stdio() {
     }
 }
 
+#[cfg(unix)]
 fn set_name(name: &str) {
     #[cfg(target_os = "linux")]
     if let Ok(c) = std::ffi::CString::new(name) {
@@ -790,6 +834,7 @@ fn set_name(name: &str) {
 }
 
 /// Set a terminal's size, through its master end.
+#[cfg(unix)]
 pub fn set_size(pty: RawFd, rows: u16, cols: u16) {
     let ws = libc::winsize {
         ws_row: rows,
@@ -800,7 +845,7 @@ pub fn set_size(pty: RawFd, rows: u16, cols: u16) {
     unsafe { libc::ioctl(pty, libc::TIOCSWINSZ, &ws) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -869,3 +914,30 @@ mod tests {
         assert!(exe().is_absolute());
     }
 }
+
+/// What Windows has of holders: none yet.
+#[cfg(windows)]
+pub fn start(spec: &Spec) -> Result<()> {
+    bail!(
+        "{} isn't started: on Windows, Odnu records agents that run in windows of their own, and doesn't run programs in terminals of its own yet",
+        spec.argv
+            .first()
+            .map(String::as_str)
+            .unwrap_or("the program")
+    )
+}
+
+/// No holder is ever there to take a terminal from.
+#[cfg(windows)]
+pub fn attach(_: &Path) -> Result<Held> {
+    Err(Gone.into())
+}
+
+#[cfg(windows)]
+pub fn main() -> i32 {
+    eprintln!("odnu: holders aren't on Windows yet");
+    2
+}
+
+#[cfg(windows)]
+pub fn set_size(_: RawFd, _: u16, _: u16) {}

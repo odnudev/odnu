@@ -127,8 +127,12 @@ pub async fn ask_all(
 
 #[cfg(test)]
 mod tests {
-    use super::{Machine, WAIT, ask_all, check, split};
-    use serde_json::json;
+    use super::{Machine, check, split};
+    #[cfg(unix)]
+    use {
+        super::{WAIT, ask_all},
+        serde_json::json,
+    };
 
     fn m(name: &str, via: &str) -> Machine {
         Machine {
@@ -186,6 +190,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn machines_are_asked_at_once_and_one_that_cant_answer_says_why() {
         let list = [
             // A server stand-in that answers hello.

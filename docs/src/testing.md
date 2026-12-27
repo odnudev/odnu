@@ -4,7 +4,8 @@
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
-publishes. What they check:
+publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
+(`tests/windows.rs`). What they check:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -79,6 +80,14 @@ publishes. What they check:
     and that what it asked for was allowed, is read from its log and its processes.
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
+- **On Windows** (`tests/windows.rs`): Claude Code's hooks start the server on its named
+  pipe, record a turn, and undo and redo it, by its commands and by Odnu's, with the
+  file's line endings as they were; each answers at once, though the server it started
+  runs on. Codex's hooks, which `cmd` runs, do the same. An agent's terminal and its turns
+  outlive a restart of the server. One server listens for a session, and `odnu server
+  stop` returns once its process is gone. `odnu wrap` runs a program as it is, and says
+  that nothing is recorded; starting a program in Odnu says why it can't, and `odnu ui`,
+  the phone's page and `odnu server autostart` say that they aren't on Windows yet.
 - **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
   CI runs these on Linux with the oldest Codex the plugin is known to work with and with a
   newer one, and on a Mac with the newer. Codex takes it from the marketplace file and has its
@@ -526,7 +535,8 @@ publishes. What they check:
   report whose last two bytes come in two reads survives a new window size between them.
 - **Snapshots on real temp repos:** new, deleted and changed files, exec bits,
   symlinks, glob characters in paths, repos with no commits, ignored and oversized
-  files. The index, HEAD and refs are verified unchanged.
+  files, and Windows's line endings, which come back as a checkout writes them. The
+  index, HEAD and refs are verified unchanged.
 - **Turns end to end:** exact files per turn, edits between turns flagged and left
   out, no commits, refs or staged changes left behind. Undo, redo and the conflict
   guard (including the forced path and its backup) are covered, as are overlap flags

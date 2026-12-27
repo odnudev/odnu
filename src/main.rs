@@ -25,6 +25,7 @@ mod far;
 mod flags;
 mod hold;
 mod hook;
+mod ipc;
 mod ledger;
 mod machines;
 mod mcp;
@@ -40,11 +41,16 @@ mod sandbox;
 mod server;
 mod status;
 mod supervise;
+mod sys;
 mod term;
 mod termaxa;
 mod tui;
 mod visible;
 mod worktree;
+#[cfg(unix)]
+mod wrap;
+#[cfg(windows)]
+#[path = "wrap_windows.rs"]
 mod wrap;
 
 use clap::{Parser, Subcommand};

@@ -235,6 +235,10 @@ How it stays safe and honest:
   redo that changes files under another turn still waiting for review leaves a note
   from Odnu on it: that turn's diff no longer matches what is on disk.
   Forcing first snapshots the current state as a backup.
+- **Files come back as a checkout writes them,** with the line endings and filters your
+  repository sets: a file with Windows's line endings, in a repository that keeps them
+  so (`core.autocrlf`, `eol` in `.gitattributes`), still has them after an undo or a
+  redo.
 - **Undo waits for working agents.** It refuses while an agent is working in
   the same checkout, because you'd be editing files under it, and its turn would
   count the undo as its own change. `--force` (`U` in the queue) undoes anyway.

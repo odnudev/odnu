@@ -3,19 +3,26 @@
 
 use std::path::PathBuf;
 
+#[cfg(unix)]
 pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Private per-user runtime directory (0700).
+/// Private per-user runtime directory (0700). On Windows, in the user's own temporary
+/// folder, which only they may open.
 pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("ODNU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("odnu");
+    #[cfg(unix)]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            return PathBuf::from(dir).join("odnu");
+        }
+        std::env::temp_dir().join(format!("odnu-{}", uid()))
     }
-    std::env::temp_dir().join(format!("odnu-{}", uid()))
+    #[cfg(windows)]
+    std::env::temp_dir().join("odnu")
 }
 
 /// The session a command talks to unless `--session` names another.
@@ -54,15 +61,34 @@ pub fn old_state_dir() -> Option<PathBuf> {
     Some(state_home().join(OLD_NAME))
 }
 
+/// On Windows, `%LOCALAPPDATA%`, which stays on this computer.
 fn state_home() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local").join("state"))
 }
 
+/// The home folder an environment names: `HOME`, or on Windows, where `HOME` is seldom
+/// set, `USERPROFILE`.
+pub fn home_in(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = var("HOME").filter(|h| !h.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| var("USERPROFILE").filter(|h| !h.is_empty()));
+    home.map(PathBuf::from)
+}
+
+/// The user's home folder: `HOME`, or on Windows `USERPROFILE` where `HOME` isn't set.
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
+    home.map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
@@ -71,9 +97,15 @@ pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("ODNU_CONFIG") {
         return PathBuf::from(p);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"));
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    // On Windows, `%APPDATA%`, where programs keep what a person set.
+    #[cfg(windows)]
+    let base = base.or_else(|| {
+        std::env::var_os("APPDATA")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    });
+    let base = base.unwrap_or_else(|| home().join(".config"));
     let path = base.join("odnu").join("config.toml");
     let old = base.join(OLD_NAME).join("config.toml");
     if !path.exists() && old.exists() {
@@ -83,11 +115,14 @@ pub fn config_path() -> PathBuf {
     }
 }
 
-/// `~` and `~/x` expand to the home directory.
+/// `~` and `~/x` expand to the home directory, and on Windows `~\x` too.
 pub fn expand(path: &str) -> PathBuf {
+    let rest = path.strip_prefix("~/");
+    #[cfg(windows)]
+    let rest = rest.or_else(|| path.strip_prefix("~\\"));
     if path == "~" {
         home()
-    } else if let Some(rest) = path.strip_prefix("~/") {
+    } else if let Some(rest) = rest {
         home().join(rest)
     } else {
         PathBuf::from(path)
@@ -97,38 +132,48 @@ pub fn expand(path: &str) -> PathBuf {
 /// Make `dir` if it isn't there, and make it private (0700). One that is already there
 /// must be a folder of this user's, not a link: in a shared `/tmp`, another user could
 /// make `odnu-<uid>` first and put a socket of theirs in it.
+///
+/// On Windows, Odnu's folders are in the user's own, which only they may open: a folder
+/// there must still be a folder, not a link to somewhere else.
 pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     std::fs::create_dir_all(dir)?;
     let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != uid() {
+    #[cfg(unix)]
+    let theirs = {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() != uid()
+    };
+    #[cfg(windows)]
+    let theirs = false;
+    if !meta.is_dir() || theirs {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("{} isn't a folder of yours", dir.display()),
         ));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    crate::sys::set_mode(dir, 0o700)
 }
 
 /// Write a file only its owner can read, all at once.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         ensure_private_dir(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?
-        .write_all(bytes)?;
+    crate::sys::private(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&tmp)?
+    .write_all(bytes)?;
     std::fs::rename(&tmp, path)
 }
 
 /// The longest path a Unix socket can have here, in bytes: 107 on Linux, 103 on macOS.
+#[cfg(unix)]
 pub fn socket_path_max() -> usize {
     let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_path.len() - 1
@@ -138,6 +183,14 @@ pub fn socket_path_max() -> usize {
 /// most 29 bytes for the last part). macOS's per-user temporary folder takes half of
 /// what a socket path may be, so a deep runtime folder or a long session name can run
 /// out: say so when the server starts, rather than at each terminal.
+///
+/// On Windows the server listens on a named pipe, whose name is short whatever the path.
+#[cfg(windows)]
+pub fn check_socket_room(_: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn check_socket_room(socket: &std::path::Path) -> std::io::Result<()> {
     let stem = socket.file_stem().map(|s| s.len()).unwrap_or(0);
     let parent = socket.parent().map(|p| p.as_os_str().len()).unwrap_or(0);
@@ -156,6 +209,7 @@ pub fn check_socket_room(socket: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// The user at the other end of a Unix socket.
+#[cfg(unix)]
 pub fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -191,12 +245,13 @@ pub fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
 
 /// The uid at the other end of a Unix socket, when that is another user. Root counts
 /// as this user, since no permission keeps it out anyway.
+#[cfg(unix)]
 pub fn other_user(fd: std::os::fd::RawFd) -> std::io::Result<Option<u32>> {
     let peer = peer_uid(fd)?;
     Ok((peer != uid() && peer != 0).then_some(peer))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
