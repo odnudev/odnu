@@ -9,7 +9,7 @@
 //! keeps them (`agentlog.rs`).
 
 use super::*;
-use agentlog::Doing;
+use agentlog::{Doing, Stands};
 
 /// How long an answer waits for the snapshot of its turn's start, or of its end. An
 /// agent whose hook waits for the answer changes nothing before then.
@@ -24,6 +24,10 @@ const ENDING_MS: u64 = 60_000;
 const JUST_OPENED_MS: u64 = 3_000;
 /// An agent that asks says so in its own files well within this.
 const ASKING_MS: u64 = 2_000;
+/// A prompt that an agent in a terminal was given reaches its hooks well within this.
+const JUST_GIVEN_MS: u64 = 10_000;
+/// Codex's background process, once gone, is back well within this if Codex replaced it.
+const REPLACED_MS: u64 = 20_000;
 /// The most of a prompt, and of an agent's last words, its screen here shows.
 const SHOWN_MAX: usize = 8_000;
 /// The most of its last words, or of what it asks, that goes with its status.
@@ -35,6 +39,10 @@ const MSG_MAX: usize = 1_000;
 pub(super) struct Outside {
     /// Its name as its hooks give it (`claude-code`).
     app: String,
+    /// Its own id for its conversation, where one process has several.
+    pub(super) conversation: Option<String>,
+    /// Its process is one that Codex replaces when it updates, and then goes on.
+    replaced: bool,
     pid: u32,
     /// When its process started ([`agentlog::born`]).
     born: u64,
@@ -49,6 +57,12 @@ pub(super) struct Outside {
     /// How long its log was then.
     #[serde(skip)]
     log_len: u64,
+    /// How long its log was when it was last looked at in full.
+    #[serde(skip)]
+    looked_len: u64,
+    /// When this server last saw its process run. Another may take its place soon after.
+    #[serde(skip)]
+    ran_ms: u64,
     /// It said its turn is over, and its own files say it is still busy.
     #[serde(skip)]
     ending: Option<Ending>,
@@ -67,9 +81,18 @@ impl Outside {
         agentlog::born(self.pid) == Some(self.born)
     }
 
-    /// The process it runs in, for a server that finds it in the last one's layout.
+    /// The process it runs in, for a server that finds it in the last one's layout. One
+    /// that Codex may be replacing now gets the time that takes (`goes_on`).
     pub(super) fn still_runs(&self) -> Option<u32> {
-        self.runs().then_some(self.pid)
+        (self.runs() || self.replaced).then_some(self.pid)
+    }
+
+    /// The same, for the server that takes it over now.
+    pub(super) fn taken_over(self, now: u64) -> Outside {
+        Outside {
+            ran_ms: now,
+            ..self
+        }
     }
 }
 
@@ -97,6 +120,9 @@ struct EventParams {
     kind: Option<String>,
     turn: Option<String>,
     log: Option<String>,
+    /// Its own id for the conversation, for an agent whose one process can have several,
+    /// each in a window of its own. Each gets a terminal.
+    conversation: Option<String>,
     /// The prompt is the agent's own (something it started has ended), not a person's.
     own: bool,
     /// The terminal its environment names. It runs in that one unless its process session
@@ -113,9 +139,13 @@ struct EventParams {
 /// got it. In a terminal of Odnu's its status said it works all the same: the turn that
 /// opened is taken back.
 ///
-/// Two agents aren't taken in. One that runs in a terminal here (`terminal`) reports in
-/// it: its prompt is only answered with what was undone. One that another agent here
-/// started works in that one's turn, and is part of it.
+/// Two agents aren't taken in. One that runs in a terminal here reports in it: its prompt is
+/// only answered with what was undone. One that another agent here started works in that
+/// one's turn, and is part of it.
+///
+/// Codex has one background process for all its windows, which runs the hooks of each. That
+/// process and its environment say nothing of the window, so its conversation does: it is
+/// in a terminal here if its prompt was just typed there ([`typed_here`]).
 pub(super) async fn agent_event(shared: &Shared, p: Value) -> Reply {
     let q: EventParams = params(p)?;
     if !status::valid_app(&q.app) {
@@ -134,25 +164,41 @@ pub(super) async fn agent_event(shared: &Shared, p: Value) -> Reply {
             ),
         ));
     }
-    if let Some(k) = &q.terminal {
+    let many = q.conversation.is_some() && agentlog::serves_many(q.pid);
+    {
         let mut core = lock(shared);
         let leader = agentlog::session(q.pid);
-        let here = core.find(k).and_then(|id| core.terms.get_mut(&id));
-        if let Some(t) = here.filter(|t| t.outside.is_none() && leader == t.pid()) {
-            if leader.is_some_and(|l| under_an_agent(q.pid, l)) {
+        let here = match many {
+            true => typed_here(&mut core, &q),
+            false => q.terminal.as_deref().and_then(|k| core.find(k)),
+        };
+        let runs_here = |t: &Term| many || t.outside.is_none() && leader == t.pid();
+        let here = here.filter(|id| core.terms.get(id).is_some_and(runs_here));
+        if let Some(t) = here.and_then(|id| core.terms.get_mut(&id)) {
+            if !many && leader.is_some_and(|l| under_an_agent(q.pid, l)) {
                 return Ok(json!({ "terminal": null, "within": t.label() }));
             }
             let id = t.id;
             let news = match q.event.as_str() {
-                "prompt" => t.news(),
+                "prompt" => {
+                    if t.says_prompt(q.text.as_deref().unwrap_or("")) {
+                        core.emit(id, "updated", vec!["turns"]);
+                    }
+                    core.terms.get_mut(&id).unwrap().news()
+                }
                 "answered" => {
-                    if t.never_got(now_ms()) {
+                    if t.never_got(q.text.as_deref().unwrap_or(""), now_ms()) {
                         core.emit(id, "updated", vec!["turns"]);
                     }
                     json!({})
                 }
                 _ => json!({}),
             };
+            // It had a terminal of its own until it was found here.
+            let twice = core.terms.values().find(|t| t.has_conversation(&q));
+            if let Some(twice) = twice.map(|t| t.id) {
+                ended(&mut core, shared, twice);
+            }
             return Ok(answer_of(&core.terms[&id], &news));
         }
     }
@@ -172,16 +218,20 @@ pub(super) async fn agent_event(shared: &Shared, p: Value) -> Reply {
         let known = core
             .terms
             .values()
-            .find(|t| {
-                t.outside
-                    .as_ref()
-                    .is_some_and(|o| o.pid == q.pid && o.born == born)
+            .find(|t| match q.conversation {
+                Some(_) => t.has_conversation(&q),
+                None => {
+                    let o = t.outside.as_ref();
+                    o.is_some_and(|o| o.pid == q.pid && o.born == born)
+                }
             })
             .map(|t| t.id);
+        // A conversation taken up again may begin with a prompt that a hook answers.
+        let known_before = q.event == "answered" && had_before(&core, &q).is_some();
         let id = match (known, q.event.as_str()) {
             (Some(id), _) => id,
-            (None, "start" | "prompt") => {
-                if let Some(within) = runs_within(&core, q.pid) {
+            (None, event) if matches!(event, "start" | "prompt") || known_before => {
+                if let Some(within) = runs_within(&core, q.pid).filter(|_| !many) {
                     return Ok(json!({ "terminal": null, "within": within }));
                 }
                 let Some(cwd) = cwd.clone() else {
@@ -200,7 +250,13 @@ pub(super) async fn agent_event(shared: &Shared, p: Value) -> Reply {
             .as_ref()
             .and_then(|l| l.metadata().ok())
             .map_or(0, |m| m.len());
+        // A conversation can go on in another process.
+        t.life = Life::Running { pid: q.pid };
         let o = t.outside.as_mut().unwrap();
+        if o.pid != q.pid {
+            o.replaced = is_replaced(&q);
+        }
+        (o.pid, o.born, o.ran_ms) = (q.pid, born, now);
         if let Some(cwd) = cwd {
             o.cwd = cwd;
         }
@@ -215,7 +271,11 @@ pub(super) async fn agent_event(shared: &Shared, p: Value) -> Reply {
             }
             "prompt" => news = prompted(&mut core, id, &q),
             // It said nothing of that prompt here, so there is no turn to take back.
-            "answered" => {}
+            "answered" => {
+                if root_state(&core.terms[&id]).is_none() {
+                    say(&mut core, id, State::Idle, None, None);
+                }
+            }
             "blocked" | "working" => {
                 let state = State::parse(&q.event).unwrap();
                 if carries_on(&mut core, id, &q) {
@@ -326,45 +386,103 @@ fn above(pid: u32) -> impl Iterator<Item = u32> {
         .take(64)
 }
 
-/// Whether another agent in the terminal led by `leader` started this process.
+/// Whether another agent in the terminal led by `leader` started this process. What only
+/// launched it (`node …/codex.js`) is the same agent.
 fn under_an_agent(pid: u32, leader: u32) -> bool {
     let within: Vec<u32> = match pid == leader {
         true => Vec::new(),
         false => above(pid).collect(),
     };
     let last = within.iter().position(|p| *p == leader);
+    let name = |p: u32| {
+        let argv = agentlog::proc_argv(p)?;
+        program_name(&argv).map(str::to_string)
+    };
+    let own = name(pid);
     within[..last.map_or(0, |i| i + 1)]
         .iter()
-        .any(|p| agentlog::proc_argv(*p).is_some_and(|argv| is_agent(&argv)))
+        .map(|p| name(*p))
+        .skip_while(|n| own.is_some() && *n == own)
+        .any(|n| n.is_some_and(|n| AGENTS.contains(&n.as_str())))
 }
 
-/// The terminal whose agent started this process, if one did.
+/// The terminal of Odnu's that a conversation is in, where the process that runs its hooks
+/// can't tell: the one whose turns come from its log, or for a prompt, the one it was just
+/// given in. That terminal keeps its log from then on.
+fn typed_here(core: &mut Core, q: &EventParams) -> Option<u64> {
+    let log = q.log.as_deref().map(PathBuf::from);
+    let asked = matches!(q.event.as_str(), "prompt" | "answered");
+    let prompt = q.text.as_deref().unwrap_or("").trim();
+    let now = now_ms();
+    let mut given = None;
+    for t in core.terms.values_mut() {
+        let Some(leader) = t.pid().filter(|_| t.outside.is_none()) else {
+            continue;
+        };
+        let same_log = log.is_some() && t.agent_log == log;
+        let just = now.saturating_sub(t.given_ms()) < JUST_GIVEN_MS;
+        if !same_log && !(asked && just && given.is_none()) {
+            continue;
+        }
+        let codex = agentlog::codex_in(leader);
+        if same_log && !codex.is_empty() {
+            given = Some(t.id);
+            break;
+        }
+        if asked && given.is_none() && t.was_given(&codex, prompt, q.cwd.as_deref()) {
+            given = Some(t.id);
+        }
+    }
+    let t = core.terms.get_mut(&given?).unwrap();
+    if asked {
+        t.told_ms = now;
+    }
+    if log.is_some() {
+        t.agent_log = log;
+    }
+    given
+}
+
+/// The terminal whose agent started this process, if one did. What a process with many
+/// windows runs is told which conversation it is for.
 fn runs_within(core: &Core, pid: u32) -> Option<String> {
+    let told = || agentlog::proc_environ(pid)?.remove("CODEX_SESSION_ID");
     above(pid).find_map(|p| {
-        let t = core.terms.values().find(|t| t.pid() == Some(p))?;
+        let named = agentlog::serves_many(p).then(told).flatten();
+        let its = |t: &&Term| t.pid().is_some() && t.conversation() == named;
+        let t = match named {
+            Some(_) => core.terms.values().find(its)?,
+            None => core.terms.values().find(|t| t.pid() == Some(p))?,
+        };
         (t.outside.is_some() || t.runs_agent()).then(|| t.label())
     })
+}
+
+/// Whether an event is from the background process that Codex replaces when it updates.
+fn is_replaced(q: &EventParams) -> bool {
+    let log = q.log.as_deref().map(Path::new);
+    log.and_then(agentlog::codex_daemon) == Some(q.pid)
+}
+
+/// The terminal a conversation had before, when the agent was in another process.
+fn had_before(core: &Core, q: &EventParams) -> Option<u64> {
+    let log = q.log.as_deref().map(Path::new)?;
+    let its = |t: &&Term| {
+        let last = t.turns.last();
+        t.restored && last.is_some_and(|x| x.log.as_deref() == Some(log))
+    };
+    core.terms.values().filter(its).map(|t| t.id).next_back()
 }
 
 /// A terminal for an agent Odnu hears of for the first time: the one its conversation
 /// had before, if the agent took it up again in another process, or else a new one.
 fn take_in(core: &mut Core, q: &EventParams, born: u64, cwd: PathBuf) -> u64 {
     let base = base_name(None, &[q.name.clone().unwrap_or_else(|| q.app.clone())]);
-    let log = q.log.as_deref().map(Path::new);
-    let before = log.and_then(|log| {
-        core.terms
-            .values()
-            .filter(|t| {
-                t.restored
-                    && t.turns
-                        .last()
-                        .is_some_and(|x| x.log.as_deref() == Some(log))
-            })
-            .map(|t| t.id)
-            .next_back()
-    });
+    let before = had_before(core, q);
     let outside = Outside {
         app: q.app.clone(),
+        conversation: q.conversation.clone(),
+        replaced: is_replaced(q),
         pid: q.pid,
         born,
         cwd: cwd.clone(),
@@ -567,8 +685,11 @@ pub(super) fn look(core: &mut Core, shared: &Shared, now: u64) {
         .filter_map(|t| Some((t.id, t.outside.clone()?)))
         .collect();
     for (id, o) in agents {
-        if !o.runs() {
+        if !goes_on(core, id, now) {
             ended(core, shared, id);
+            continue;
+        }
+        if o.conversation.is_some() && by_its_log(core, id, now) {
             continue;
         }
         let t = &core.terms[&id];
@@ -609,11 +730,88 @@ pub(super) fn look(core: &mut Core, shared: &Shared, now: u64) {
                 }
             }
             (None, None) => {
-                if blocked && agentlog::went_on(&log, o.log_len, o.heard_ms) {
+                let asks = t.status.root().and_then(|e| e.record.msg.as_deref());
+                if blocked
+                    && (agentlog::went_on(&log, o.log_len, o.heard_ms)
+                        || asks.is_some_and(|asks| agentlog::allowed(o.pid, asks)))
+                {
                     say(core, id, State::Working, None, None);
                 }
             }
         }
+    }
+}
+
+/// Whether an agent runs, or goes on though its process is gone: Codex replaces its
+/// background process as it updates, and the new one opens the conversations again whose
+/// windows are still there.
+fn goes_on(core: &mut Core, id: u64, now: u64) -> bool {
+    let t = core.terms.get_mut(&id).unwrap();
+    let o = t.outside.as_mut().unwrap();
+    if o.runs() {
+        o.ran_ms = now;
+        return true;
+    }
+    if !o.replaced {
+        return false;
+    }
+    let log = t.agent_log.as_deref();
+    let open = log.filter(|log| agentlog::codex_has_open(log));
+    let next = open.and_then(agentlog::codex_daemon);
+    if let Some((pid, born)) = next.and_then(|pid| Some((pid, agentlog::born(pid)?))) {
+        (o.pid, o.born, o.ran_ms) = (pid, born, now);
+        t.life = Life::Running { pid };
+        core.save_layout();
+        return true;
+    }
+    now.saturating_sub(o.ran_ms) < REPLACED_MS
+}
+
+/// What Codex's log says of its turns that no hook does: an error ended one, or Codex went
+/// on by itself. Whether it said something new.
+fn by_its_log(core: &mut Core, id: u64, now: u64) -> bool {
+    let t = core.terms.get_mut(&id).unwrap();
+    let open = t.open_turn.is_some();
+    let o = t.outside.as_mut().unwrap();
+    let log = t.agent_log.clone().unwrap_or_default();
+    let len = log.metadata().map_or(0, |m| m.len());
+    if len == o.looked_len {
+        return false;
+    }
+    let Some(last) = agentlog::codex_latest(&log).filter(|x| x.at_ms > o.heard_ms) else {
+        o.looked_len = len;
+        return false;
+    };
+    let same = last.turn.is_some() && last.turn == o.turn;
+    if same && open && matches!(last.stands, Stands::Over(..)) {
+        // Its hook may be on its way.
+        if now.saturating_sub(last.at_ms) < UNSAID_MS {
+            return false;
+        }
+    }
+    o.looked_len = len;
+    match last.stands {
+        Stands::Over(state, said) if same && open => {
+            end_turn(core, id, state, said.as_deref());
+            true
+        }
+        // What was cut short goes on, as another turn of Codex's.
+        Stands::Began(Some(_)) if !same && open => {
+            o.turn = last.turn;
+            true
+        }
+        Stands::Began(Some(why)) if !same => {
+            let own = EventParams {
+                text: Some(why.into()),
+                turn: last.turn,
+                own: true,
+                ..EventParams::default()
+            };
+            (o.heard_ms, o.log_len) = (now, len);
+            prompted(core, id, &own);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -632,9 +830,75 @@ impl Core {
 }
 
 impl Term {
-    /// The turn that just opened is a prompt its agent never got, so it is none. One that
-    /// has been open longer is another, which the prompt came in the middle of.
-    fn never_got(&mut self, now: u64) -> bool {
+    /// Whether it is the conversation that an event is from, in a window of its own.
+    fn has_conversation(&self, q: &EventParams) -> bool {
+        let o = self.outside.as_ref();
+        o.is_some_and(|o| {
+            o.conversation.is_some() && o.conversation == q.conversation && o.app == q.app
+        })
+    }
+
+    /// When the agent here was last given something: typed, or with the command it was
+    /// started with.
+    fn given_ms(&self) -> u64 {
+        let opened = self.open_turn.map_or(0, |i| self.turns[i].started_ms);
+        self.last_input_ms.max(self.started_ms).max(opened)
+    }
+
+    /// Whether a prompt that Codex's hooks came with is the one that was just given to the
+    /// Codex here. Each is one conversation's only.
+    fn was_given(&mut self, codex: &[Vec<String>], prompt: &str, cwd: Option<&str>) -> bool {
+        if codex.is_empty() || prompt.is_empty() || self.told_ms >= self.given_ms() {
+            return false;
+        }
+        let typed = match self.open_turn {
+            Some(i) => self.turns[i].input.clone(),
+            None => clean_input(&self.pending_input),
+        };
+        // `codex "Fix it"` has its first prompt from its command.
+        let mut arguments = codex.iter().flatten();
+        if agentlog::same_prompt(&typed, prompt) || arguments.any(|a| a.trim() == prompt) {
+            return true;
+        }
+        // One completed with Tab, picked from the ones before, or a command of Codex's that
+        // stands for a longer text (`/init`).
+        let words_unknown = typed.is_empty() || typed.starts_with('/');
+        let same_folder = cwd.is_some_and(|d| self.work_dir() == Path::new(d));
+        self.shows(prompt) || self.open_turn.is_some() && words_unknown && same_folder
+    }
+
+    /// The words of the prompt it was just given, where they weren't typed here: they came
+    /// with the command it was started with, or from the ones before. Whether they go with
+    /// a turn that is open.
+    fn says_prompt(&mut self, prompt: &str) -> bool {
+        let words = || -> String {
+            let printed = visible::printed(prompt.trim().as_bytes());
+            printed.chars().take(INPUT_MAX).collect()
+        };
+        match self.open_turn {
+            Some(i) if self.turns[i].input.is_empty() => {
+                self.turns[i].input = words();
+                true
+            }
+            None if clean_input(&self.pending_input).is_empty() => {
+                self.pending_input = words();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the start of this text is on its screen, however it is wrapped there.
+    fn shows(&mut self, text: &str) -> bool {
+        let packed = |s: &str| s.split_whitespace().collect::<String>();
+        let start: String = packed(text).chars().take(40).collect();
+        !start.is_empty() && packed(&self.emu.text(0)).contains(&start)
+    }
+
+    /// A hook answered this prompt itself, so the agent never got it: the turn that just
+    /// opened with it is none, and neither is one that opens with it a moment later. A
+    /// turn that has been open longer is another, which the prompt came in the middle of.
+    fn never_got(&mut self, prompt: &str, now: u64) -> bool {
         let last = self.turns.len().checked_sub(1);
         let young = self.open_turn.is_some()
             && self.open_turn == last
@@ -642,8 +906,24 @@ impl Term {
         if young {
             self.turns.pop();
             self.open_turn = None;
+        } else if self.open_turn.is_none() {
+            self.hooked = Some((now, prompt.to_string()));
         }
         young
+    }
+
+    /// Whether the turn that is about to open is a prompt that a hook just answered: the
+    /// agent's status came a moment after its hook.
+    pub(super) fn was_hooked(&mut self, now: u64) -> bool {
+        let Some((at, prompt)) = self.hooked.take() else {
+            return false;
+        };
+        let it = now.saturating_sub(at) < JUST_OPENED_MS
+            && agentlog::same_prompt(&clean_input(&self.pending_input), &prompt);
+        if it {
+            self.pending_input.clear();
+        }
+        it
     }
 
     /// The turns undone and redone since its agent was last told, which it is now.
@@ -744,12 +1024,13 @@ mod tests {
             (24, 80),
             true,
         );
-        assert!(!t.never_got(10_000), "no turn at all");
+        assert!(!t.never_got("Fix it", 10_000), "no turn at all");
         t.turns.push(Turn::new(1, 1_000, "Fix it".into(), None));
         t.open_turn = Some(0);
-        assert!(!t.never_got(1_000 + JUST_OPENED_MS), "at work for a while");
+        let later = 1_000 + JUST_OPENED_MS;
+        assert!(!t.never_got("Fix it", later), "at work for a while");
         assert_eq!((t.turns.len(), t.open_turn), (1, Some(0)));
-        assert!(t.never_got(1_000 + JUST_OPENED_MS - 1));
+        assert!(t.never_got("Fix it", later - 1));
         assert_eq!((t.turns.len(), t.open_turn), (0, None));
     }
 

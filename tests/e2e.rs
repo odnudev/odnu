@@ -12832,3 +12832,548 @@ fn an_agent_in_one_of_odnus_terminals_is_told_of_an_undo_and_recorded_once() {
     let answer = hook(inner.trim().parse().unwrap(), &outer);
     assert_eq!(answer["within"], *outer, "{answer}");
 }
+
+fn codex_plugin(script: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("codex-plugin/scripts")
+        .join(script)
+}
+
+/// Codex's background process, which runs the hooks of all its windows: a shell by its name
+/// and with its arguments, which runs what it is given.
+struct Codex {
+    process: Own,
+    home: PathBuf,
+}
+
+impl Codex {
+    fn open(s: &Server, cwd: &Path) -> Codex {
+        let home = s.dir.join("codex-home");
+        for dir in [
+            "bin",
+            "sessions/2026/12/27",
+            "thread-writer-locks",
+            "app-server-daemon",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let program = home.join("bin/codex");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .args(["-s", "app-server"])
+            .env_remove("CODEX_SESSION_ID")
+            // As if a window in Odnu's first terminal had started it, which says nothing of
+            // the others.
+            .env("ODNU_TERMINAL_ID", "t1")
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let kept = home.join("app-server-daemon/daemon.pid");
+        std::fs::write(kept, json!({"pid": process.id()}).to_string()).unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        Codex { process, home }
+    }
+
+    /// The id of a conversation, by a letter from a to f.
+    fn id(talk: &str) -> String {
+        format!("01a2b65c-56e0-7f60-864d-{talk:0>12}")
+    }
+
+    fn log(&self, talk: &str) -> PathBuf {
+        let name = format!("rollout-2026-12-27T07-17-14-{}.jsonl", Codex::id(talk));
+        self.home.join("sessions/2026/12/27").join(name)
+    }
+
+    /// Its log of a conversation goes on.
+    fn logs(&self, talk: &str, event: Value) {
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.log(talk))
+            .unwrap();
+        let line = json!({"timestamp": iso(now_ms()), "type": "event_msg", "payload": event});
+        writeln!(log, "{line}").unwrap();
+    }
+
+    /// One of a conversation's events, through a script of the plugin's: what the script
+    /// answers, or null.
+    fn hook(&mut self, s: &Server, talk: &str, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hook_event_name": event, "session_id": Codex::id(talk), "cwd": self.process.cwd,
+            "transcript_path": self.log(talk), "model": "gpt-5.5", "permission_mode": "default",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let script = match event {
+            "SessionStart" => "start.sh",
+            _ => "event.sh",
+        };
+        let command = format!(
+            "sh '{}' < '{}'",
+            codex_plugin(script).display(),
+            given.display()
+        );
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+
+    fn asked(&mut self, s: &Server, talk: &str, prompt: &str, turn: &str) -> Value {
+        let more = json!({"prompt": prompt, "turn_id": turn});
+        self.hook(s, talk, "UserPromptSubmit", more)
+    }
+
+    /// The line a turn that is over ends with.
+    fn stops(&mut self, s: &Server, talk: &str, turn: &str) -> String {
+        let more = json!({"turn_id": turn, "last_assistant_message": "Done."});
+        let said = self.hook(s, talk, "Stop", more);
+        said["systemMessage"].as_str().unwrap_or("").to_string()
+    }
+}
+
+#[test]
+fn codexs_windows_share_one_process_and_each_has_its_own_turns() {
+    if !codex_plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    s.ok(&["server", "stop"]);
+    let mut codex = Codex::open(&s, &repo);
+    let listed = || -> Vec<Value> { serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap() };
+    // Its first session starts the server, and says once that turns are recorded. Codex
+    // asks for nothing yet, so there is nothing to list.
+    let source = json!({"source": "startup"});
+    let said = codex.hook(&s, "a", "SessionStart", source.clone());
+    let said = said["systemMessage"].as_str().unwrap();
+    assert!(said.contains("Send `odnu undo` to take back"), "{said}");
+    assert_eq!(codex.hook(&s, "a", "SessionStart", source), json!({}));
+    assert_eq!(listed().len(), 0);
+
+    // Two windows in one folder: each has a terminal, and each turn ends with a line.
+    assert_eq!(codex.asked(&s, "a", "Make it teal", "a1"), Value::Null);
+    std::fs::write(repo.join("teal.css"), "teal\n").unwrap();
+    assert_eq!(
+        codex.stops(&s, "a", "a1"),
+        "teal.css +1 · odnu undo 1 takes this back"
+    );
+    codex.asked(&s, "b", "Add a footer", "b1");
+    std::fs::write(repo.join("footer.html"), "<p>\n").unwrap();
+    std::fs::write(repo.join("footer.css"), "p\n").unwrap();
+    assert_eq!(
+        codex.stops(&s, "b", "b1"),
+        "2 files +2 · odnu undo 1 takes this back"
+    );
+    let (a, b) = (s.get("codex"), s.get("codex-2"));
+    assert_eq!(a["pid"], b["pid"], "{a} {b}");
+    assert_eq!(b["conversation"], Codex::id("b"), "{b}");
+    let (a, b) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    let turn = &s.turns(&[a])[0];
+    assert_eq!(turn["log"], codex.log("a").to_str().unwrap(), "{turn}");
+    // What Codex runs is told its conversation. Neither its process nor the environment of
+    // its first window says it.
+    for (told, own) in [(Some("a"), Some(a)), (Some("b"), Some(b)), (None, None)] {
+        let told = told.map(|t| format!("CODEX_SESSION_ID={}", Codex::id(t)));
+        let me = format!("{} odnu get me", told.unwrap_or_default());
+        let me = codex.process.runs(&s, &me);
+        match own {
+            Some(id) => assert!(me.contains(&format!("\"id\": \"{id}\"")), "{me}"),
+            None => assert!(me.contains("Odnu has neither"), "{me}"),
+        }
+    }
+
+    // So is an agent that one of its commands runs, which works in its turn.
+    let gate = s.dir.join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let waits = format!("while [ -e '{}' ]; do sleep 0.02; done; :", gate.display());
+    let told = Codex::id("b");
+    let runs = format!("CODEX_SESSION_ID={told} sh -c \"{waits}\" & echo $!");
+    let inner: u32 = codex.process.runs(&s, &runs).trim().parse().unwrap();
+    let start = json!({"app": "claude-code", "event": "start", "pid": inner, "cwd": repo});
+    let answer = Rpc::connect(&s).call("agent.event", start);
+    match cfg!(target_os = "macos") {
+        // A Mac hides the environment of a program of its own, such as `sh`.
+        true => assert!(answer["result"]["within"].is_string(), "{answer}"),
+        false => assert_eq!(answer["result"]["within"], b, "{answer}"),
+    }
+
+    // Each takes back its own, and only it hears of that.
+    let answer = codex.asked(&s, "a", "odnu undo", "a2");
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Undone: turn 1, \"Make it teal\".\n  deleted: teal.css\nodnu redo 1"),
+        "{reason}"
+    );
+    assert!(!repo.join("teal.css").exists() && repo.join("footer.html").exists());
+    let answer = codex.asked(&s, "b", "odnu turns", "b2");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("  1  \"Add a footer\": 2 files, +2 -0\n") && !reason.contains("teal"),
+        "{reason}"
+    );
+    assert_eq!(codex.asked(&s, "b", "Go on", "b3"), Value::Null);
+    assert_eq!(codex.stops(&s, "b", "b3"), "", "it changed nothing");
+    let answer = codex.asked(&s, "b", "odnu undo 2", "b3");
+    assert_eq!(
+        answer["reason"],
+        "Turn 2 changed no files, so there is nothing to undo."
+    );
+    // One that is stopped midway ends with its line too.
+    codex.asked(&s, "b", "Go on again", "b4");
+    std::fs::write(repo.join("half.txt"), "1\n").unwrap();
+    let said = codex.hook(&s, "b", "Interrupt", json!({"turn_id": "b4"}));
+    assert_eq!(
+        said["systemMessage"], "half.txt +1 · odnu undo 3 takes this back",
+        "{said}"
+    );
+    assert_eq!(s.turns(&[b])[2]["end_state"], "idle");
+    let answer = codex.asked(&s, "a", "Go on", "a3");
+    let told = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        told.contains("undid your turn 1 (\"Make it teal\""),
+        "{told}"
+    );
+    assert_eq!(s.turns(&[a]).len(), 2);
+
+    // It asks for a permission, and goes on once what it asked for runs.
+    let sees = |what: &str, want: &str| {
+        s.eventually(what, Duration::from_secs(10), || {
+            let t = s.get(a);
+            (t["summary"] != want).then(|| t.to_string())
+        });
+    };
+    let command = format!("{waits} it was allowed");
+    let asks = json!({"turn_id": "a3", "tool_name": "Bash", "tool_input": {"command": &command}});
+    codex.hook(&s, "a", "PermissionRequest", asks);
+    assert_eq!(s.get(a)["attention"]["msg"], format!("Bash: {command}"));
+    codex.process.runs(&s, &format!("sh -c \"{command}\" & :"));
+    sees("its going on", "working");
+    // What was run ends with this.
+    std::fs::remove_file(gate).unwrap();
+
+    // No hook tells that an error ended a turn, or that its goal has it go on.
+    std::thread::sleep(Duration::from_millis(5));
+    let failed =
+        json!({"type": "task_complete", "turn_id": "a3", "error": {"message": "No credits."}});
+    codex.logs("a", failed);
+    let turn = s.settled_turn(a, 2);
+    assert_eq!(turn["end_state"], "error", "{turn}");
+    assert_eq!(turn["end_msg"], "No credits.", "{turn}");
+    let goal = json!({"type": "task_started", "turn_id": "a4",
+        "turn_attribution": {"turn_trigger": "goal"}});
+    codex.logs("a", goal);
+    // No hook waits here for the files that the turn starts from.
+    s.eventually("its goal", Duration::from_secs(10), || {
+        let turns = s.turns(&[a]);
+        (turns.get(2).is_none_or(|t| t["base"].is_null())).then(|| format!("{turns:?}"))
+    });
+    std::fs::write(repo.join("goal.txt"), "1\n").unwrap();
+    assert_eq!(
+        codex.stops(&s, "a", "a4"),
+        "goal.txt +1 · odnu undo 3 takes this back"
+    );
+    assert_eq!(s.turns(&[a])[2]["input"], "it goes on with its goal");
+
+    // A subagent works in the turn that started it, and a conversation that nothing is kept
+    // of is none of yours.
+    codex.asked(&s, "a", "Ask another", "a5");
+    let sub = json!({"turn_id": "x1", "agent_id": "01", "prompt": "Look"});
+    codex.hook(&s, "a", "UserPromptSubmit", sub.clone());
+    codex.hook(&s, "a", "Stop", sub);
+    // So does a message sent meanwhile. The log's latest turn is still the one before.
+    codex.logs("a", json!({"type": "token_count"}));
+    std::thread::sleep(Duration::from_millis(700));
+    codex.asked(&s, "a", "And this", "a5");
+    let t = s.get(a);
+    assert_eq!(
+        (&t["turn_open"], s.turns(&[a]).len()),
+        (&json!(true), 4),
+        "{t}"
+    );
+    let aside = json!({"turn_id": "c1", "transcript_path": null, "prompt": "Guess"});
+    codex.hook(&s, "c", "UserPromptSubmit", aside);
+    assert_eq!(listed().len(), 2);
+
+    // A window closes, and its conversation is taken up in another, with a command first.
+    codex.hook(&s, "b", "SessionEnd", json!({"reason": "other"}));
+    assert_eq!(listed().len(), 1);
+    let answer = codex.asked(&s, "b", "odnu undo", "b5");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Nothing changed: an agent works"),
+        "{reason}"
+    );
+    codex.stops(&s, "a", "a5");
+    let answer = codex.asked(&s, "b", "odnu undo", "b6");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Undone: turn 3, \"Go on again\""),
+        "{reason}"
+    );
+    assert_eq!(s.get(b)["summary"], "idle");
+    // An app that runs a Codex of its own shows what a hook says, and not why it held a
+    // prompt back.
+    std::fs::remove_file(codex.home.join("app-server-daemon/daemon.pid")).unwrap();
+    let answer = codex.asked(&s, "b", "odnu undo", "b7");
+    let said = answer["systemMessage"].as_str().unwrap();
+    assert!(
+        said.starts_with("Undone: turn 1, \"Add a footer\""),
+        "{said}"
+    );
+    assert_eq!(answer["decision"], "block", "{answer}");
+}
+
+#[test]
+fn a_turn_goes_on_when_codex_replaces_its_process_in_the_middle_of_it() {
+    if !codex_plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut codex = Codex::open(&s, &repo);
+    codex.asked(&s, "a", "Two files", "a1");
+    let id = s.get("codex")["id"].as_str().unwrap().to_string();
+    // Another window has done what it was asked, and is closed by the time the process is
+    // replaced.
+    codex.asked(&s, "b", "Look around", "b1");
+    codex.stops(&s, "b", "b1");
+    std::fs::write(repo.join("one.txt"), "1\n").unwrap();
+    // The new process opens the conversation, and goes on with another turn of its own.
+    drop(codex);
+    let codex = Codex::open(&s, &repo);
+    let lock = format!("thread-writer-locks/{}.lock", Codex::id("a"));
+    std::fs::write(codex.home.join(lock), "").unwrap();
+    codex.logs("a", json!({"type": "turn_aborted", "turn_id": "a1"}));
+    codex.logs(
+        "a",
+        json!({"type": "task_started", "turn_id": "a2",
+            "turn_attribution": {"turn_trigger": "daemon_recovery"}}),
+    );
+    let goes_on_in = |pid: u32| {
+        s.eventually("the new process", Duration::from_secs(10), || {
+            let t = s.get(&id);
+            (t["pid"] != pid || t["turn_open"] != true).then(|| t.to_string())
+        });
+        // Not the one whose window is closed: nobody has that conversation open.
+        assert_ne!(s.get("codex-2")["pid"], pid);
+    };
+    goes_on_in(codex.process.pid());
+    // It is replaced again while no server is there to see it, and a server that starts now
+    // waits for the new one too.
+    s.ok(&["server", "stop"]);
+    drop(codex);
+    s.ok(&["server", "start"]);
+    std::thread::sleep(Duration::from_millis(700));
+    let t = s.get(&id);
+    assert_eq!(
+        (&t["summary"], &t["turn_open"]),
+        (&json!("working"), &json!(true)),
+        "{t}"
+    );
+    let mut codex = Codex::open(&s, &repo);
+    goes_on_in(codex.process.pid());
+    std::fs::write(repo.join("two.txt"), "2\n").unwrap();
+    assert_eq!(
+        codex.stops(&s, "a", "a2"),
+        "2 files +2 · odnu undo 1 takes this back"
+    );
+    assert_eq!(s.turns(&[&id]).len(), 1);
+    // The closed one isn't waited for for ever.
+    s.eventually("its end", Duration::from_secs(40), || {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        (all.len() != 1).then(|| format!("{all:?}"))
+    });
+}
+
+#[test]
+fn a_codex_in_one_of_odnus_terminals_is_recorded_there_alone() {
+    if !codex_plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut codex = Codex::open(&s, &repo);
+    let program = codex.home.join("bin/codex").display().to_string();
+    let cwd = repo.to_str().unwrap();
+    let opened = |name: &str, more: &[&str]| -> String {
+        let args = ["run", "--bg", "--name", name, "--cwd", cwd, "--", &program];
+        first_field(&s.ok(&[&args[..], more].concat()))
+    };
+    let id = opened("here", &[]);
+    let listed = || -> usize {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        all.len()
+    };
+    // Its window reports that it works, and that it is idle, once these files are there.
+    let reports = |name: &str| -> [PathBuf; 2] {
+        let gates = ["works", "idle"].map(|state| s.dir.join(format!("{name}-{state}")));
+        let says = |gate: &Path, state: &str| {
+            format!(
+                "until [ -e '{}' ]; do sleep 0.02; done; printf '\\033]7501;state={state}:app=codex\\033\\134'",
+                gate.display()
+            )
+        };
+        let (works, idle) = (says(&gates[0], "working"), says(&gates[1], "idle"));
+        s.ok(&["send", &id, &format!("({works}; {idle}) & :")]);
+        gates
+    };
+    let shows = |gate: &Path, state: &str| {
+        std::fs::write(gate, "").unwrap();
+        s.eventually(state, Duration::from_secs(5), || {
+            let t = s.get(&id);
+            (t["summary"] != state).then(|| t.to_string())
+        });
+    };
+    let [works, idle] = reports("first");
+    s.ok(&["send", &id, "echo hello"]);
+    shows(&works, "working");
+    shows(&idle, "idle");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "echo hello", "{turn}");
+    // The process that runs the hooks isn't in that terminal, but the prompt was typed there.
+    assert_eq!(codex.asked(&s, "a", "echo hello", "a1"), Value::Null);
+    assert_eq!((listed(), s.turns(&[&id]).len()), (1, 1));
+    assert_eq!(s.get(&id)["conversation"], Codex::id("a"));
+    assert_eq!(codex.stops(&s, "a", "a1"), "", "it shows here");
+    // It was typed there once, so the same in another conversation is another window's.
+    codex.asked(&s, "b", "echo hello", "b1");
+    assert_eq!(listed(), 2);
+    assert_eq!(s.get("codex")["conversation"], Codex::id("b"));
+    // One a hook answers is no turn, though the window reports that Codex works on it, and
+    // only after the hook was done.
+    s.ok(&["undo", &id, "1", "--force"]);
+    let [works, idle] = reports("second");
+    let [works_again, idle_again] = reports("third");
+    s.ok(&["send", &id, "odnu turns"]);
+    let answer = codex.asked(&s, "a", "odnu turns", "a2");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("1  \"echo hello\": changed nothing"),
+        "{reason}"
+    );
+    shows(&works, "working");
+    shows(&idle, "idle");
+    assert_eq!(s.turns(&[&id]).len(), 1);
+    // The next is one. Its words weren't typed here, so its hook brings them.
+    shows(&works_again, "working");
+    codex.asked(&s, "a", "echo picked", "a3");
+    shows(&idle_again, "idle");
+    assert_eq!(s.settled_turn(&id, 2)["input"], "echo picked");
+    // Its log says from now on that it is here, whatever Codex made of what was typed.
+    s.ok(&["send", &id, "echo $short"]);
+    codex.asked(&s, "a", "What it stands for", "a4");
+    assert_eq!(listed(), 2);
+    // Nor were they typed where Codex was started with its prompt.
+    let started = opened("started", &["-c", "read x", "Fix it"]);
+    codex.asked(&s, "c", "Fix it", "c1");
+    assert_eq!(s.get(&started)["conversation"], Codex::id("c"));
+    assert_eq!(listed(), 3);
+    // The other window's conversation is taken up in this terminal, and is here alone.
+    s.ok(&["send", &id, "echo again"]);
+    codex.asked(&s, "b", "echo again", "b2");
+    assert_eq!(s.get(&id)["conversation"], Codex::id("b"));
+    assert_eq!(listed(), 2);
+}
+
+#[test]
+fn codexs_plugin_is_whole_and_says_what_is_missing() {
+    if !codex_plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let json = |path: &str| -> Value { serde_json::from_str(&read(path)).unwrap() };
+    // Codex looks here before it takes the marketplace made for Claude Code.
+    let listed = json(".agents/plugins/marketplace.json")["plugins"][0].clone();
+    assert_eq!(listed["source"]["path"], "./codex-plugin", "{listed}");
+    let plugin = json("codex-plugin/.codex-plugin/plugin.json");
+    assert_eq!(plugin["name"], listed["name"], "{plugin}");
+    let hooks = json("codex-plugin/hooks/hooks.json")["hooks"].clone();
+    for (event, hook) in hooks.as_object().unwrap() {
+        let command = hook[0]["hooks"][0]["command"].as_str().unwrap();
+        let script = match event.as_str() {
+            "SessionStart" => "start.sh",
+            _ => "event.sh",
+        };
+        assert_eq!(
+            command,
+            format!("sh \"${{PLUGIN_ROOT}}/scripts/{script}\""),
+            "{event}"
+        );
+    }
+    // Each of Odnu's commands is in Codex's menu too, where Codex doesn't pick it by itself.
+    for name in ["undo", "redo", "turns"] {
+        let skill = read(&format!("codex-plugin/skills/{name}/SKILL.md"));
+        assert!(
+            skill.starts_with(&format!("---\nname: {name}\n")),
+            "{skill}"
+        );
+        let shown = read(&format!("codex-plugin/skills/{name}/agents/openai.yaml"));
+        assert!(
+            shown.contains("allow_implicit_invocation: false"),
+            "{shown}"
+        );
+    }
+
+    let s = Server::start("");
+    let run = |script: &str, dir: &Path, text: &str| -> String {
+        let mut c = Command::new("/bin/sh");
+        c.arg(codex_plugin(script))
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("ODNU_RUNTIME_DIR", s.dir.join("nowhere"));
+        fed(&mut c, text)
+    };
+    let start = json!({"hook_event_name": "SessionStart", "turn_id": "t"}).to_string();
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "turn_id": "t"}).to_string();
+    let empty = s.dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let elsewhere = [
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+    ];
+    if !elsewhere.iter().any(|d| Path::new(d).join("odnu").exists()) {
+        let said = run("start.sh", &empty, &start);
+        assert!(said.contains("Install it: https://odnu.dev"), "{said}");
+        assert_eq!(run("event.sh", &empty, &prompt), "");
+    }
+    // One from before 0.30 says nothing to an agent it doesn't know; one from before 0.28
+    // has no such command, and its 2 would block a prompt.
+    let old = s.dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    for body in ["exit 0", "echo 'unrecognized' >&2; exit 2"] {
+        script(&old.join("odnu"), &format!("#!/bin/sh\n{body}\n"));
+        let said = run("start.sh", &old, &start);
+        assert!(said.contains("needs 0.30 or later"), "{said}");
+        assert_eq!(run("event.sh", &old, &prompt), "");
+    }
+    // What isn't an event is nothing to say anything about.
+    let odnu = Path::new(BIN).parent().unwrap();
+    assert_eq!(run("event.sh", odnu, "{not json"), "");
+    // Claude Code's plugin does nothing where Codex runs it.
+    let other = root.join("plugin/scripts/event.sh");
+    let mut c = Command::new("/bin/sh");
+    c.arg(other).env("PATH", odnu).env("HOME", odnu);
+    c.env("ODNU_RUNTIME_DIR", s.dir.join("nowhere"));
+    assert_eq!(fed(&mut c, &prompt), "");
+    assert!(!s.dir.join("nowhere").exists());
+}

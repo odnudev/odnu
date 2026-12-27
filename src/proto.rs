@@ -46,6 +46,7 @@ pub const FEATURES: &[&str] = &[
     "phone",
     "resize.lend",
     "agent.event",
+    "agent.conversation",
 ];
 
 /// (method, summary) — served by `rpc.methods` and printed by `odnu methods`.
@@ -446,6 +447,10 @@ pub struct TerminalInfo {
     /// its screen and keyboard are elsewhere.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// Its agent's own id for the conversation it is in, once Odnu knows it: Claude Code's
+    /// session, or Codex's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
     /// An earlier run's turns: brought back from a repository's saved ledger after the
     /// server restarted, or left by an agent in a window of its own that ended. It runs
     /// nothing. `terminal.list` leaves it out unless asked for `all`.

@@ -298,7 +298,8 @@ pub fn refuse_other_user(stream: &UnixStream, socket: &std::path::Path) -> Resul
 
 /// The terminal this process works for: the one it runs in, or that of the agent, in a
 /// window of its own, that started it. What started it says so better than its
-/// environment, which an editor or a tmux opened from a terminal hands on.
+/// environment, which an editor or a tmux opened from a terminal hands on. Where one
+/// process has many windows, neither says which.
 pub async fn own_terminal(client: &Client) -> Option<TerminalInfo> {
     let listed = client.call("terminal.list", json!({})).await.ok()?;
     let all: Vec<TerminalInfo> = serde_json::from_value(listed).ok()?;
@@ -307,6 +308,11 @@ pub async fn own_terminal(client: &Client) -> Option<TerminalInfo> {
         let Some(pid) = above.filter(|p| *p > 1) else {
             break;
         };
+        if agentlog::serves_many(pid) {
+            let conversation = std::env::var("CODEX_SESSION_ID").ok();
+            let folder = std::env::current_dir().ok()?;
+            return agentlog::one_of_many(&all, conversation.as_deref(), &folder).cloned();
+        }
         if let Some(own) = all.iter().find(|t| t.pid == Some(pid)) {
             return Some(own.clone());
         }

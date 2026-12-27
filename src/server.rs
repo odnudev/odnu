@@ -401,6 +401,9 @@ fn turn_hook(
         t.answered_ms = None;
     }
     if t.open_turn.is_none() && !exited && after == Some(State::Working) && !busy(before) {
+        if t.was_hooked(now) {
+            return false;
+        }
         start_turn(t, jobs, id, now, false);
         return true;
     }
@@ -788,6 +791,10 @@ struct Term {
     outside: Option<Outside>,
     /// Its turns its agent knows to be undone, by when they started.
     told: BTreeSet<u64>,
+    /// When a hook last said which conversation the prompt given here is in.
+    told_ms: u64,
+    /// The prompt a hook answered itself last, and when: its agent never got it.
+    hooked: Option<(u64, String)>,
     /// Its wrapper heard this server is stopping and sends nothing more to it: all it
     /// sent before is in this terminal's screen and turns.
     paused: bool,
@@ -899,6 +906,8 @@ impl Term {
             wrapped: false,
             outside: None,
             told: BTreeSet::new(),
+            told_ms: 0,
+            hooked: None,
             paused: false,
             restored: false,
             session: None,
@@ -961,6 +970,12 @@ impl Term {
         self.front()
             .and_then(dir_at)
             .unwrap_or_else(|| self.spec.cwd.clone())
+    }
+
+    /// Its agent's own id for the conversation it is in, as far as Odnu knows.
+    fn conversation(&self) -> Option<String> {
+        let told = self.outside.as_ref().and_then(|o| o.conversation.clone());
+        told.or_else(|| agentlog::conversation_of(self.agent_log.as_deref()?))
     }
 
     /// What a holder hands to the next server about this terminal: enough to take it
@@ -1223,6 +1238,7 @@ impl Term {
             notice: self.notice.clone(),
             wrapped: self.wrapped,
             outside: self.outside.is_some(),
+            conversation: self.conversation(),
             restored: self.restored,
             infer_turns: self.infers(),
             reviewer: self.reviewer,
@@ -5381,7 +5397,7 @@ fn ledger_worker(
                 if let Some(r) = &repo {
                     save_ledger(&shared, r, &mut known);
                 }
-                let (base, fallback, log, window, name, others, input, shared_logs) = {
+                let (base, fallback, log, window, name, others, input, shared_logs, outside) = {
                     let core = lock(&shared);
                     let Some(t) = core.terms.get(&term) else {
                         continue;
@@ -5405,6 +5421,7 @@ fn ledger_worker(
                         others,
                         tr.map(|x| x.input.clone()).unwrap_or_default(),
                         sandbox::logs(&t.labels),
+                        t.outside.is_some(),
                     )
                 };
                 // Claude Code names its log in a session file. Codex and Gemini CLI name
@@ -5414,7 +5431,8 @@ fn ledger_worker(
                 let claude = pid.and_then(agentlog::find_log);
                 let other = match (&shared_logs, pid, window) {
                     (Some(dir), _, Some(w)) => logs.find_shared(dir, &cwd, w, &input),
-                    (None, Some(p), Some(w)) if claude.is_none() => {
+                    // An agent in a window of its own said which log is its.
+                    (None, Some(p), Some(w)) if claude.is_none() && !(outside && log.is_some()) => {
                         logs.find_other(p, w, &input, log.as_deref())
                     }
                     _ => None,
@@ -7706,7 +7724,7 @@ fn adopt(shared: &Shared) -> (Vec<(u64, hold::Held)>, SavedReviews) {
         if let Some(h) = &p.holder {
             listed.insert(h.clone());
         }
-        t.outside = p.outside.clone();
+        t.outside = p.outside.clone().map(|o| o.taken_over(now));
         t.told = p.told.clone();
         if let Some(Some(pid)) = outside {
             t.life = Life::Running { pid };

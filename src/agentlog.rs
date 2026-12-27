@@ -31,13 +31,13 @@
 //! None of this is a documented interface. If it changes, turns lose the list of what
 //! they ran, and nothing else.
 
-use crate::proto::RanInfo;
+use crate::proto::{RanInfo, TerminalInfo};
 use crate::status;
 use crate::term::shown;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// The most calls one turn keeps. Later ones are only counted.
@@ -46,6 +46,8 @@ pub const RAN_MAX: usize = 400;
 const WHAT_MAX: usize = 1000;
 /// How much of a failed call's result is kept, in characters.
 const ERROR_MAX: usize = 300;
+/// How much of a log's end is read for how its latest turn stands.
+const TAIL_BYTES: u64 = 256 * 1024;
 
 /// `<config>/sessions/<pid>.json`, as much of it as is needed here.
 #[derive(Deserialize)]
@@ -104,6 +106,156 @@ pub fn doing(log: &Path, pid: u32) -> Option<(Doing, u64)> {
     Some((doing, s.status_at?))
 }
 
+/// How Codex's latest turn stands, by its log.
+#[derive(Debug, PartialEq)]
+pub struct Latest {
+    pub at_ms: u64,
+    /// Codex's own id for it.
+    pub turn: Option<String>,
+    pub stands: Stands,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Stands {
+    /// Under way; and where nobody asked for it, why Codex goes on by itself.
+    Began(Option<&'static str>),
+    /// Over, with its last words, or what went wrong.
+    Over(status::State, Option<String>),
+}
+
+/// How Codex's latest turn stands, by the end of its log. `None` where a long turn began
+/// before that, and for a log that isn't Codex's.
+pub fn codex_latest(log: &Path) -> Option<Latest> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    let last = tail
+        .split(|b| *b == b'\n')
+        .rev()
+        .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+        .filter(|v| v["type"] == "event_msg")
+        .find(|v| {
+            let kind = v["payload"]["type"].as_str();
+            matches!(
+                kind,
+                Some("task_started" | "task_complete" | "turn_aborted")
+            )
+        })?;
+    let p = &last["payload"];
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let stands = match p["type"].as_str()? {
+        "task_started" => Stands::Began(match p["turn_attribution"]["turn_trigger"].as_str() {
+            Some("goal") => Some("it goes on with its goal"),
+            Some("daemon_recovery") => Some("it goes on after a restart"),
+            _ => None,
+        }),
+        "turn_aborted" => Stands::Over(status::State::Idle, None),
+        _ if p["error"].is_null() => {
+            Stands::Over(status::State::Done, text(&p["last_agent_message"]))
+        }
+        _ => Stands::Over(status::State::Error, text(&p["error"]["message"])),
+    };
+    Some(Latest {
+        at_ms: last["timestamp"].as_str().and_then(parse_time)?,
+        turn: text(&p["turn_id"]),
+        stands,
+    })
+}
+
+/// Whether a command that an agent asked a permission for runs now, so that it was allowed:
+/// nothing else says so before the command ends. `asks` is what the agent asked, such as
+/// `Bash: npm publish`.
+pub fn allowed(pid: u32, asks: &str) -> bool {
+    // A shell takes the quotes off, and may give its place to the one command it was given.
+    let packed = |s: &str| -> String {
+        let skipped = |c: &char| c.is_whitespace() || "⏎'\"\\".contains(*c);
+        s.chars().filter(|c| !skipped(c)).collect()
+    };
+    let asked = asks.split_once(": ").map_or("", |(_, what)| what);
+    let start = asked.strip_suffix('…').map(packed);
+    let whole = packed(asked);
+    let is_it = |c: &str| match &start {
+        Some(start) => !start.is_empty() && packed(c).starts_with(start),
+        None => !whole.is_empty() && packed(c) == whole,
+    };
+    all_pids()
+        .into_iter()
+        .filter(|p| parent(*p) == Some(pid))
+        .filter_map(proc_argv)
+        .any(|argv| argv.last().is_some_and(|c| is_it(c)) || is_it(&argv.join(" ")))
+}
+
+/// The id of the conversation a log is of: Claude Code and Codex name the file by it.
+pub fn conversation_of(log: &Path) -> Option<String> {
+    let name = log.file_stem()?.to_str()?;
+    let id = name.get(name.len().checked_sub(36)?..)?;
+    let fits = |(i, c): (usize, char)| match i {
+        8 | 13 | 18 | 23 => c == '-',
+        _ => c.is_ascii_hexdigit(),
+    };
+    id.chars().enumerate().all(fits).then(|| id.to_string())
+}
+
+/// Whether this process has the conversations of many windows (`codex app-server`), so
+/// that where it runs and what started it say nothing of any of them.
+pub(crate) fn serves_many(pid: u32) -> bool {
+    proc_argv(pid).is_some_and(|argv| argv.iter().any(|a| a == "app-server"))
+}
+
+/// The terminal of the Codex window that runs this, where all windows share one process.
+/// Codex tells the commands it runs which conversation they are in. It tells a server of
+/// tools nothing, and Odnu may not know yet which conversation is in a terminal: then the
+/// only Codex at work in this folder is the one, and with more there is no telling.
+pub fn one_of_many<'a>(
+    all: &'a [TerminalInfo],
+    conversation: Option<&str>,
+    folder: &Path,
+) -> Option<&'a TerminalInfo> {
+    let its =
+        |t: &&TerminalInfo| conversation.is_some() && t.conversation.as_deref() == conversation;
+    if let Some(own) = all.iter().find(its) {
+        return Some(own);
+    }
+    let mut at_work = all.iter().filter(|t| {
+        let codex = t.records.iter().any(|r| r.app.as_deref() == Some("codex"));
+        let here = [&t.dir, &t.cwd].iter().any(|d| Path::new(d) == folder);
+        let another = conversation.is_some() && t.conversation.is_some();
+        codex && here && t.turn_open && !another
+    });
+    at_work.next().filter(|_| at_work.next().is_none())
+}
+
+/// Codex's home, by the log of a conversation in it.
+fn codex_home(log: &Path) -> Option<&Path> {
+    let named = |d: &&Path| d.file_name().is_some_and(|n| n == "sessions");
+    log.ancestors().find(named)?.parent()
+}
+
+/// Whether a Codex has the conversation of this log open: it keeps a file by its id for as
+/// long.
+pub(crate) fn codex_has_open(log: &Path) -> bool {
+    let home = codex_home(log);
+    home.zip(conversation_of(log)).is_some_and(|(home, id)| {
+        let kept = home.join("thread-writer-locks").join(format!("{id}.lock"));
+        kept.exists()
+    })
+}
+
+/// Codex's own background process, by a log of a conversation in the same home. All windows
+/// share it, and Codex replaces it as it updates. It names it in a file.
+pub(crate) fn codex_daemon(log: &Path) -> Option<u32> {
+    let kept = codex_home(log)?.join("app-server-daemon");
+    // Older versions had the second.
+    ["daemon.pid", "app-server.pid"].iter().find_map(|name| {
+        let says: Value = serde_json::from_slice(&std::fs::read(kept.join(name)).ok()?).ok()?;
+        let pid = u32::try_from(says["pid"].as_u64()?).ok()?;
+        serves_many(pid).then_some(pid)
+    })
+}
+
 /// Whether the agent went on after `since_ms`: its log, read from byte `from` on, has
 /// something it said, or a call that began or ended, from after then.
 pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
@@ -113,7 +265,21 @@ pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
         kind: String,
         #[serde(default)]
         timestamp: Option<String>,
+        #[serde(default)]
+        payload: Payload,
     }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Payload {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    // Codex's: a command that ended, once it was allowed to run or refused.
+    const CODEXS: [&str; 3] = [
+        "item_completed",
+        "function_call_output",
+        "custom_tool_call_output",
+    ];
     let Ok(mut file) = std::fs::File::open(log) else {
         return false;
     };
@@ -125,11 +291,16 @@ pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
         .map_while(|l| l.ok())
         .filter_map(|l| serde_json::from_slice::<Line>(&l).ok())
         .any(|l| {
-            matches!(l.kind.as_str(), "assistant" | "user" | "call-started")
-                && l.timestamp
-                    .as_deref()
-                    .and_then(parse_time)
-                    .is_some_and(|at| at > since_ms)
+            let went = match l.kind.as_str() {
+                "assistant" | "user" | "call-started" => true,
+                "event_msg" | "response_item" => CODEXS.contains(&l.payload.kind.as_str()),
+                _ => false,
+            };
+            went && l
+                .timestamp
+                .as_deref()
+                .and_then(parse_time)
+                .is_some_and(|at| at > since_ms)
         })
 }
 
@@ -819,6 +990,19 @@ fn patch_files(input: &Value) -> Option<Vec<String>> {
     (!files.is_empty()).then_some(files)
 }
 
+/// What Codex asks a permission for, by its hook's words: a command, the files a patch
+/// writes, or another tool.
+pub(crate) fn asked_of(tool: &str, input: &Value) -> String {
+    let what = match patch_files(input) {
+        Some(files) => files.join(", "),
+        None => what_of(tool, input),
+    };
+    match what.is_empty() {
+        true => tool.to_string(),
+        false => format!("{tool}: {what}"),
+    }
+}
+
 /// The argument that says what a call did, on one line.
 pub(crate) fn what_of(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
@@ -1029,14 +1213,37 @@ fn session_agents(leader: u32) -> Vec<Agent> {
     agents
 }
 
+/// The arguments of each Codex running in `leader`'s process session.
+pub(crate) fn codex_in(leader: u32) -> Vec<Vec<String>> {
+    let argvs = session_pids(leader).into_iter().filter_map(proc_argv);
+    argvs
+        .filter(|argv| kind_of(argv) == Some(Kind::Codex))
+        .collect()
+}
+
+/// Every process there is, as far as the system tells.
+fn all_pids() -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        dir.filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::procs::all()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
 /// The live processes in `leader`'s process session, the leader too.
 #[cfg(target_os = "linux")]
 fn session_pids(leader: u32) -> Vec<u32> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+    all_pids()
+        .into_iter()
         .filter(|pid| {
             proc_stat(*pid).is_some_and(|(state, session, _)| {
                 state != 'Z' && (*pid == leader || session == leader)
@@ -1047,7 +1254,7 @@ fn session_pids(leader: u32) -> Vec<u32> {
 
 #[cfg(target_os = "macos")]
 fn session_pids(leader: u32) -> Vec<u32> {
-    crate::procs::all()
+    all_pids()
         .into_iter()
         .filter(|pid| *pid == leader || crate::procs::session(*pid) == Some(leader))
         .filter(|pid| crate::procs::info(*pid).is_some_and(|p| !p.zombie))
@@ -1193,7 +1400,7 @@ pub(crate) fn civil(day: u64) -> (i64, u32, u32) {
 /// The prompt a turn was typed with and the one its agent logged are the same: equal
 /// but for spacing, or the agent's ending with what Odnu kept of a long one, which
 /// starts with `…` where it was cut.
-fn same_prompt(typed: &str, logged: &str) -> bool {
+pub(crate) fn same_prompt(typed: &str, logged: &str) -> bool {
     let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let (typed, logged) = (squeeze(typed), squeeze(logged));
     if typed.is_empty() {
@@ -1537,6 +1744,242 @@ mod tests {
         assert!(went_on(&log, from, since));
         assert!(!went_on(&log, log.metadata().unwrap().len(), since));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn codexs_log_says_how_its_latest_turn_stands() {
+        let d = dir();
+        let log = d.join("rollout.jsonl");
+        let time = |ms: u64| parse_time(&at(ms)).unwrap();
+        assert_eq!(codex_latest(&log), None, "no log");
+        let turn = |ms: u64, kind: &str, id: &str, more: Value| {
+            let mut p = json!({"type": kind, "turn_id": id});
+            for (k, v) in more.as_object().unwrap() {
+                p[k.as_str()] = v.clone();
+            }
+            codex(ms, p, "event_msg")
+        };
+        let latest = |lines: &[Value]| {
+            append(&log, lines);
+            let l = codex_latest(&log).unwrap();
+            (l.at_ms, l.turn.unwrap(), l.stands)
+        };
+        let by = |who: &str| json!({"turn_attribution": {"turn_trigger": who}});
+        append(&log, &[codex_call(500, "c0", "ls")]);
+        assert_eq!(codex_latest(&log), None, "it says nothing of a turn");
+        assert_eq!(
+            latest(&[turn(1000, "task_started", "a", by("user"))]),
+            (time(1000), "a".into(), Stands::Began(None))
+        );
+        // What comes in the turn changes nothing.
+        append(&log, &[codex_ended(1100, "c1", 0, "")]);
+        let done = json!({"last_agent_message": "Done."});
+        assert_eq!(
+            latest(&[turn(1200, "task_complete", "a", done)]).2,
+            Stands::Over(status::State::Done, Some("Done.".into()))
+        );
+        // Nobody asked for these.
+        for (who, why) in [("goal", "its goal"), ("daemon_recovery", "a restart")] {
+            let Stands::Began(Some(said)) = latest(&[turn(1300, "task_started", "b", by(who))]).2
+            else {
+                panic!("{who}");
+            };
+            assert!(said.contains(why), "{said}");
+        }
+        let failed = json!({"last_agent_message": null, "error": {"message": "No credits."}});
+        assert_eq!(
+            latest(&[turn(1400, "task_complete", "b", failed)]).2,
+            Stands::Over(status::State::Error, Some("No credits.".into()))
+        );
+        assert_eq!(
+            latest(&[
+                turn(1500, "task_started", "c", by("user")),
+                turn(1600, "turn_aborted", "c", json!({})),
+            ]),
+            (
+                time(1600),
+                "c".into(),
+                Stands::Over(status::State::Idle, None)
+            )
+        );
+        // Only the end of a long log is read, and its first line is likely cut there.
+        let long = "x".repeat(TAIL_BYTES as usize / 2);
+        append(&log, &[turn(1700, "task_started", "d", by("user"))]);
+        for ms in 1701..1704 {
+            append(&log, &[codex_ended(ms, "c2", 0, &long)]);
+        }
+        assert_eq!(codex_latest(&log), None);
+        assert_eq!(
+            latest(&[turn(1800, "turn_aborted", "d", json!({}))]).0,
+            time(1800)
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn codex_went_on_once_what_it_asked_for_ended() {
+        let d = dir();
+        let log = d.join("rollout.jsonl");
+        let since = |ms: u64| parse_time(&at(ms)).unwrap();
+        append(&log, &[codex_call(1000, "c1", "npm publish")]);
+        let from = log.metadata().unwrap().len();
+        append(
+            &log,
+            &[codex(1200, json!({"type": "token_count"}), "event_msg")],
+        );
+        assert!(!went_on(&log, from, since(1100)));
+        append(&log, &[codex_ended(1300, "c1", 0, "")]);
+        assert!(went_on(&log, from, since(1100)));
+        assert!(!went_on(&log, from, since(1300)));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_command_that_runs_was_allowed() {
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", "read x; : \"a  b\""])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut alone = std::process::Command::new("sleep").arg("31").spawn();
+        let me = std::process::id();
+        // What was started may not have its own name yet.
+        let runs = |asks: &str| {
+            (0..100).any(|_| {
+                let it = allowed(me, asks);
+                std::thread::sleep(std::time::Duration::from_millis(if it { 0 } else { 20 }));
+                it
+            })
+        };
+        assert!(runs("Bash: read x; : \"a b\""));
+        assert!(runs("Bash: read x;…"), "one that was cut");
+        assert!(runs("Bash: sleep 31"), "without its shell");
+        for not in [
+            "Bash: sleep 3",
+            "Bash: ",
+            "Bash",
+            "Bash: …",
+            "mcp__x: sleep",
+        ] {
+            assert!(!allowed(me, not), "{not}");
+        }
+        assert!(!allowed(shell.id(), "Bash: sleep 31"), "another's");
+        for child in [Some(&mut shell), alone.as_mut().ok()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_known_by_its_logs_name() {
+        let id = "01a2b65c-56e0-7f60-864d-bbb0d2dc2124";
+        for name in [
+            format!("rollout-2026-12-27T07-17-14-{id}.jsonl"),
+            format!("{id}.jsonl"),
+        ] {
+            let log = Path::new("/h/.codex/sessions/2026/12/27").join(name);
+            assert_eq!(conversation_of(&log).as_deref(), Some(id));
+        }
+        for name in [
+            "talk.jsonl",
+            "rollout-2026-12-27T07-17-14-not-an-id-at-all-but-as-long.jsonl",
+        ] {
+            assert_eq!(conversation_of(Path::new(name)), None, "{name}");
+        }
+        let home = dir();
+        let log = home.join(format!(
+            "sessions/2026/12/27/rollout-2026-12-27T07-17-14-{id}.jsonl"
+        ));
+        assert!(!codex_has_open(&log));
+        let locks = home.join("thread-writer-locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        std::fs::write(locks.join(format!("{id}.lock")), "").unwrap();
+        assert!(codex_has_open(&log));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn codexs_background_process_is_the_one_its_file_names_while_it_runs() {
+        let home = dir();
+        let log = home.join("sessions/2026/12/27/rollout-1.jsonl");
+        let kept = home.join("app-server-daemon");
+        std::fs::create_dir_all(&kept).unwrap();
+        assert_eq!(codex_daemon(&log), None);
+        let mut process = std::process::Command::new("sh")
+            .args(["-c", "read x; :", "codex", "app-server"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may not have its arguments yet.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !serves_many(process.id()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let names = |file: &str, pid: u32| {
+            std::fs::write(kept.join(file), json!({"pid": pid}).to_string()).unwrap();
+        };
+        // One that is gone, or that is something else by now.
+        names("daemon.pid", std::process::id());
+        assert_eq!(codex_daemon(&log), None);
+        names("app-server.pid", process.id());
+        assert_eq!(codex_daemon(&log), Some(process.id()));
+        std::fs::remove_file(kept.join("app-server.pid")).unwrap();
+        names("daemon.pid", process.id());
+        assert_eq!(codex_daemon(&log), Some(process.id()));
+        assert_eq!(codex_daemon(Path::new("talk.jsonl")), None, "no home");
+        let _ = process.kill();
+        let _ = process.wait();
+        assert_eq!(codex_daemon(&log), None);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn where_windows_share_a_process_the_conversation_or_the_folder_says_which() {
+        let t = |id: &str, conversation: Option<&str>, app: &str, dir: &str, open: bool| {
+            let t = json!({
+                "id": id, "name": id, "life": "running", "summary": "", "cwd": dir,
+                "conversation": conversation, "turn_open": open,
+                "records": [{"id": "", "state": "working", "app": app, "via": "osc", "at_ms": 1}],
+            });
+            serde_json::from_value::<TerminalInfo>(t).unwrap()
+        };
+        let one = |all: &[TerminalInfo], told: Option<&str>| {
+            one_of_many(all, told, Path::new("/app")).map(|t| t.id.clone())
+        };
+        let all = [
+            t("t1", Some("a"), "codex", "/app", true),
+            t("t2", Some("b"), "codex", "/app", false),
+            t("t3", None, "claude-code", "/app", true),
+            t("t4", None, "codex", "/other", true),
+        ];
+        assert_eq!(one(&all, Some("b")).as_deref(), Some("t2"));
+        // Not told, only one is at work here.
+        assert_eq!(one(&all, None).as_deref(), Some("t1"));
+        // Told of one that none is known to have, it isn't one that has another.
+        assert_eq!(one(&all, Some("c")), None);
+        let more = [all[0].clone(), t("t5", None, "codex", "/app", true)];
+        assert_eq!(one(&more, Some("c")).as_deref(), Some("t5"));
+        assert_eq!(one(&more, None), None, "either");
+    }
+
+    #[test]
+    fn what_codex_asks_for_is_named() {
+        assert_eq!(
+            asked_of(
+                "Bash",
+                &json!({"command": "npm publish", "description": "Ship it"})
+            ),
+            "Bash: npm publish"
+        );
+        let patch = "*** Begin Patch\n*** Update File: a.css\n-x\n+y\n*** Add File: b.md\n+z\n*** End Patch";
+        assert_eq!(
+            asked_of("apply_patch", &json!({"command": patch})),
+            "apply_patch: a.css, b.md"
+        );
+        assert_eq!(asked_of("mcp__shop__buy", &json!({})), "mcp__shop__buy");
     }
 
     #[test]

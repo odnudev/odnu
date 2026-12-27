@@ -1,6 +1,7 @@
 //! `odnu hook AGENT`: what an agent's own hooks run, so that an agent in a window of its
 //! own (a terminal, an editor, an app) has its turns recorded as one in Odnu's terminals
-//! has (`agent.event`). The Claude Code plugin in `plugin/` runs it.
+//! has (`agent.event`). The plugins for Claude Code (`plugin/`) and for Codex
+//! (`codex-plugin/`) run it.
 //!
 //! It never gets in the agent's way. Whatever goes wrong, it exits with 0 and says
 //! nothing, and a prompt waits for it a few seconds at most.
@@ -10,6 +11,7 @@ use crate::client::{self, Client, RpcError};
 use crate::ledger;
 use crate::paths;
 use crate::proto::{BRIEF_MAX, TerminalInfo, TurnInfo, code, first_line};
+use crate::term::shown;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -23,10 +25,12 @@ const WITHIN: Duration = Duration::from_secs(6);
 const READ_MAX: u64 = 16 * 1024 * 1024;
 /// The files named of one turn, when its undo is told.
 const FILES_MAX: usize = 10;
+/// The most of a file's path that an answer has.
+const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code sets for one run of a hook.
-const HOOKS_OWN: [&str; 13] = [
+/// How the variables begin that Claude Code and Codex set for one run of a hook.
+const HOOKS_OWN: [&str; 14] = [
     "AI_AGENT",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_",
@@ -40,21 +44,76 @@ const HOOKS_OWN: [&str; 13] = [
     "CLAUDE_PROJECT_DIR",
     "COLUMNS",
     "LINES",
+    "PLUGIN_",
 ];
+
+/// An agent whose hooks run this, as Odnu's answers speak of it.
+struct Agent {
+    /// Its name in `agent.event`.
+    app: &'static str,
+    /// Its terminal's.
+    name: &'static str,
+    /// The program, and what is asked for in it.
+    program: &'static str,
+    called: &'static str,
+    /// What goes before `undo`, `redo` and `turns` in its window.
+    command: &'static str,
+}
+
+static CLAUDE: Agent = Agent {
+    app: "claude-code",
+    name: "claude",
+    program: "Claude Code",
+    called: "Claude",
+    command: "/odnu:",
+};
+
+/// Codex knows no slash commands but its own.
+static CODEX: Agent = Agent {
+    app: "codex",
+    name: "codex",
+    program: "Codex",
+    called: "Codex",
+    command: "odnu ",
+};
 
 /// The hook's command: the event on standard input, the answer on standard output.
 pub async fn run(agent: &str, session: &str) {
-    if agent != "claude-code" {
-        return;
-    }
     let mut text = String::new();
     let read = std::io::stdin().take(READ_MAX).read_to_string(&mut text);
     let Some(event) = read.ok().and_then(|_| serde_json::from_str(&text).ok()) else {
         return;
     };
-    if let Ok(Some(answer)) = tokio::time::timeout(WITHIN, claude_code(&event, session)).await {
+    let answered = async {
+        match agent {
+            "claude-code" if !codexs(&event) => claude_code(&event, session).await,
+            "codex" => codex(&event, session).await,
+            _ => None,
+        }
+    };
+    let answer = tokio::time::timeout(within(&event), answered).await;
+    // Codex's plugin takes no answer to a first event for an Odnu too old to know Codex.
+    let first = agent == "codex" && event["hook_event_name"] == "SessionStart";
+    if let Some(answer) = answer.ok().flatten().or(first.then(|| json!({}))) {
         outln!("{answer}");
     }
+}
+
+/// Codex waits for three seconds at most when a turn is interrupted or a conversation ends,
+/// and says that a hook failed when it takes longer.
+fn within(e: &Value) -> Duration {
+    match e["hook_event_name"].as_str() {
+        Some("Interrupt" | "SessionEnd") if codexs(e) => Duration::from_secs(2),
+        _ => WITHIN,
+    }
+}
+
+/// Whether an event is one of Codex's. It takes plugins made for Claude Code too: this one's
+/// hooks would have it answer in words that Codex refuses.
+fn codexs(e: &Value) -> bool {
+    let log = Path::new(e["transcript_path"].as_str().unwrap_or(""));
+    let log = log.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    e["turn_id"].is_string() || log.starts_with("rollout-")
 }
 
 /// What an event of an agent's says, in Odnu's words.
@@ -75,6 +134,7 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
         .filter(|p| agentlog::born(*p).is_some())
         .or_else(agent_above)?;
     let place = Place {
+        agent: &CLAUDE,
         pid,
         terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
         session: session.to_string(),
@@ -82,9 +142,13 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
     let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
     let prompt = e["prompt"].as_str().unwrap_or("").trim();
     let started_by = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
+    let how = How {
+        agent: &CLAUDE,
+        shown: Shown::of(e, started_by.as_deref()),
+    };
     if e["hook_event_name"] == "UserPromptSubmit"
         && let Some(asked) = prompt.strip_prefix("/odnu:")
-        && let Some(reason) = command(&place, asked, cwd, Shown::of(e, started_by.as_deref())).await
+        && let Some(reason) = command(&place, asked, e, how).await
     {
         return Some(json!({
             "decision": "block",
@@ -103,7 +167,9 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
         "turn": e["prompt_id"], "cwd": e["cwd"], "log": e["transcript_path"],
     });
     match client.call("agent.event", asked).await {
-        Ok(answer) if said.event == "start" => answer["terminal"].as_str().and_then(|_| hello(cwd)),
+        Ok(answer) if said.event == "start" => answer["terminal"]
+            .as_str()
+            .and_then(|_| hello(cwd, &CLAUDE)),
         Ok(answer) => {
             let news = news(&answer)?;
             Some(json!({"hookSpecificOutput": {
@@ -114,11 +180,127 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
             let old = err
                 .downcast_ref::<RpcError>()
                 .is_some_and(|x| x.code == code::NO_METHOD);
-            (old && said.event == "start").then(|| {
-                json!({"systemMessage": "Odnu was updated, and its server is still the one from before. Run `odnu server stop` once: what runs in Odnu keeps running, and your turns here are recorded again."})
-            })
+            (old && said.event == "start").then(old_server)
         }
     }
+}
+
+/// What a first event says where the server is older than this command.
+fn old_server() -> Value {
+    json!({"systemMessage": "Odnu was updated, and its server is still the one from before. Run `odnu server stop` once: what runs in Odnu keeps running, and your turns here are recorded again."})
+}
+
+/// One of Codex's events, and what to tell it back, if anything. It refuses an answer with
+/// anything in it that it doesn't know.
+async fn codex(e: &Value, session: &str) -> Option<Value> {
+    let event = e["hook_event_name"].as_str()?;
+    // What a subagent does is part of the turn that started it. What it asks for, you
+    // are asked.
+    let subagent = e["agent_id"].is_string();
+    if subagent && event != "PermissionRequest" {
+        return None;
+    }
+    let place = Place {
+        agent: &CODEX,
+        pid: agent_above()?,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &CODEX,
+        shown: Shown::Plain,
+    };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
+    let shared = agentlog::serves_many(place.pid);
+    if event == "UserPromptSubmit"
+        && let Some(asked) = codex_asks(e["prompt"].as_str().unwrap_or(""))
+        && let Some(answer) = command(&place, &asked, e, how).await
+    {
+        // An app that runs Codex, such as T3 Code, may show a hook's message and nothing of
+        // why it held a prompt back. Codex's own window shows both.
+        let log = Path::new(e["transcript_path"].as_str().unwrap_or(""));
+        let app = shared && agentlog::codex_daemon(log) != Some(place.pid);
+        return Some(match app {
+            true => json!({
+                "decision": "block", "systemMessage": answer,
+                "reason": "Odnu answered this. Codex didn't get it.",
+            }),
+            false => json!({"decision": "block", "reason": answer}),
+        });
+    }
+    // A conversation beside another that nothing is kept of: `/side`, or T3 Code having
+    // Codex guess what you will ask next.
+    if shared && e["transcript_path"].is_null() {
+        return None;
+    }
+    let starts = matches!(event, "SessionStart" | "UserPromptSubmit");
+    let client = place.server(starts).await?;
+    let server = client.call("hello", json!({"client": "odnu-hook"})).await;
+    let features = &server.ok()?["features"];
+    let knows = features
+        .as_array()
+        .is_some_and(|f| f.iter().any(|x| x == "agent.conversation"));
+    // Its first prompt comes right after this, and says which conversation it is in.
+    if event == "SessionStart" {
+        return match knows {
+            true => hello(cwd, &CODEX),
+            false => Some(old_server()),
+        };
+    }
+    let said = codex_says(e).filter(|_| knows)?;
+    let asked = json!({
+        "app": CODEX.app, "name": CODEX.name, "pid": place.pid, "terminal": place.terminal,
+        "conversation": e["session_id"], "event": said.event, "text": said.text,
+        "kind": said.kind, "turn": e["turn_id"], "cwd": e["cwd"],
+        "log": if subagent { &Value::Null } else { &e["transcript_path"] },
+    });
+    let answer = client.call("agent.event", asked).await.ok()?;
+    match event {
+        "UserPromptSubmit" => news(&answer).map(|news| {
+            json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": news}})
+        }),
+        "Stop" | "Interrupt" if answer["recorded"] == true => {
+            let id = answer["terminal"].as_str()?;
+            let turn = json!({"id": id, "turn": answer["turn"]});
+            let turns = client.call("turns.list", turn).await.ok()?;
+            let turns: Vec<TurnInfo> = serde_json::from_value(turns).ok()?;
+            Some(json!({"systemMessage": changed(turns.last()?, how)?}))
+        }
+        _ => None,
+    }
+}
+
+/// What Codex's prompt asks of Odnu: `odnu undo`, `odnu undo 2`, or the same as one of the
+/// plugin's skills (`$odnu:undo`). A prompt that only begins like that is Codex's.
+fn codex_asks(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim().to_lowercase();
+    let asked = ["odnu ", "$odnu:", "/odnu:"]
+        .iter()
+        .find_map(|p| prompt.strip_prefix(p))?;
+    let mut words = asked.split_whitespace();
+    let known = matches!(words.next(), Some("undo" | "redo" | "turns"));
+    let fits = |w: &str| matches!(w, "force" | "--force") || w.parse::<u32>().is_ok();
+    (known && words.all(fits)).then(|| asked.to_string())
+}
+
+/// What a turn changed and how to take it back, for the line it ends with; `None` where
+/// there is nothing to take back.
+fn changed(t: &TurnInfo, how: How) -> Option<String> {
+    let files = match t.files.as_slice() {
+        [] => return None,
+        [one] => how.shown.file(&one.path),
+        more => format!("{} files", more.len()),
+    };
+    let lines = [('+', t.added), ('-', t.removed)].map(|(sign, lines)| match lines {
+        0 => String::new(),
+        lines => format!(" {sign}{lines}"),
+    });
+    let undo = how.command("undo");
+    Some(format!(
+        "{files}{} · {undo} {} takes this back",
+        lines.concat(),
+        t.turn
+    ))
 }
 
 /// How an answer is shown: as it is, or drawn as Markdown, where a line ends only after two
@@ -151,11 +333,12 @@ impl Shown {
             .collect()
     }
 
-    /// A file, by its path.
+    /// A file, by its path. An agent named it, so nothing in it acts on what shows it.
     fn file(self, path: &str) -> String {
+        let path = shown(path.as_bytes(), PATH_MAX);
         match self {
             Shown::Markdown if !path.contains('`') => format!("`{path}`"),
-            _ => self.words(path),
+            _ => self.words(&path),
         }
     }
 
@@ -167,22 +350,52 @@ impl Shown {
     }
 }
 
+/// Whom an answer is for, and how it is shown there.
+#[derive(Clone, Copy)]
+struct How {
+    agent: &'static Agent,
+    shown: Shown,
+}
+
+impl How {
+    /// One of Odnu's commands, as it is typed there.
+    fn command(self, name: &str) -> String {
+        format!("{}{name}", self.agent.command)
+    }
+
+    /// Where the turns and their numbers are.
+    fn lists(self) -> String {
+        format!("{} lists the turns.", self.command("turns"))
+    }
+}
+
 /// What a first session says, once on each computer: nothing else shows that turns are
 /// recorded, or how to take one back. The first where none can be says that instead.
-fn hello(cwd: &Path) -> Option<Value> {
-    let (once, says) = match no_repository(cwd, home().as_deref()) {
-        Some(why) => ("claude-code-no-repository", why),
-        None => (
-            "claude-code-greeted",
-            "Odnu records your turns here from now on, each as a diff. /odnu:undo takes back the latest and keeps the rest; /odnu:turns lists them.".to_string(),
-        ),
+fn hello(cwd: &Path, agent: &'static Agent) -> Option<Value> {
+    let (once, says) = match no_repository(cwd, home().as_deref(), agent) {
+        Some(why) => ("no-repository", why),
+        None => ("greeted", greeting(agent)),
     };
-    let said = paths::state_dir().join(once);
+    let said = paths::state_dir().join(format!("{}-{once}", agent.app));
     if said.exists() {
         return None;
     }
     paths::write_private(&said, b"").ok()?;
     Some(json!({ "systemMessage": says }))
+}
+
+fn greeting(agent: &Agent) -> String {
+    let recorded = "Odnu records your turns here from now on, each as a diff.";
+    let c = agent.command;
+    match c.starts_with('/') {
+        true => format!(
+            "{recorded} {c}undo takes back the latest and keeps the rest; {c}turns lists them."
+        ),
+        // Not a command as others are: a prompt that Odnu answers.
+        false => format!(
+            "{recorded} Send `{c}undo` to take back the latest and keep the rest, or `{c}turns` to list them."
+        ),
+    }
 }
 
 fn home() -> Option<PathBuf> {
@@ -191,14 +404,17 @@ fn home() -> Option<PathBuf> {
 
 /// That no turn can be recorded in this folder, and what to do about it, if so. Not
 /// `git init` for the home folder: a turn there would start with a snapshot of all of it.
-fn no_repository(cwd: &Path, home: Option<&Path>) -> Option<String> {
+fn no_repository(cwd: &Path, home: Option<&Path>, agent: &Agent) -> Option<String> {
     if ledger::find_repo(cwd).is_some() {
         return None;
     }
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let instead = match home.is_some_and(|h| real(h).starts_with(real(cwd))) {
-        true => "Start Claude Code in a project's folder to have its turns recorded.",
-        false => "`git init` makes it one, and turns are recorded from the next prompt on.",
+        true => format!(
+            "Start {} in a project's folder to have its turns recorded.",
+            agent.program
+        ),
+        false => "`git init` makes it one, and turns are recorded from the next prompt on.".into(),
     };
     Some(format!(
         "Odnu records turns in git repositories, and this folder isn't in one. {instead}"
@@ -206,12 +422,12 @@ fn no_repository(cwd: &Path, home: Option<&Path>) -> Option<String> {
 }
 
 /// That a turn can't be undone, as it wasn't recorded.
-fn not_recorded(t: &TurnInfo, why: &str, cwd: &Path, how: Shown) -> String {
+fn not_recorded(t: &TurnInfo, why: &str, cwd: &Path, how: How) -> String {
     let turn = format!("Turn {} wasn't recorded, so it can't be undone", t.turn);
     if !why.contains("git repository") {
-        return format!("{turn}: {}.", how.words(why));
+        return format!("{turn}: {}.", how.shown.words(why));
     }
-    match no_repository(cwd, home().as_deref()) {
+    match no_repository(cwd, home().as_deref(), how.agent) {
         Some(none) => format!("{turn}. {none}"),
         None => format!(
             "{turn}: it didn't start in a git repository. This folder is in one now, so later turns are recorded."
@@ -282,6 +498,36 @@ fn claude_code_says(e: &Value) -> Option<Said> {
         "Interrupt" => said("idle", None),
         // `/clear` and `/resume` go on in the same window with another conversation.
         "SessionEnd" if matches!(e["reason"].as_str(), Some("clear" | "resume")) => return None,
+        "SessionEnd" => said("exit", None),
+        _ => return None,
+    })
+}
+
+/// Codex's events, as `agent.event` takes them.
+fn codex_says(e: &Value) -> Option<Said> {
+    let text = |k: &str| {
+        let text = e[k].as_str().filter(|t| !t.trim().is_empty());
+        text.map(str::to_string)
+    };
+    let said = |event, text| Said {
+        event,
+        text,
+        ..Said::default()
+    };
+    Some(match e["hook_event_name"].as_str()? {
+        "UserPromptSubmit" => {
+            let prompt = text("prompt").unwrap_or_default();
+            said("prompt", Some(without_sender(&prompt).to_string()))
+        }
+        "PermissionRequest" => {
+            let tool = e["tool_name"].as_str().unwrap_or("");
+            Said {
+                kind: Some("permission"),
+                ..said("blocked", Some(agentlog::asked_of(tool, &e["tool_input"])))
+            }
+        }
+        "Stop" => said("done", text("last_assistant_message")),
+        "Interrupt" => said("idle", None),
         "SessionEnd" => said("exit", None),
         _ => return None,
     })
@@ -361,6 +607,8 @@ fn news(answer: &Value) -> Option<String> {
 
 /// Where the agent runs, and which server records it.
 struct Place {
+    agent: &'static Agent,
+    /// Its process, which runs its hooks.
     pid: u32,
     /// The terminal its environment names: where it runs, unless it runs in a window that
     /// was opened from there.
@@ -392,19 +640,38 @@ impl Place {
         }
     }
 
-    /// Its terminal and the turns in it, the latest last.
-    async fn turns(&self, client: &Client) -> Option<(TerminalInfo, Vec<TurnInfo>)> {
-        let listed = client.call("terminal.list", json!({})).await.ok()?;
-        let all: Vec<TerminalInfo> = serde_json::from_value(listed).ok()?;
-        let by_process = all.iter().find(|t| t.pid == Some(self.pid));
-        let own = by_process
-            .or_else(|| all.iter().find(|t| Some(&t.id) == self.terminal.as_ref()))?
-            .clone();
-        let turns = client
-            .call("turns.list", json!({"id": own.id}))
-            .await
-            .ok()?;
+    /// Its terminal and the turns in it, the latest last. The server is told that a hook
+    /// answers this prompt, and says which terminal is meant.
+    async fn turns(&self, client: &Client, e: &Value) -> Option<(String, Vec<TurnInfo>)> {
+        let answered = json!({
+            "app": self.agent.app, "event": "answered", "pid": self.pid,
+            "terminal": self.terminal, "conversation": self.conversation(e),
+            "text": e["prompt"], "log": e["transcript_path"],
+        });
+        let told = client.call("agent.event", answered).await.ok();
+        let told = told.and_then(|a| Some(a["terminal"].as_str()?.to_string()));
+        let own = match told {
+            Some(id) => id,
+            // Only what it runs in says where Claude Code is, when another agent started it.
+            None if self.conversation(e).is_none() => {
+                let listed = client.call("terminal.list", json!({})).await.ok()?;
+                let all: Vec<TerminalInfo> = serde_json::from_value(listed).ok()?;
+                let by_process = all.iter().find(|t| t.pid == Some(self.pid));
+                let own = by_process
+                    .or_else(|| all.iter().find(|t| Some(&t.id) == self.terminal.as_ref()))?;
+                own.id.clone()
+            }
+            None => return None,
+        };
+        let turns = client.call("turns.list", json!({"id": own})).await.ok()?;
         Some((own, serde_json::from_value(turns).ok()?))
+    }
+
+    /// The conversation an event is from, for an agent whose windows share one process.
+    fn conversation<'a>(&self, e: &'a Value) -> Option<&'a str> {
+        e["session_id"]
+            .as_str()
+            .filter(|_| self.agent.app == CODEX.app)
     }
 }
 
@@ -426,7 +693,7 @@ fn started_with(
 /// `/odnu:undo`, `/odnu:redo` and `/odnu:turns`, answered here: the agent doesn't see
 /// them, so they take no turn and no tokens. `None` for anything else, which goes on to
 /// the agent.
-async fn command(place: &Place, asked: &str, cwd: &Path, how: Shown) -> Option<String> {
+async fn command(place: &Place, asked: &str, e: &Value, how: How) -> Option<String> {
     let mut words = asked.split_whitespace();
     let which = words
         .next()
@@ -438,29 +705,28 @@ async fn command(place: &Place, asked: &str, cwd: &Path, how: Shown) -> Option<S
             w => match w.parse::<u32>() {
                 Ok(n) => turn = Some(n),
                 Err(_) => {
-                    return Some(format!(
-                        "{} is no turn's number. /odnu:turns lists the turns.",
-                        how.words(&format!("{w:?}"))
-                    ));
+                    let w = how.shown.words(&format!("{w:?}"));
+                    return Some(format!("{w} is no turn's number. {}", how.lists()));
                 }
             },
         }
     }
     let none = "Odnu has no turns from here yet.";
-    let Some(client) = place.server(false).await else {
-        return Some("Odnu's server doesn't run, so it has no turns from here.".into());
+    // Stopped for an upgrade, say, it knows the turns again once it runs.
+    let Some(client) = place.server(true).await else {
+        return Some("Odnu's server doesn't start, so nothing changed.".into());
     };
-    let answered = json!({
-        "app": "claude-code", "event": "answered", "pid": place.pid, "terminal": place.terminal,
-    });
-    let _ = client.call("agent.event", answered).await;
-    let Some((terminal, turns)) = place.turns(&client).await else {
+    let Some((terminal, turns)) = place.turns(&client, e).await else {
         return Some(none.into());
     };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
     if which == "turns" {
         return Some(match turns.is_empty() {
             true => none.into(),
-            false => listed(&turns, no_repository(cwd, home().as_deref()), how),
+            false => {
+                let why_none = no_repository(cwd, home().as_deref(), how.agent);
+                listed(&turns, why_none, how)
+            }
         });
     }
     let undoes = which == "undo";
@@ -481,22 +747,30 @@ async fn command(place: &Place, asked: &str, cwd: &Path, how: Shown) -> Option<S
     }
     let Some(picked) = picked else {
         return Some(match (turn, undoes) {
-            (Some(n), _) => format!("There is no turn {n}. /odnu:turns lists the turns."),
+            (Some(n), _) => format!("There is no turn {n}. {}", how.lists()),
             (None, true) => "No turn here has changed files, so there is nothing to undo.".into(),
             (None, false) => "No turn here is undone, so there is nothing to bring back.".into(),
         });
     };
+    if picked.state == "finished" && picked.files.is_empty() {
+        let does = if undoes { "undo" } else { "bring back" };
+        return Some(format!(
+            "Turn {} changed no files, so there is nothing to {does}.",
+            picked.turn
+        ));
+    }
     let review = json!({
-        "id": terminal.id, "turn": picked.turn, "action": which, "force": force,
+        "id": terminal, "turn": picked.turn, "action": which, "force": force,
     });
     Some(match client.call("turns.review", review).await {
         Ok(r) => reviewed(picked, which, &r, how),
-        Err(e) => format!("Nothing changed: {}", how.words(&e.to_string())),
+        Err(e) => format!("Nothing changed: {}", how.shown.words(&e.to_string())),
     })
 }
 
 /// The turns, the latest first, a line each; and why there will be no more, if so.
-fn listed(turns: &[TurnInfo], none: Option<String>, how: Shown) -> String {
+fn listed(turns: &[TurnInfo], none: Option<String>, how: How) -> String {
+    let shown = how.shown;
     let mut out: Vec<String> = turns
         .iter()
         .rev()
@@ -505,17 +779,17 @@ fn listed(turns: &[TurnInfo], none: Option<String>, how: Shown) -> String {
             let changed = match (t.state.as_str(), t.files.len()) {
                 ("open", _) => "under way".to_string(),
                 (_, 0) => match t.unrecorded() {
-                    Some(why) => format!("not recorded: {}", how.words(why)),
+                    Some(why) => format!("not recorded: {}", shown.words(why)),
                     None => "changed nothing".to_string(),
                 },
                 (_, 1) => {
-                    let file = how.file(&t.files[0].path);
+                    let file = shown.file(&t.files[0].path);
                     format!("{file}, +{} -{}", t.added, t.removed)
                 }
                 (_, n) => format!("{n} files, +{} -{}", t.added, t.removed),
             };
             let undone = if t.review == "undone" { ", undone" } else { "" };
-            let input = how.words(&first_line(&t.input, BRIEF_MAX));
+            let input = shown.words(&first_line(&t.input, BRIEF_MAX));
             format!("  {}  \"{input}\": {changed}{undone}", t.turn)
         })
         .collect();
@@ -524,24 +798,31 @@ fn listed(turns: &[TurnInfo], none: Option<String>, how: Shown) -> String {
         out.push(format!("  and {} earlier", turns.len() - TURNS_MAX));
     }
     out.push(none.unwrap_or_else(|| {
-        "Undo one with /odnu:undo and its number, and bring it back with /odnu:redo.".into()
+        let (undo, redo) = (how.command("undo"), how.command("redo"));
+        match how.agent.command.starts_with('/') {
+            true => format!("Undo one with {undo} and its number, and bring it back with {redo}."),
+            false => {
+                format!("Undo one with `{undo}` and its number, and bring it back with `{redo}`.")
+            }
+        }
     }));
-    how.lines(&out)
+    shown.lines(&out)
 }
 
 /// What an undo or a redo did, or why it did nothing.
-fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: Shown) -> String {
+fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
+    let shown = how.shown;
     let list = |k: &str| -> String {
-        let shown = |x: &Value| match k {
-            "busy" => x.as_str().map(|agent| how.words(agent)),
-            _ => x.as_str().map(|path| how.file(path)),
+        let one = |x: &Value| match k {
+            "busy" => x.as_str().map(|agent| shown.words(agent)),
+            _ => x.as_str().map(|path| shown.file(path)),
         };
         let all = r[k].as_array().into_iter().flatten();
-        all.filter_map(shown).collect::<Vec<_>>().join(", ")
+        all.filter_map(one).collect::<Vec<_>>().join(", ")
     };
-    let input = how.words(&first_line(&t.input, BRIEF_MAX));
+    let input = shown.words(&first_line(&t.input, BRIEF_MAX));
     let which = format!("turn {}, \"{input}\"", t.turn);
-    let anyway = format!("/odnu:{action} {} --force does it anyway", t.turn);
+    let anyway = format!("{} {} --force does it anyway", how.command(action), t.turn);
     if r["applied"].as_bool() != Some(true) {
         let why = if !list("busy").is_empty() {
             format!(
@@ -574,14 +855,12 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: Shown) -> String {
             list("left")
         ));
     }
+    let hears = format!("{} hears of it with your next message.", how.agent.called);
     out.push(match action {
-        "undo" => format!(
-            "/odnu:redo {} brings it back. Claude hears of it with your next message.",
-            t.turn
-        ),
-        _ => "Claude hears of it with your next message.".into(),
+        "undo" => format!("{} {} brings it back. {hears}", how.command("redo"), t.turn),
+        _ => hears,
     });
-    how.lines(&out)
+    shown.lines(&out)
 }
 
 /// The agent a hook runs for, where it doesn't say: the first program above this one
@@ -608,6 +887,13 @@ mod tests {
 
     fn says(e: Value) -> Option<Said> {
         claude_code_says(&e)
+    }
+
+    fn claude(shown: Shown) -> How {
+        How {
+            agent: &CLAUDE,
+            shown,
+        }
     }
 
     #[test]
@@ -676,7 +962,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("odnu-no-git-{}", std::process::id()));
         let project = home.join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let says = |cwd: &Path| no_repository(cwd, Some(&home)).unwrap();
+        let says = |cwd: &Path| no_repository(cwd, Some(&home), &CLAUDE).unwrap();
         assert!(says(&project).contains("`git init` makes it one"));
         // Nor a folder that holds it.
         for cwd in [&home, home.parent().unwrap(), Path::new("/")] {
@@ -763,7 +1049,7 @@ mod tests {
             &turn,
             "undo",
             &json!({"applied": false, "conflicts": ["a.rs"]}),
-            Shown::Plain,
+            claude(Shown::Plain),
         );
         assert_eq!(
             said,
@@ -773,7 +1059,7 @@ mod tests {
             &turn,
             "undo",
             &json!({"applied": true, "restored": ["a.rs"]}),
-            Shown::Plain,
+            claude(Shown::Plain),
         );
         assert!(
             said.starts_with("Undone: turn 3, \"Tidy up\".\n  restored: a.rs\n/odnu:redo 3"),
@@ -803,25 +1089,157 @@ mod tests {
             "applied": true, "restored": ["src/__init__.py", "a`b"], "deleted": ["new.py"],
         });
         assert_eq!(
-            reviewed(&turn, "undo", &undone, Shown::Markdown),
+            reviewed(&turn, "undo", &undone, claude(Shown::Markdown)),
             "Undone: turn 3, \"Put the \\<nav\\> in \\_\\_init\\_\\_\".  \n  \
              restored: `src/__init__.py`, a\\`b  \n  \
              deleted: `new.py`  \n\
              /odnu:redo 3 brings it back. Claude hears of it with your next message."
         );
         let busy = json!({"applied": false, "busy": ["my_agent"]});
-        let said = reviewed(&turn, "undo", &busy, Shown::Markdown);
+        let said = reviewed(&turn, "undo", &busy, claude(Shown::Markdown));
         assert!(said.contains("now (my\\_agent)."), "{said}");
-        let said = listed(std::slice::from_ref(&turn), None, Shown::Markdown);
+        let said = listed(std::slice::from_ref(&turn), None, claude(Shown::Markdown));
         let lines: Vec<&str> = said.split("  \n").collect();
         assert_eq!(lines.len(), 3, "{said}");
         assert_eq!(
             lines[1],
             "  3  \"Put the \\<nav\\> in \\_\\_init\\_\\_\": `src/__init__.py`, +2 -1"
         );
-        let said = listed(&[turn], None, Shown::Plain);
+        let said = listed(&[turn], None, claude(Shown::Plain));
         let line = "\n  3  \"Put the <nav> in __init__\": src/__init__.py, +2 -1\n";
         assert!(said.contains(line), "{said}");
+    }
+
+    #[test]
+    fn codexs_events_say_where_its_turn_is() {
+        let says = |e: Value| codex_says(&e);
+        let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "Fix it"});
+        let said = says(prompt).unwrap();
+        assert_eq!(
+            (said.event, said.text.as_deref()),
+            ("prompt", Some("Fix it"))
+        );
+        let asks = json!({
+            "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": {"command": "npm publish", "description": "Ship it"},
+        });
+        let said = says(asks).unwrap();
+        assert_eq!((said.event, said.kind), ("blocked", Some("permission")));
+        assert_eq!(said.text.as_deref(), Some("Bash: npm publish"));
+        let stop = json!({"hook_event_name": "Stop", "last_assistant_message": "Fixed."});
+        let said = says(stop).unwrap();
+        assert_eq!((said.event, said.text.as_deref()), ("done", Some("Fixed.")));
+        for (event, want) in [
+            ("Interrupt", Some("idle")),
+            ("SessionEnd", Some("exit")),
+            ("SessionStart", None),
+            ("SubagentStop", None),
+        ] {
+            let got = says(json!({"hook_event_name": event})).map(|s| s.event);
+            assert_eq!(got, want, "{event}");
+        }
+    }
+
+    #[test]
+    fn codexs_events_are_told_from_claude_codes_and_wait_no_longer_than_it_does() {
+        let rollout = "/h/.codex/sessions/2026/12/27/rollout-2026-12-27T07-17-14-1.jsonl";
+        let codex = json!({"hook_event_name": "SessionStart", "transcript_path": rollout});
+        assert!(codexs(&codex));
+        // One nothing is kept of.
+        let aside = json!({"turn_id": "t", "transcript_path": null});
+        assert!(codexs(&aside));
+        let claude = json!({"prompt_id": "p", "transcript_path": "/h/.claude/projects/a/1.jsonl"});
+        assert!(!codexs(&claude) && !codexs(&json!({})));
+        let event = |name: &str| json!({"hook_event_name": name, "transcript_path": rollout});
+        // Codex gives these three seconds, the shell that runs the hook included.
+        assert!(within(&event("Interrupt")) < Duration::from_secs(3));
+        assert!(within(&event("SessionEnd")) < Duration::from_secs(3));
+        assert_eq!(within(&event("Stop")), WITHIN);
+        assert_eq!(within(&json!({"hook_event_name": "Interrupt"})), WITHIN);
+    }
+
+    #[test]
+    fn a_prompt_to_codex_is_a_command_only_when_all_of_it_is() {
+        for (prompt, asked) in [
+            ("odnu undo", Some("undo")),
+            (" Odnu Undo 2\n", Some("undo 2")),
+            ("odnu undo 2 --force", Some("undo 2 --force")),
+            ("odnu redo", Some("redo")),
+            ("odnu turns", Some("turns")),
+            // As it is picked from Codex's menu.
+            ("$odnu:undo", Some("undo")),
+            ("$odnu:undo 3", Some("undo 3")),
+            ("odnu", None),
+            ("odnu ls", None),
+            ("odnu undo doesn't work here, why?", None),
+            ("odnu undo two", None),
+            ("Undo", None),
+            ("Explain odnu undo", None),
+        ] {
+            assert_eq!(codex_asks(prompt).as_deref(), asked, "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn codex_is_answered_in_its_own_commands() {
+        let how = How {
+            agent: &CODEX,
+            shown: Shown::Plain,
+        };
+        let turn = |files: Value| -> TurnInfo {
+            serde_json::from_value(json!({
+                "terminal": "t1", "name": "codex", "turn": 3, "state": "finished",
+                "started_ms": 1, "input": "Tidy up", "review": "kept",
+                "files": files, "added": 2, "removed": 1,
+            }))
+            .unwrap()
+        };
+        let (one, two) = (
+            json!({"path": "a.rs", "status": "M"}),
+            json!({"path": "b.rs", "status": "A"}),
+        );
+        assert_eq!(changed(&turn(json!([])), how), None);
+        assert_eq!(
+            changed(&turn(json!([one])), how).unwrap(),
+            "a.rs +2 -1 · odnu undo 3 takes this back"
+        );
+        // A name is an agent's, and may have anything in it.
+        let odd = json!({"path": "a\u{1b}]0;x\u{7}\u{1b}[31m.rs", "status": "A"});
+        let line = changed(&turn(json!([odd])), how).unwrap();
+        assert_eq!(line, "a]0;x[31m.rs +2 -1 · odnu undo 3 takes this back");
+        let both = turn(json!([one, two]));
+        assert_eq!(
+            changed(&both, how).unwrap(),
+            "2 files +2 -1 · odnu undo 3 takes this back"
+        );
+        // An empty file has no lines.
+        let mut empty = both.clone();
+        (empty.added, empty.removed) = (0, 0);
+        assert_eq!(
+            changed(&empty, how).unwrap(),
+            "2 files · odnu undo 3 takes this back"
+        );
+        let undone = json!({"applied": true, "restored": ["a.rs"], "deleted": ["b.rs"]});
+        assert_eq!(
+            reviewed(&both, "undo", &undone, how),
+            "Undone: turn 3, \"Tidy up\".\n  restored: a.rs\n  deleted: b.rs\n\
+             odnu redo 3 brings it back. Codex hears of it with your next message."
+        );
+        let conflict = json!({"applied": false, "conflicts": ["a.rs"]});
+        let said = reviewed(&both, "undo", &conflict, how);
+        assert!(
+            said.contains("odnu undo 3 --force does it anyway"),
+            "{said}"
+        );
+        let said = listed(&[both], None, how);
+        let last = "Undo one with `odnu undo` and its number, and bring it back with `odnu redo`.";
+        assert!(said.ends_with(last), "{said}");
+        assert_eq!(how.lists(), "odnu turns lists the turns.");
+        // Claude Code has them as commands, and Codex as prompts.
+        assert!(greeting(&CLAUDE).ends_with(
+            "/odnu:undo takes back the latest and keeps the rest; /odnu:turns lists them."
+        ));
+        assert!(greeting(&CODEX).contains("Send `odnu undo` to take back the latest"));
     }
 
     #[test]
