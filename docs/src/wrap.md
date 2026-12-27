@@ -9,9 +9,10 @@ queue as Odnu's own terminals:
 odnu wrap -- claude
 ```
 
-For Claude Code there's also a [plugin](claude-code.md): its turns are recorded in any
-window, without starting it through `odnu wrap`. What `odnu wrap` adds is the agent's
-screen and keyboard: you can watch it and type to it from Odnu and from your phone.
+For [Claude Code](claude-code.md) and [Codex](codex.md) there's also a plugin: their turns
+are recorded in any window, without starting them through `odnu wrap`. What `odnu wrap` adds
+is the agent's screen and keyboard: you can watch it and type to it from Odnu and from your
+phone.
 
 - **Nothing changes on screen.** The agent gets a PTY of its own, and every byte
   reaches your terminal unchanged.

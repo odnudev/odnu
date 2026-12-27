@@ -40,7 +40,8 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   folder it works in; Gemini CLI writes `<home>/.gemini/tmp/<project>/chats/*.jsonl`,
   `<home>` being `$GEMINI_CLI_HOME` or `~`. Odnu goes by the Codex or Gemini CLI it
   finds running in the terminal's process session, and its environment and folder.
-  Two sessions of one agent in one folder are told apart by their prompts. When no
+  Two sessions of one agent in one folder are told apart by their prompts. With
+  [Odnu's plugin](codex.md), Codex says itself which log is its. When no
   prompt matches (an answer typed at an approval menu opened Gemini CLI's turn, say),
   the turn reads the log the terminal's turns came from so far.
 - **What a turn gets.** The calls made while it was open, plus any made after the
@@ -52,7 +53,7 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
 - **It is saved with the turn**, in the ledger. Commands are kept as they were run,
   so a secret on a command line is kept too, as in shell history.
 - **It is not an interface.** Each log is its agent's own and undocumented (checked
-  with Claude Code 2.1.332, Codex 0.175.0 and Gemini CLI 0.73.0). If one changes,
+  with Claude Code 2.1.332, Codex 0.180.0 and Gemini CLI 0.73.0). If one changes,
   that agent's turns lose this list and nothing else. Other agents don't get one yet.
 
 Measured on herdr's repository (3,113 tracked files): a snapshot takes about

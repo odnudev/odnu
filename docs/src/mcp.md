@@ -13,7 +13,9 @@ own, or look at what another agent did.
 | `note_turn` | attach what a review found to a turn (`ok`, `look` or `problem`) |
 
 An agent that names no terminal means itself: Odnu finds the one it runs in, or its window
-if it has [one of its own](claude-code.md).
+if it has one of its own ([Claude Code](claude-code.md), [Codex](codex.md)). All of Codex's
+windows share one process, so with more than one of them at work in the same folder the tools
+can't tell which one asks, and say that it has to name a terminal.
 
 Claude Code has these with [Odnu's plugin](claude-code.md). Without the plugin, or for
 another agent:

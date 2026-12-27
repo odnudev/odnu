@@ -11,6 +11,7 @@
   - [A second opinion](second-opinion.md)
   - [A reviewer agent](reviewer-agent.md)
 - [Claude Code, in any window](claude-code.md)
+- [Codex, in any window](codex.md)
 - [Alongside Herdr, tmux, or any terminal](wrap.md)
 - [Agents in Docker Sandboxes](sandboxes.md)
 - [Termaxa, if you want it](termaxa.md)

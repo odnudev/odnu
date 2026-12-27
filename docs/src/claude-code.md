@@ -78,7 +78,8 @@ needs no setting for it.
 - **If nothing is recorded**, `/odnu:turns` says why. T3 Code doesn't show what a plugin says
   when a session starts.
 
-Odnu doesn't record the other agents T3 Code runs.
+[Codex's turns](codex.md#in-t3-code) are recorded there too, with a plugin of their own. Odnu
+doesn't record the other agents T3 Code runs.
 
 ## Everywhere else
 

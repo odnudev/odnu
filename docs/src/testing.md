@@ -71,8 +71,19 @@ publishes. What they check:
     prompt. In a folder without a git repository they say that nothing is recorded, and
     after `git init` the next turn is. An agent another one started is part of its turn.
     An answer that an app draws as Markdown, as T3 Code does, keeps its lines and names.
+  - Codex's windows share one process, and each conversation has a terminal and turns of its
+    own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
+    the command or from the ones before. A turn goes on when Codex replaces that process in
+    the middle of it, with or without a server there to see it, and a window that was closed
+    meanwhile leaves the list. That an error ended a turn, that Codex goes on for its goal,
+    and that what it asked for was allowed, is read from its log and its processes.
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
+- **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
+  CI runs these with the oldest Codex the plugin is known to work with and with a newer one.
+  Codex takes it from the marketplace file and has its hooks reviewed. A turn of `codex exec`
+  and one in Codex's own window are recorded and undone, the model never gets the message
+  that undoes one, and hears of it with the next.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:
@@ -201,6 +212,20 @@ publishes. What they check:
   menu; the same chat after T3 Code had quit and started again, and after its own rewind; a
   folder without git; and prompts sent by a script, which go by what they ask. The next
   prompt told Claude of an undo.
+  The same day, on WSL and with a real model, two turns each made a file, undoing the first
+  left the second's in place, and Claude, asked, said which was gone.
+- **The Codex plugin with real Codex 0.180.0**, against a stand-in model (Dec 27, 2026): added
+  from the marketplace, its hooks reviewed and trusted as Codex asks. Turns in two windows of
+  one folder, each undoing its own; the same through `odnu undo` typed and picked from Codex's
+  menu; the next prompt told Codex of it. A turn stopped with Esc, a message sent while it
+  worked, one that an error of the API ended, and a permission, given to a command that then ran
+  for a while. `codex exec`; `codex resume`, with `odnu redo` as its first message; and
+  `--no-daemon`. Codex's background process replaced in the middle of a turn, by its own
+  command, once after it let the turn finish and once cutting it off, and Odnu's server
+  restarted at the same time: each time the turn was one, with every file it wrote. Killed
+  outright, the turn kept what it had written. In a terminal of Odnu's and under `odnu wrap`,
+  each turn was recorded once. In T3 Code 0.1.18's web page the line at the end of a turn and
+  the answers showed, and what T3 Code asks Codex on the side stayed out.
 - **Its Undo and its pane in real Claude Code**, against a stand-in model (Dec 26, 2026),
   with clicks and keys. With 2.1.337, the oldest it takes, and 2.1.358: an undo from a
   turn's own line and from the pane; one refused because a file had changed, and done

@@ -54,11 +54,11 @@ Un agente de código hace bien unos cuantos turnos y, de pronto, uno rompe algo.
 - **El estado lo dan los propios agentes.** Claude Code y Codex informan del suyo por OSC 7501, y Odnu lo deduce para los que no lo hacen, así que ves cuál te necesita.
 - **También en el móvil.** `odnu phone` te muestra en el móvil lo que te necesita, todas las terminales y los botones para conservar o deshacer cada turno, a través de una red privada tuya. Te avisa cuando un agente te necesita y no estás delante. [Cómo](https://odnu.dev/docs/phone.html).
 - **¿Ya usas tmux o Herdr? Quédate con él.** `odnu wrap -- claude` en cualquier panel registra los turnos de ese agente sin alterar su pantalla. [Cómo](https://odnu.dev/docs/wrap.html).
-- **Claude Code en cualquier ventana, con un plugin.** Registra los turnos dondequiera que uses Claude Code, y cada uno que cambió archivos termina con un Undo en el que hacer clic, en la propia conversación. En T3 Code, envía `/odnu:undo` en su lugar. [Cómo](https://odnu.dev/docs/claude-code.html).
+- **Claude Code y Codex en cualquier ventana, con un plugin.** Registra los turnos dondequiera que los uses, también en T3 Code. Cada turno que cambió archivos termina en Claude Code con un Undo en el que hacer clic, y en Codex con el mensaje que lo deshace. Cómo: [Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html).
 - **Un sandbox cuando lo quieras.** `odnu run --sandbox -- claude` ejecuta el agente en un [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) y registra sus turnos.
 - **Tu repositorio, intacto.** Las instantáneas son árboles de git bajo una única ref propia de Odnu: tus ramas, el índice, HEAD y `git status` quedan como estaban.
 
-## Undo, dentro de Claude Code
+## Undo, dentro de Claude Code y Codex
 
 ![Claude Code en una terminal. Tres turnos terminan cada uno con los archivos que cambiaron y un botón Undo, y un panel junto a la conversación muestra el diff del segundo.](../../docs/src/claude-code.png)
 
@@ -66,6 +66,12 @@ Con el [plugin de Odnu](https://odnu.dev/docs/claude-code.html), cada turno que 
 
 ```text
 /plugin install odnu --marketplace odnudev/odnu
+```
+
+En [Codex](https://odnu.dev/docs/codex.html), cada uno de esos turnos termina con el mensaje que lo deshace, como `odnu undo 3`:
+
+```sh
+codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
 ## Instalación

@@ -54,11 +54,11 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **状態はエージェント自身から。** Claude Code と Codex は OSC 7501 で状態を報告し、報告しないエージェントの状態は Odnu が推定します。どれがあなたを待っているかがわかります。
 - **スマートフォンでも。** `odnu phone` は、あなたを待っているもの、すべてのターミナル、各ターンを残すか元に戻すかのボタンを、自分だけのプライベートネットワーク経由でスマートフォンに表示します。離席中にエージェントがあなたを必要とすると、通知が届きます。[使い方](https://odnu.dev/docs/phone.html)。
 - **tmux や Herdr を使っているなら、そのままで。** どのペインでも `odnu wrap -- claude` でそのエージェントのターンを記録でき、画面はそのままです。[使い方](https://odnu.dev/docs/wrap.html)。
-- **Claude Code なら、プラグインでどのウィンドウでも。** どこで動かしてもターンを記録し、ファイルを変更したターンの終わりには、会話の中でそのままクリックできる Undo が付きます。T3 Code では、代わりに `/odnu:undo` を送信します。[使い方](https://odnu.dev/docs/claude-code.html)。
+- **Claude Code も Codex も、プラグインでどのウィンドウでも。** T3 Code を含め、どこで動かしてもターンを記録します。ファイルを変更したターンの終わりには、Claude Code ではクリックできる Undo が、Codex ではそのターンを元に戻すために送るメッセージが表示されます。使い方：[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)。
 - **必要ならサンドボックスで。** `odnu run --sandbox -- claude` は、エージェントを [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) で動かし、ターンも記録します。
 - **リポジトリには手を触れません。** スナップショットは Odnu 専用の 1 つの ref の下にある git tree です。ブランチ、インデックス、HEAD、`git status` は元のままです。
 
-## Claude Code の中で Undo
+## Claude Code と Codex の中で Undo
 
 ![ターミナルで動く Claude Code。3 つのターンのそれぞれの終わりに、変更したファイルと Undo ボタンが付き、会話の横のペインに 2 つ目のターンの diff が表示されている。](../../docs/src/claude-code.png)
 
@@ -66,6 +66,12 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ```text
 /plugin install odnu --marketplace odnudev/odnu
+```
+
+[Codex](https://odnu.dev/docs/codex.html) では、ファイルを変更したターンの終わりに、それを元に戻すために送るメッセージ（`odnu undo 3` など）が表示されます：
+
+```sh
+codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
 ## インストール

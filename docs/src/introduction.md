@@ -29,9 +29,9 @@ only ever come from the program. An agent that reports nothing, such as Gemini C
 still gets its turns recorded, inferred from typing and quiet and marked the same way.
 
 Start with [Install](install.md) and the [Quick start](quick-start.md). To stay where you
-work now, there's a [plugin for Claude Code](claude-code.md), which records its turns in any
-window, and [`odnu wrap`](wrap.md) for any agent in a tmux or Herdr pane. The site is
-[odnu.dev](https://odnu.dev).
+work now, there are plugins for [Claude Code](claude-code.md) and [Codex](codex.md), which
+record their turns in any window, and [`odnu wrap`](wrap.md) for any agent in a tmux or Herdr
+pane. The site is [odnu.dev](https://odnu.dev).
 
 Stuck, or found a bug? Write to [support@odnu.dev](mailto:support@odnu.dev), or open an
 [issue](https://github.com/odnudev/odnu/issues). A vulnerability goes to

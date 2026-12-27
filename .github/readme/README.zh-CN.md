@@ -54,11 +54,11 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **状态来自智能体自己。** Claude Code 和 Codex 通过 OSC 7501 报告状态；对不报告的智能体，Odnu 会推断。谁在等你，一眼就能看到。
 - **手机上也能用。** `odnu phone` 通过你自己的私有网络，把等你处理的事、每个终端，以及每一轮的保留和撤销都放到手机上。你不在电脑前时，有智能体需要你，手机就会提醒你。[用法](https://odnu.dev/docs/phone.html)。
 - **已经在用 tmux 或 Herdr？继续用。** 在任意窗格中运行 `odnu wrap -- claude`，就会记录该智能体的每一轮，屏幕显示保持原样。[用法](https://odnu.dev/docs/wrap.html)。
-- **任意窗口里的 Claude Code，装个插件就行。** 无论在哪里运行 Claude Code，插件都会记录每一轮；凡是改动过文件的轮次，末尾都有一个 Undo 按钮，在对话里点一下就能撤销。在 T3 Code 里，改为发送 `/odnu:undo`。[用法](https://odnu.dev/docs/claude-code.html)。
+- **任意窗口里的 Claude Code 和 Codex，装个插件就行。** 无论在哪里运行它们，包括 T3 Code，插件都会记录每一轮。凡是改动过文件的轮次，在 Claude Code 里末尾有一个 Undo 按钮，点一下就能撤销；在 Codex 里末尾会写明撤销它要发送的消息。用法：[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)。
 - **需要时可以用沙箱。** `odnu run --sandbox -- claude` 在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行智能体，并照样记录每一轮。
 - **不动你的仓库。** 快照是 git tree，保存在 Odnu 自己的一个 ref 下：分支、索引、HEAD 和 `git status` 都保持原样。
 
-## 在 Claude Code 里直接 Undo
+## 在 Claude Code 和 Codex 里直接 Undo
 
 ![终端里的 Claude Code。三轮的末尾各有改动过的文件和一个 Undo 按钮，对话旁边的面板显示第二轮的 diff。](../../docs/src/claude-code.png)
 
@@ -66,6 +66,12 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ```text
 /plugin install odnu --marketplace odnudev/odnu
+```
+
+在 [Codex](https://odnu.dev/docs/codex.html) 里，这样的轮次末尾会写明撤销它要发送的消息，比如 `odnu undo 3`：
+
+```sh
+codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
 ## 安装

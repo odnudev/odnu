@@ -35,9 +35,9 @@ work, which commands it ran and which files it wrote.
 Only what you set up:
 
 - **Your agents** talk to the companies that make them, as they do without Odnu. After an
-  undo, the [Claude Code plugin](claude-code.md) tells Claude which turn is gone. What an
-  agent looks up with [Odnu's tools](mcp.md), such as a turn's diff, becomes part of its
-  conversation.
+  undo, the plugin for [Claude Code](claude-code.md) or [Codex](codex.md) tells the agent
+  which turn is gone. What an agent looks up with [Odnu's tools](mcp.md), such as a turn's
+  diff, becomes part of its conversation.
 - **A [review command](second-opinion.md) or a [reviewer agent](reviewer-agent.md)** is
   given the turns it reviews, and may send them to the model it uses.
 - **Notifications on a [paired phone](phone.md)** go through the push service of its

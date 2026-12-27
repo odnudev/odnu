@@ -269,18 +269,18 @@ feeds the server a terminal for it (feature `wrap`):
 An agent that runs in a window Odnu has no part in (a terminal, an editor, an app) can
 have its hooks say what happens in it (feature `agent.event`). It gets a terminal like any
 other's, with its status, its turns and what needs you. `odnu hook claude-code` does this
-for Claude Code, and Odnu's plugin for it runs that.
+for Claude Code and `odnu hook codex` for Codex, and Odnu's plugins for them run those.
 
 | method | params | result |
 |---|---|---|
-| `agent.event` | `app` (the agent's name, `[A-Za-z0-9_.+-]{1,32}`), `event`, `pid` (its process), `name?` (the terminal's, `app` by default), `cwd?` (where it works now; its process's folder by default), `text?`, `kind?`, `turn?` (its own id for the turn), `log?` (its session log), `own?`, `terminal?` | `terminal`, `name`, `turn` (its latest). To `prompt`, `done`, `idle` and `error` also `recorded`, and `error` when the turn isn't. To `prompt` also `undone[]` and `redone[]` |
+| `agent.event` | `app` (the agent's name, `[A-Za-z0-9_.+-]{1,32}`), `event`, `pid` (its process), `name?` (the terminal's, `app` by default), `cwd?` (where it works now; its process's folder by default), `text?`, `kind?`, `turn?` (its own id for the turn), `log?` (its session log), `conversation?` (its own id for the conversation, below), `own?`, `terminal?` | `terminal`, `name`, `turn` (its latest). To `prompt`, `done`, `idle` and `error` also `recorded`, and `error` when the turn isn't. To `prompt` also `undone[]` and `redone[]` |
 
 `event` is one of:
 
 | | |
 |---|---|
 | `start` | its window opened, or was cleared |
-| `answered` | a hook answered a prompt itself, and the agent never got it. In a terminal of Odnu's (`terminal`), where its status said it works all the same, the turn that opened is taken back |
+| `answered` | a hook answered the prompt in `text` itself, and the agent never got it. In a terminal of Odnu's, where its status says it works all the same, the turn that opened with it is taken back, and one that opens with it a moment later is none |
 | `prompt` | it was asked `text`: a turn starts. `own` says it gave itself the prompt, as when something it started in the background has ended |
 | `blocked` | it waits for the person: `kind` (as in OSC 7501), and `text` for what it asks |
 | `working` | it goes on |
@@ -291,6 +291,12 @@ for Claude Code, and Odnu's plugin for it runs that.
   a process nobody knows are answered with `terminal: null`, and so is an agent that
   another one, or a program in one of Odnu's terminals, started: it works in that one's
   turn (`within` names the terminal).
+- **One for each `conversation`**, where an event names it (feature `agent.conversation`):
+  Codex has one background process for all its windows, which runs the hooks of each. What
+  started that process, and the terminal its environment names, then say nothing. A
+  conversation is in one of Odnu's terminals if its `prompt` was just given to the Codex
+  there, or that terminal's turns come from its `log`. A server without that feature takes
+  all of them for one: look for it in `hello` first.
 - **The answer to a prompt** comes once the files its turn starts from are recorded
   (`recorded: true`), or after 3 s: an agent whose hook waits for it changes nothing before
   then. `undone` and `redone` are its turns (`turn, input, files[]`) that were undone, or
@@ -300,10 +306,15 @@ for Claude Code, and Odnu's plugin for it runs that.
 - **What hooks leave out** the server finds out itself: that the process is gone, and from
   the files Claude Code keeps, that a question was answered or a turn interrupted. After
   `done`, the turn stays open while the agent says there it is still busy, as another hook
-  may have it carry on.
+  may have it carry on. From Codex's `log`: that an error ended a turn, and that Codex goes on
+  by itself, for its goal or after its process was replaced. A command that Codex asked a
+  permission for was given it once a child of that process runs it. When Codex replaces its
+  background process, each conversation it opens again goes on in the new one, and the turn it
+  was in with it.
 - `terminal` names the terminal the agent runs in, when that is one of Odnu's. Its turns
   come from what it reports there, so nothing is recorded, but a prompt is answered with
-  `undone` and `redone`.
+  `undone` and `redone`. A turn there whose prompt nobody typed (`codex "Fix it"`) has its
+  words from the event.
 - Its TerminalInfo has `outside: true`. Its screen here is text: what it was asked, what it
   asks, and what it said last. `terminal.send`, `terminal.keys`, `terminal.kill`,
   `terminal.restart` and `turns.reviewer` are refused, and no `server.stop` ends it.
@@ -546,8 +557,9 @@ the session of the terminal's program, or of a process it started, and reads
 are read when it ends, and again 2 s later, since Claude Code writes its log a moment
 after the fact. A turn event (`turns`) follows when they change.
 
-Codex and Gemini CLI name their logs nowhere a terminal could look. When a turn ends,
-the server looks for a Codex or Gemini CLI process in the terminal's process session,
+Codex and Gemini CLI name their logs nowhere a terminal could look. Codex's plugin does
+(`log` in `agent.event`), and then that one is read. Otherwise, when a turn ends, the
+server looks for a Codex or Gemini CLI process in the terminal's process session,
 and among the logs that agent wrote while the turn ran (Codex's
 `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` for the folder it works in, Gemini CLI's
 `<home>/.gemini/tmp/<project>/chats/*.jsonl` for its project) takes the one that took
@@ -701,6 +713,7 @@ desktop notification arrived), `title`, `size`, `life`, `name`, `labels`, `turns
 | `last_input_ms` | server clock: when someone last typed into it (absent if no one has, and before 0.21) |
 | `wrapped` | its program runs in another terminal through `odnu wrap` (absent otherwise) |
 | `outside` | an agent in a window of its own, known by what its hooks say (`agent.event`); nothing is typed into it from here (absent otherwise) |
+| `conversation` | its agent's own id for the conversation it is in, once Odnu knows it: Claude Code's session or Codex's (absent otherwise, and before 0.30) |
 | `restored` | an earlier run's turns, brought back from the saved ledger or left by an agent in a window of its own that ended; runs nothing (absent otherwise) |
 | `reviewer` | its agent is the reviewer (`turns.reviewer`): other terminals' turns go to it (absent otherwise) |
 | `worktree` | `{path, branch, repo, merged?, merged_turn?}`: the git worktree it was started in (`terminal.run` with `worktree`), the checkout it was made from (absent for one from before 0.20), and from `terminal.merge`, the branch's last commit as the last merge took it in (full) and that merge's last turn; absent otherwise |
