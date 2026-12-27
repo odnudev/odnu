@@ -233,7 +233,7 @@ describe("the pane", () => {
     const it = odnu(on, { toOpen: { isPlaced: false, reason: "no-surface" }, says: "The turns here" });
     expect(await command($, "odnu:turns")).toEqual({ text: "The turns here", isTextDisplayOnly: true });
     expect(it.open).toBe(false);
-    expect(it.asked[0]).toEqual(["hook", { hook_event_name: "UserPromptSubmit", prompt: "/odnu:turns ", cwd: "/work" }]);
+    expect(it.asked[0]).toEqual(["hook", { hook_event_name: "UserPromptSubmit", prompt: "/odnu:turns ", cwd: "/work", answer_as: "markdown" }]);
   });
 
   test("stays beside the conversation, or takes a small terminal until Escape", async ($, on) => {

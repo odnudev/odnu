@@ -81,9 +81,10 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
     };
     let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
     let prompt = e["prompt"].as_str().unwrap_or("").trim();
+    let started_by = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
     if e["hook_event_name"] == "UserPromptSubmit"
         && let Some(asked) = prompt.strip_prefix("/odnu:")
-        && let Some(reason) = command(&place, asked, cwd).await
+        && let Some(reason) = command(&place, asked, cwd, Shown::of(e, started_by.as_deref())).await
     {
         return Some(json!({
             "decision": "block",
@@ -117,6 +118,52 @@ async fn claude_code(e: &Value, session: &str) -> Option<Value> {
                 json!({"systemMessage": "Odnu was updated, and its server is still the one from before. Run `odnu server stop` once: what runs in Odnu keeps running, and your turns here are recorded again."})
             })
         }
+    }
+}
+
+/// How an answer is shown: as it is, or drawn as Markdown, where a line ends only after two
+/// spaces, `src/__init__.py` reads "src/init.py" unless it is marked, and a prompt's `<nav>`
+/// is gone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shown {
+    Plain,
+    Markdown,
+}
+
+impl Shown {
+    /// The plugin's module says how it is shown. Without it, that goes by what started
+    /// Claude Code: a terminal, where it goes by `cli` and `claude -p` by `sdk-cli`, or an
+    /// app, such as T3 Code (`t3-code`), which draws it as Markdown.
+    fn of(e: &Value, started_by: Option<&str>) -> Shown {
+        match (e["answer_as"].as_str(), started_by) {
+            (Some("markdown"), _) => Shown::Markdown,
+            (_, None | Some("cli" | "sdk-cli")) => Shown::Plain,
+            _ => Shown::Markdown,
+        }
+    }
+
+    /// Words that aren't Odnu's own.
+    fn words(self, text: &str) -> String {
+        let marks = |c: &char| self == Shown::Markdown && "\\`*_~<>[]&$|".contains(*c);
+        text.chars()
+            .flat_map(|c| [marks(&c).then_some('\\'), Some(c)])
+            .flatten()
+            .collect()
+    }
+
+    /// A file, by its path.
+    fn file(self, path: &str) -> String {
+        match self {
+            Shown::Markdown if !path.contains('`') => format!("`{path}`"),
+            _ => self.words(path),
+        }
+    }
+
+    fn lines(self, lines: &[String]) -> String {
+        lines.join(match self {
+            Shown::Plain => "\n",
+            Shown::Markdown => "  \n",
+        })
     }
 }
 
@@ -159,10 +206,10 @@ fn no_repository(cwd: &Path, home: Option<&Path>) -> Option<String> {
 }
 
 /// That a turn can't be undone, as it wasn't recorded.
-fn not_recorded(t: &TurnInfo, why: &str, cwd: &Path) -> String {
+fn not_recorded(t: &TurnInfo, why: &str, cwd: &Path, how: Shown) -> String {
     let turn = format!("Turn {} wasn't recorded, so it can't be undone", t.turn);
     if !why.contains("git repository") {
-        return format!("{turn}: {why}.");
+        return format!("{turn}: {}.", how.words(why));
     }
     match no_repository(cwd, home().as_deref()) {
         Some(none) => format!("{turn}. {none}"),
@@ -196,7 +243,7 @@ fn claude_code_says(e: &Value) -> Option<Said> {
                     own: true,
                     ..Said::default()
                 },
-                None => said("prompt", Some(prompt)),
+                None => said("prompt", Some(without_sender(&prompt).to_string())),
             }
         }
         "PermissionRequest" => {
@@ -250,6 +297,16 @@ fn its_own(prompt: &str) -> Option<String> {
         .map(|(s, _)| s.trim())
         .filter(|s| !s.is_empty());
     Some(summary.unwrap_or("something it started ended").to_string())
+}
+
+/// A prompt without the line T3 Code puts before one that nobody typed there, which says who
+/// sent it: another agent, a schedule or a script. All such turns would go by that line.
+fn without_sender(prompt: &str) -> &str {
+    let rest = prompt.strip_prefix("[T3 Code: ").and_then(|p| {
+        let (sender, rest) = p.split_once("]\n\n")?;
+        (!sender.contains('\n') && !rest.trim().is_empty()).then_some(rest)
+    });
+    rest.unwrap_or(prompt)
 }
 
 /// What the agent has to know before it goes on: which of its turns were undone, or
@@ -369,7 +426,7 @@ fn started_with(
 /// `/odnu:undo`, `/odnu:redo` and `/odnu:turns`, answered here: the agent doesn't see
 /// them, so they take no turn and no tokens. `None` for anything else, which goes on to
 /// the agent.
-async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
+async fn command(place: &Place, asked: &str, cwd: &Path, how: Shown) -> Option<String> {
     let mut words = asked.split_whitespace();
     let which = words
         .next()
@@ -382,7 +439,8 @@ async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
                 Ok(n) => turn = Some(n),
                 Err(_) => {
                     return Some(format!(
-                        "{w:?} is no turn's number. /odnu:turns lists the turns."
+                        "{} is no turn's number. /odnu:turns lists the turns.",
+                        how.words(&format!("{w:?}"))
                     ));
                 }
             },
@@ -402,7 +460,7 @@ async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
     if which == "turns" {
         return Some(match turns.is_empty() {
             true => none.into(),
-            false => listed(&turns, no_repository(cwd, home().as_deref())),
+            false => listed(&turns, no_repository(cwd, home().as_deref()), how),
         });
     }
     let undoes = which == "undo";
@@ -419,7 +477,7 @@ async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
     if let Some(t) = picked
         && let Some(why) = t.unrecorded()
     {
-        return Some(not_recorded(t, why, cwd));
+        return Some(not_recorded(t, why, cwd, how));
     }
     let Some(picked) = picked else {
         return Some(match (turn, undoes) {
@@ -432,13 +490,13 @@ async fn command(place: &Place, asked: &str, cwd: &Path) -> Option<String> {
         "id": terminal.id, "turn": picked.turn, "action": which, "force": force,
     });
     Some(match client.call("turns.review", review).await {
-        Ok(r) => reviewed(picked, which, &r),
-        Err(e) => format!("Nothing changed: {e}"),
+        Ok(r) => reviewed(picked, which, &r, how),
+        Err(e) => format!("Nothing changed: {}", how.words(&e.to_string())),
     })
 }
 
 /// The turns, the latest first, a line each; and why there will be no more, if so.
-fn listed(turns: &[TurnInfo], none: Option<String>) -> String {
+fn listed(turns: &[TurnInfo], none: Option<String>, how: Shown) -> String {
     let mut out: Vec<String> = turns
         .iter()
         .rev()
@@ -447,14 +505,17 @@ fn listed(turns: &[TurnInfo], none: Option<String>) -> String {
             let changed = match (t.state.as_str(), t.files.len()) {
                 ("open", _) => "under way".to_string(),
                 (_, 0) => match t.unrecorded() {
-                    Some(why) => format!("not recorded: {why}"),
+                    Some(why) => format!("not recorded: {}", how.words(why)),
                     None => "changed nothing".to_string(),
                 },
-                (_, 1) => format!("{}, +{} -{}", t.files[0].path, t.added, t.removed),
+                (_, 1) => {
+                    let file = how.file(&t.files[0].path);
+                    format!("{file}, +{} -{}", t.added, t.removed)
+                }
                 (_, n) => format!("{n} files, +{} -{}", t.added, t.removed),
             };
             let undone = if t.review == "undone" { ", undone" } else { "" };
-            let input = first_line(&t.input, BRIEF_MAX);
+            let input = how.words(&first_line(&t.input, BRIEF_MAX));
             format!("  {}  \"{input}\": {changed}{undone}", t.turn)
         })
         .collect();
@@ -465,23 +526,21 @@ fn listed(turns: &[TurnInfo], none: Option<String>) -> String {
     out.push(none.unwrap_or_else(|| {
         "Undo one with /odnu:undo and its number, and bring it back with /odnu:redo.".into()
     }));
-    out.join("\n")
+    how.lines(&out)
 }
 
 /// What an undo or a redo did, or why it did nothing.
-fn reviewed(t: &TurnInfo, action: &str, r: &Value) -> String {
+fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: Shown) -> String {
     let list = |k: &str| -> String {
-        r[k].as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| {
-                let path = x.as_str().or(x["path"].as_str()).or(x["name"].as_str());
-                path.map(str::to_string)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        let shown = |x: &Value| match k {
+            "busy" => x.as_str().map(|agent| how.words(agent)),
+            _ => x.as_str().map(|path| how.file(path)),
+        };
+        let all = r[k].as_array().into_iter().flatten();
+        all.filter_map(shown).collect::<Vec<_>>().join(", ")
     };
-    let which = format!("turn {}, \"{}\"", t.turn, first_line(&t.input, BRIEF_MAX));
+    let input = how.words(&first_line(&t.input, BRIEF_MAX));
+    let which = format!("turn {}, \"{input}\"", t.turn);
     let anyway = format!("/odnu:{action} {} --force does it anyway", t.turn);
     if r["applied"].as_bool() != Some(true) {
         let why = if !list("busy").is_empty() {
@@ -522,7 +581,7 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value) -> String {
         ),
         _ => "Claude hears of it with your next message.".into(),
     });
-    out.join("\n")
+    how.lines(&out)
 }
 
 /// The agent a hook runs for, where it doesn't say: the first program above this one
@@ -704,6 +763,7 @@ mod tests {
             &turn,
             "undo",
             &json!({"applied": false, "conflicts": ["a.rs"]}),
+            Shown::Plain,
         );
         assert_eq!(
             said,
@@ -713,10 +773,79 @@ mod tests {
             &turn,
             "undo",
             &json!({"applied": true, "restored": ["a.rs"]}),
+            Shown::Plain,
         );
         assert!(
             said.starts_with("Undone: turn 3, \"Tidy up\".\n  restored: a.rs\n/odnu:redo 3"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn an_answer_keeps_its_lines_and_every_name_where_it_is_drawn_as_markdown() {
+        let (hook, module) = (json!({}), json!({"answer_as": "markdown"}));
+        for (e, started_by, how) in [
+            (&hook, None, Shown::Plain),
+            (&hook, Some("cli"), Shown::Plain),
+            (&hook, Some("sdk-cli"), Shown::Plain),
+            (&hook, Some("t3-code"), Shown::Markdown),
+            (&module, Some("cli"), Shown::Markdown),
+        ] {
+            assert_eq!(Shown::of(e, started_by), how, "{e} {started_by:?}");
+        }
+        let turn: TurnInfo = serde_json::from_value(json!({
+            "terminal": "t1", "name": "claude", "turn": 3, "state": "finished",
+            "started_ms": 1, "input": "Put the <nav> in __init__", "review": "kept",
+            "files": [{"path": "src/__init__.py", "status": "M"}], "added": 2, "removed": 1,
+        }))
+        .unwrap();
+        let undone = json!({
+            "applied": true, "restored": ["src/__init__.py", "a`b"], "deleted": ["new.py"],
+        });
+        assert_eq!(
+            reviewed(&turn, "undo", &undone, Shown::Markdown),
+            "Undone: turn 3, \"Put the \\<nav\\> in \\_\\_init\\_\\_\".  \n  \
+             restored: `src/__init__.py`, a\\`b  \n  \
+             deleted: `new.py`  \n\
+             /odnu:redo 3 brings it back. Claude hears of it with your next message."
+        );
+        let busy = json!({"applied": false, "busy": ["my_agent"]});
+        let said = reviewed(&turn, "undo", &busy, Shown::Markdown);
+        assert!(said.contains("now (my\\_agent)."), "{said}");
+        let said = listed(std::slice::from_ref(&turn), None, Shown::Markdown);
+        let lines: Vec<&str> = said.split("  \n").collect();
+        assert_eq!(lines.len(), 3, "{said}");
+        assert_eq!(
+            lines[1],
+            "  3  \"Put the \\<nav\\> in \\_\\_init\\_\\_\": `src/__init__.py`, +2 -1"
+        );
+        let said = listed(&[turn], None, Shown::Plain);
+        let line = "\n  3  \"Put the <nav> in __init__\": src/__init__.py, +2 -1\n";
+        assert!(said.contains(line), "{said}");
+    }
+
+    #[test]
+    fn a_prompt_t3_code_passes_on_goes_by_what_it_asks() {
+        let asked = |prompt: &str| {
+            let said = says(json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}));
+            let said = said.unwrap();
+            assert!(!said.own);
+            said.text.unwrap()
+        };
+        for sender in [
+            "the agent in T3 thread \"mcp:1\" sent this message, not the user.",
+            "scheduled task \"2\" sent this prompt, not the user typing in this chat.",
+            "this message came through T3 Code's tools, not from the user typing in this chat.",
+        ] {
+            let passed_on = format!("[T3 Code: {sender}]\n\nFix it\n\n[1]\n\nand test it");
+            assert_eq!(asked(&passed_on), "Fix it\n\n[1]\n\nand test it");
+        }
+        for as_it_is in [
+            "[T3 Code: alone.]",
+            "[T3 Code: a\nb]\n\nc",
+            "Fix [T3 Code: it]\n\nnow",
+        ] {
+            assert_eq!(asked(as_it_is), as_it_is);
+        }
     }
 }

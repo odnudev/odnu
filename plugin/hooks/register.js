@@ -260,9 +260,10 @@ function acts($, { surface, viewport }) {
   };
 }
 
-/** What a command answers: what `odnu` answers the hook that a prompt goes through. */
+/** What a command answers: what `odnu` answers the hook that a prompt goes through. Claude
+    Code draws a command's text as Markdown. */
 async function answer($, command, args) {
-  const event = { hook_event_name: "UserPromptSubmit", prompt: `/${command} ${args}`, cwd: await $.session.cwd() };
+  const event = { hook_event_name: "UserPromptSubmit", prompt: `/${command} ${args}`, cwd: await $.session.cwd(), answer_as: "markdown" };
   try {
     const { stdout } = await run($, ["hook", "claude-code"], JSON.stringify(event));
     if (stdout) return JSON.parse(stdout).reason;

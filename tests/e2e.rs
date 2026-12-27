@@ -11868,6 +11868,18 @@ impl Own {
     /// One of Claude Code's events, through a script of the plugin's: what the script
     /// answers, or null.
     fn hook(&self, s: &Server, script: &str, event: &str, more: Value) -> Value {
+        self.hook_in("cli", s, script, event, more)
+    }
+
+    /// The same, of a Claude Code that was started by `entrypoint`.
+    fn hook_in(
+        &self,
+        entrypoint: &str,
+        s: &Server,
+        script: &str,
+        event: &str,
+        more: Value,
+    ) -> Value {
         let mut e = json!({
             "hook_event_name": event, "cwd": self.cwd, "transcript_path": self.log,
         });
@@ -11877,6 +11889,7 @@ impl Own {
         let mut hook = s.cmd_of("sh");
         hook.arg(plugin(script))
             .env("CLAUDE_PID", self.pid().to_string())
+            .env("CLAUDE_CODE_ENTRYPOINT", entrypoint)
             .env("ONLY_THE_HOOK_HAS_THIS", "1");
         let said = fed(&mut hook, &e.to_string());
         match said.trim() {
@@ -12270,6 +12283,14 @@ fn the_claude_code_plugin_has_turns_recorded_answers_its_commands_and_tells_of_a
     let nothing = prompt("/odnu:undo", "p4");
     let reason = nothing["reason"].as_str().unwrap();
     assert!(reason.contains("nothing to undo"), "{reason}");
+    // An app that runs Claude Code draws the answer as Markdown.
+    let more = json!({"prompt": "/odnu:turns"});
+    let answer = agent.hook_in("t3-code", &s, "event.sh", "UserPromptSubmit", more);
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(":  \n  1  \"Tidy up\": `README.md`, +0 -1, undone  \n"),
+        "{reason}"
+    );
     assert_eq!(s.turns(&[id]).len(), 1);
     // It hears of the undo with its next prompt.
     let answer = prompt("Go on", "p5");
