@@ -3409,13 +3409,15 @@ async fn rm(shared: &Shared, p: Value) -> Reply {
             core.emit(other, "updated", vec!["shared"]);
         }
         core.save_layout();
-        // Another terminal is there still: started in it, or with it as its own.
+        // Another terminal is there still: started in it, or with it as its own. An earlier
+        // run's isn't: only its turns are left.
         let shared_worktree = t.worktree.as_ref().and_then(|w| {
             core.terms
                 .values()
                 .find(|o| {
-                    o.worktree.as_ref().is_some_and(|x| x.path == w.path)
-                        || o.spec.cwd.starts_with(&w.path)
+                    !o.restored
+                        && (o.worktree.as_ref().is_some_and(|x| x.path == w.path)
+                            || o.spec.cwd.starts_with(&w.path))
                 })
                 .map(|o| format!("t{} is in it too", o.id))
         });

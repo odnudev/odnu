@@ -7775,6 +7775,56 @@ fn an_agents_worktree_is_merged_as_one_commit_and_goes_with_its_terminal() {
 }
 
 #[test]
+fn a_worktree_goes_with_its_terminal_though_an_earlier_run_had_turns_there() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let start = || {
+        first_field(&s.ok(&[
+            "run",
+            "--bg",
+            "--name",
+            "agent",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--worktree",
+            "--",
+            "sh",
+            FAKE,
+        ]))
+    };
+    let wt = s.dir.join("app.worktrees/agent");
+    let first = start();
+    s.eventually("the agent's start", Duration::from_secs(10), || {
+        let t = s.get(&first);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    s.ok(&[
+        "send",
+        &first,
+        "add the parser",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    s.settled_turn(&first, 1);
+    s.ok(&["undo", &first, "1"]);
+    // Of that run only its turn is left, which `ls` lists with --all alone.
+    s.restart();
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["restored"], json!(true));
+    // The next one works in the same worktree, and has it to itself.
+    let again = start();
+    assert_eq!(
+        s.get(&again)["cwd"],
+        json!(std::fs::canonicalize(&wt).unwrap().display().to_string())
+    );
+    let rm = s.ok(&["rm", "--force", &again]);
+    assert!(rm.contains("removed"), "{rm}");
+    assert!(!wt.exists(), "{rm}");
+}
+
+#[test]
 fn a_crashed_server_leaves_each_screen_and_its_scrollback_for_the_next() {
     let s = Server::start("");
     // Most of it scrolled off a 24-row screen, then nothing more: a program that has
