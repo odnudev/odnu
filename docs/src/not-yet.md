@@ -7,8 +7,8 @@
   holder whose program ended waits for a server to hear it.
 - **Real agents:** tested with Claude Code 2.1.332, on a scratch repo and a real one,
   and with Codex 0.180.0 and Gemini CLI 0.73.0 against a stand-in model ([Tested with Claude Code](claude-code-trials.md)). What
-  a Codex turn ran hasn't been read with a real model, whose patches the stand-in
-  couldn't make.
+  a Codex turn ran has been read with a stand-in only, in the way its real models call
+  their tools.
 - **Platforms:** Linux and macOS. Every change is tested on both, macOS on GitHub's
   Apple silicon runners; the Intel Mac build is built but not run, and nobody has
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
@@ -29,11 +29,11 @@
   a turn and the pane have been tried on Linux only so far. In T3 Code it has been tried with
   0.1.18 in its web page (Dec 27, 2026), on Linux against the stand-in model and on WSL with
   a real one, not yet in its desktop and phone apps.
-- **Codex's plugin:** tried with Codex 0.180.0 on Linux against a stand-in model, in its own
-  window, with `codex exec` and in T3 Code's web page (Dec 27, 2026); not yet with a real
-  model, on a Mac, in the Codex app or in its editor extension. A question that Codex asks in
-  a window of its own doesn't show as something that needs you. Other agents have no such
-  plugin yet: they run in Odnu or through `odnu wrap`.
+- **Codex's plugin:** used with Codex 0.180.0 in its own window on WSL, and tried on Linux
+  against a stand-in model, with `codex exec` and in T3 Code's web page too (Dec 27, 2026); on
+  macOS only by the tests, and not yet in the Codex app or in its editor extension. A question
+  that Codex asks in a window of its own doesn't show as something that needs you. Other
+  agents have no such plugin yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

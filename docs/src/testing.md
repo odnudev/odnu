@@ -1,6 +1,6 @@
 # What is tested
 
-`cargo test` runs 309 unit tests and 161 end-to-end tests against a real server process.
+`cargo test` runs 324 unit tests and 166 end-to-end tests against a real server process.
 Three of them act as another user, which needs root; without it they pass at once.
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
@@ -80,10 +80,11 @@ publishes. What they check:
   - On the phone's page and in the TUI it is read, not typed to; notifications on the
     desktop come only when the config asks for them.
 - **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
-  CI runs these with the oldest Codex the plugin is known to work with and with a newer one.
-  Codex takes it from the marketplace file and has its hooks reviewed. A turn of `codex exec`
-  and one in Codex's own window are recorded and undone, the model never gets the message
-  that undoes one, and hears of it with the next.
+  CI runs these on Linux with the oldest Codex the plugin is known to work with and with a
+  newer one, and on a Mac with the newer. Codex takes it from the marketplace file and has its
+  hooks reviewed. A turn of `codex exec` and one in Codex's own window are recorded and
+  undone, the model never gets the message that undoes one, and hears of it with the next.
+  What a model calls from code, as Codex's newer ones do, is listed by what it called.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:
@@ -226,6 +227,8 @@ publishes. What they check:
   outright, the turn kept what it had written. In a terminal of Odnu's and under `odnu wrap`,
   each turn was recorded once. In T3 Code 0.1.18's web page the line at the end of a turn and
   the answers showed, and what T3 Code asks Codex on the side stayed out.
+  The same day, on WSL and with a real model, two turns each made a file, undoing the first
+  left the second's in place, and Codex, asked, said which was gone.
 - **Its Undo and its pane in real Claude Code**, against a stand-in model (Dec 26, 2026),
   with clicks and keys. With 2.1.337, the oldest it takes, and 2.1.358: an undo from a
   turn's own line and from the pane; one refused because a file had changed, and done

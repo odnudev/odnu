@@ -119,9 +119,10 @@ off: look for `hooks = false` under `[features]` in Codex's `config.toml`.
 - **Windows without WSL**: Odnu itself doesn't run there yet. The hooks do nothing there.
 - **Codex in the cloud, or on another machine**: install Odnu and the plugin where it runs.
 - It is tested with Codex 0.148.0 to 0.180.0 in a terminal and with `codex exec`, and in T3
-  Code 0.1.18, in its web page, each with a stand-in for the model. The Codex app and its
-  editor extension run the same hooks, but nobody has tried them with Odnu yet:
-  [tell us](https://github.com/odnudev/odnu/issues) how it goes.
+  Code 0.1.18, in its web page, each with a stand-in for the model, and has been used with
+  0.180.0 and a real model on WSL. The Codex app and its editor extension run the same hooks,
+  but nobody has tried them with Odnu yet: [tell us](https://github.com/odnudev/odnu/issues)
+  how it goes.
 
 ## Update it, or remove it
 

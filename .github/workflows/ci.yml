@@ -53,10 +53,7 @@ jobs:
       # Every test runs even after one fails, so one run shows all that macOS does differently.
       - name: Tests
         run: cargo test --release --locked --no-fail-fast --target aarch64-apple-darwin
-      # It says how the plugin does on a Mac, and stops nothing until it has passed here.
       - name: The Codex plugin, in the real Codex
-        if: ${{ !cancelled() }}
-        continue-on-error: true
         run: |
           npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund @openai/codex@0.180.0
           ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
