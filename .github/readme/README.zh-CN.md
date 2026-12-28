@@ -8,7 +8,7 @@
 <h3 align="center">面向 AI 编程智能体的执行基础设施。</h3>
 
 <p align="center">
-  一次集成，即可运行、观测、审查并恢复智能体的每一次执行。
+  只需一次集成，即可运行、观测、审查并恢复智能体的每一次执行。
 </p>
 
 <p align="center">
@@ -47,8 +47,8 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 **编程智能体可能做了十轮好工作，却有一轮做坏了。Odnu 让你保留那十轮，只撤销那一轮。**
 
 - **每一轮都有记录。** 智能体的每一轮一结束，Odnu 就会记录下来：它的提示、文件改动和执行的命令。通过 shell 做的修改也算在内，包括普通智能体检查点可能漏掉的子智能体改动。
-- **撤销一轮，而不是整个会话。** 每一轮都是独立的 diff。撤销只还原这一轮的文件，不影响其他工作。如果你之后编辑过其中任何一个文件，Odnu 什么都不会动。
-- **所有智能体共用一个审查队列。** Claude Code、Codex 和 Gemini CLI 集中在一处。每一轮都有它的提示、diff、命令和你的判定。审查所有智能体的工作，无需在它们各自的历史之间来回切换。
+- **撤销一轮，而不是整个会话。** 每一轮都是独立的 diff。撤销只还原这一轮的文件，不影响其他工作。如果此后你编辑过其中任何一个文件，Odnu 不会做任何更改。
+- **所有智能体共用一个审查队列。** Claude Code、Codex 和 Gemini CLI 集中在一处。每一轮都包含提示词、diff、命令和你的判定。审查所有智能体的工作，无需在它们各自的历史之间来回切换。
 - **你的智能体会一直运行。** 关闭终端、重启或升级 Odnu，或从崩溃中恢复，正在运行的智能体和它们的会话都会保留。
 - **知道哪个智能体需要你。** 支持的智能体会通过 OSC 7501 报告自己的状态，不支持的由 Odnu 推断。收到通知后，用 `odnu phone` 在手机上审查、保留或撤销，全程走你自己的私有网络。[用法](https://odnu.dev/docs/phone.html)。
 - **契合你现有的工作方式。** 继续用 tmux 或 Herdr。用 `odnu wrap -- claude` 就能在任意窗格里记录每一轮，而不改变它的画面（[用法](https://odnu.dev/docs/wrap.html)）。用 Claude Code 和 Codex 的插件，直接在智能体里按轮撤销（[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)）。需要隔离时，可以在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行。
