@@ -5,8 +5,8 @@ Three of them act as another user, which needs root; without it they pass at onc
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
 publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
-(`tests/windows.rs`) on the build the release ships, with the C runtime inside
-`odnu.exe`. What they check:
+(`tests/windows.rs`) on the build the release ships, and checks, as the release does,
+that the C runtime is inside `odnu.exe`. What they check:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before

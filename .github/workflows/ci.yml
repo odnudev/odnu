@@ -100,6 +100,18 @@ jobs:
         run: |
           cargo build --release --locked --target $env:TARGET
           ./tests/windows-install.ps1 "target/$env:TARGET/release/odnu.exe"
+      # What the release checks before it publishes odnu.exe, so a tag never meets it first:
+      # the C runtime is inside, and it runs from Git Bash.
+      - name: odnu.exe as the release checks it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          bin="target/$TARGET/release/odnu.exe"
+          if grep -qi 'vcruntime140' "$bin"; then
+            echo "::error::odnu.exe needs the Visual C++ Redistributable"
+            exit 1
+          fi
+          "$bin" --version
       # The Claude Code plugin in the real Claude Code, as on Linux: here its hooks run in
       # Git Bash, and its MCP server through mcp.cmd.
       - name: The Claude Code plugin
