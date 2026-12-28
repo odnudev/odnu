@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds odnu.dev into DIR (default _site): the page and its files, install.sh beside
-# them, the docs at /docs/, the blog at /blog/, a sitemap and robots.txt. Run from the
-# repository's root, with mdbook on PATH or MDBOOK set to it, and Python-Markdown
-# installed for the blog (pip install --require-hashes -r scripts/site/requirements.txt).
+# Builds odnu.dev into DIR (default _site): the page and its files, install.sh and
+# install.ps1 beside them, the docs at /docs/, the blog at /blog/, a sitemap and
+# robots.txt. Run from the repository's root, with mdbook on PATH or MDBOOK set to it,
+# and Python-Markdown installed for the blog (pip install --require-hashes -r
+# scripts/site/requirements.txt).
 set -eu
 out=${1:-_site}
 mdbook=${MDBOOK:-mdbook}
@@ -13,6 +14,7 @@ fi
 mkdir -p "$out"
 cp -R site/. "$out/"
 cp install.sh "$out/install.sh"
+cp install.ps1 "$out/install.ps1"
 # docs/theme/index.hbs is mdBook's own page with the name made a link home. Stop when
 # this mdBook ships a different page, so the copy is made again from the new one.
 own=$(mktemp -d)

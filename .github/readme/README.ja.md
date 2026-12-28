@@ -76,7 +76,13 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 curl -fsSL https://odnu.dev/install.sh | sh
 ```
 
-x86_64 の Linux（WSL を含む）と macOS に対応しています。スクリプトはダウンロードをリリースのチェックサムと照合し、`odnu` を `~/.local/bin` に置きます。[先に中身を読めます](../../install.sh)。または：
+x86_64 の Linux（WSL を含む）と macOS に対応しています。スクリプトはダウンロードをリリースのチェックサムと照合し、`odnu` を `~/.local/bin` に置きます。[先に中身を読めます](../../install.sh)。Windows では、PowerShell でこちらを実行すると同じことをし、`odnu` を `PATH` にも追加します。[先に中身を読めます](../../install.ps1)。[Windows で Odnu が今できること](https://odnu.dev/docs/install.html#on-windows)もご覧ください。
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
+または：
 
 ```sh
 brew install odnudev/tap/odnu     # Linux と macOS の Homebrew

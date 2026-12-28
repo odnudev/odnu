@@ -75,6 +75,11 @@ jobs:
   windows:
     name: test (x86_64-pc-windows-msvc)
     runs-on: windows-latest
+    env:
+      # As the release builds it: the C runtime inside odnu.exe, which then runs on a
+      # Windows without the Visual C++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+      TARGET: x86_64-pc-windows-msvc
     steps:
       # The files as they are in the repository, with Unix line endings, as on the others.
       - name: Line endings
@@ -82,12 +87,31 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup toolchain install stable --profile minimal --component clippy --target $env:TARGET --no-self-update
           rustup default stable
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets --target $env:TARGET -- -D warnings
       - name: Tests
-        run: cargo test --release --locked --no-fail-fast
+        run: cargo test --release --locked --no-fail-fast --target $env:TARGET
+      # The one-line install, as irm https://odnu.dev/install.ps1 | iex runs it, in Windows
+      # PowerShell and in PowerShell 7, from a copy of a release served here.
+      - name: install.ps1
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --release --locked --target $env:TARGET
+          ./tests/windows-install.ps1 "target/$env:TARGET/release/odnu.exe"
+      - name: PSScriptAnalyzer
+        if: ${{ !cancelled() }}
+        run: |
+          $settings = @{
+            ExcludeRules = @('PSAvoidUsingWriteHost')
+            Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1', '7.0') } }
+          }
+          $found = foreach ($file in 'install.ps1', 'tests/windows-install.ps1') {
+            Invoke-ScriptAnalyzer -Path $file -Settings $settings
+          }
+          $found | Format-Table -AutoSize ScriptName, RuleName, Line, Message | Out-String -Width 200
+          if ($found) { exit 1 }
 
   # How the page for a phone draws a terminal, and shows what it is told while it isn't
   # open: its scripts run in a browser, and here in the Node the runner has.

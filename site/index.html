@@ -451,7 +451,7 @@ pre .bad { color: var(--red); }
     </div>
     <a class="button" href="https://github.com/odnudev/odnu"><svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a>
   </div>
-  <p class="alt">For Linux on x86_64, WSL included, and macOS. Or use Homebrew, <code>brew install odnudev/tap/odnu</code>, or Rust, <code>cargo install odnu --locked</code>.</p>
+  <p class="alt">For Linux on x86_64, WSL included, and macOS; for Windows, the <a href="#install">PowerShell line</a> below. Or use Homebrew, <code>brew install odnudev/tap/odnu</code>, or Rust, <code>cargo install odnu --locked</code>.</p>
 </section>
 
 <section class="demo wrap" aria-labelledby="demo-title">
@@ -661,15 +661,16 @@ backup of the files as they were: git restore --source=bb5c9f70f1… -- &lt;path
     <div>
       <h2>Install</h2>
       <div class="prose">
-        <p>For Linux on x86_64, WSL included, and macOS on Apple silicon or Intel. On Windows, use WSL. Anywhere else Rust builds, cargo does.</p>
+        <p>For Linux on x86_64, WSL included, and macOS on Apple silicon or Intel. On Windows itself, Odnu records the agents you run in windows of their own: <a href="/docs/install.html#on-windows">what it does there so far</a>. Anywhere else Rust builds, cargo does.</p>
         <p>Then run <code>odnu</code>. It starts the server when it needs one, and <kbd>Ctrl-b</kbd> <kbd>c</kbd> opens a new shell. The <a href="/docs/quick-start.html">quick start</a> has the rest of the keys.</p>
       </div>
     </div>
     <div class="cmds">
       <div class="cmd"><span class="via">script</span><code id="i-sh">curl -fsSL https://odnu.dev/install.sh | sh</code><button type="button" class="copy" data-copy="i-sh" aria-label="Copy the install script command">Copy</button></div>
+      <div class="cmd"><span class="via">Windows</span><code id="i-ps">irm https://odnu.dev/install.ps1 | iex</code><button type="button" class="copy" data-copy="i-ps" aria-label="Copy the Windows install command">Copy</button></div>
       <div class="cmd"><span class="via">Homebrew</span><code id="i-brew">brew install odnudev/tap/odnu</code><button type="button" class="copy" data-copy="i-brew" aria-label="Copy the Homebrew command">Copy</button></div>
       <div class="cmd"><span class="via">Rust</span><code id="i-cargo">cargo install odnu --locked</code><button type="button" class="copy" data-copy="i-cargo" aria-label="Copy the cargo command">Copy</button></div>
-      <p class="note">The script checks the download against the release's SHA256SUMS and puts <code>odnu</code> in <code>~/.local/bin</code>. <a href="https://github.com/odnudev/odnu/blob/main/install.sh">Read it first</a>, or take a binary from the <a href="https://github.com/odnudev/odnu/releases/latest">latest release</a>.</p>
+      <p class="note">The scripts check the download against the release's SHA256SUMS and put <code>odnu</code> in <code>~/.local/bin</code>, on Windows in <code>%USERPROFILE%\.local\bin</code> and on your PATH. Read them first, <a href="https://github.com/odnudev/odnu/blob/main/install.sh">install.sh</a> and <a href="https://github.com/odnudev/odnu/blob/main/install.ps1">install.ps1</a>, or take a binary from the <a href="https://github.com/odnudev/odnu/releases/latest">latest release</a>.</p>
     </div>
   </div>
 </section>

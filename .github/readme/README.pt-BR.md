@@ -76,7 +76,13 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 curl -fsSL https://odnu.dev/install.sh | sh
 ```
 
-Para Linux em x86_64, incluindo WSL, e macOS. O script confere o download com os checksums da versão e coloca o `odnu` em `~/.local/bin`: [leia antes](../../install.sh). Ou:
+Para Linux em x86_64, incluindo WSL, e macOS. O script confere o download com os checksums da versão e coloca o `odnu` em `~/.local/bin`: [leia antes](../../install.sh). No Windows, no PowerShell, este faz o mesmo e ainda coloca o `odnu` no seu `PATH`: [leia antes](../../install.ps1), e veja [o que o Odnu faz no Windows por enquanto](https://odnu.dev/docs/install.html#on-windows).
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
+Ou:
 
 ```sh
 brew install odnudev/tap/odnu     # Homebrew no Linux e no macOS

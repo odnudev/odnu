@@ -5,10 +5,11 @@ A release is cut from `main` by pushing a tag. The Release workflow
 `Cargo.toml`, runs fmt, clippy and every test on the static musl build, and publishes
 that very binary as `odnu-linux-x86_64`. On a Mac runner (Apple silicon) it runs
 clippy and every test again and publishes `odnu-macos-arm64`, the binary the tests
-ran, and `odnu-macos-x86_64`, built there but not run. The checksums of all three go
-in `SHA256SUMS`. Publishing to crates.io and to the Homebrew tap stays manual: a
-crates.io version is permanent, and a person checks the release before it reaches
-anyone's machine.
+ran, and `odnu-macos-x86_64`, built there but not run. On a Windows runner it runs
+clippy and Windows's tests and publishes `odnu-windows-x86_64.exe`, the binary they
+ran, with the C runtime built in. The checksums of all four go in `SHA256SUMS`.
+Publishing to crates.io and to the Homebrew tap stays manual: a crates.io version is
+permanent, and a person checks the release before it reaches anyone's machine.
 
 ## Once, before the first public release
 
@@ -51,7 +52,7 @@ anyone's machine.
    ```bash
    gh release download v0.14.0 -R odnudev/odnu -D /tmp/odnu-v0.14.0
    cd /tmp/odnu-v0.14.0 && sha256sum -c SHA256SUMS
-   for f in odnu-linux-x86_64 odnu-macos-arm64 odnu-macos-x86_64; do
+   for f in odnu-linux-x86_64 odnu-macos-arm64 odnu-macos-x86_64 odnu-windows-x86_64.exe; do
      gh release verify-asset v0.14.0 "$f" -R odnudev/odnu
    done
    chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version
@@ -66,6 +67,14 @@ anyone's machine.
 
    ```bash
    curl -fsSL https://odnu.dev/install.sh | ODNU_INSTALL_DIR=/tmp/odnu-v0.14.0/bin sh
+   ```
+
+   And on Windows, in PowerShell, `odnu 0.14.0 is in` the folder named, with your
+   `PATH` left as it is:
+
+   ```powershell
+   $env:ODNU_INSTALL_DIR = "$env:TEMP\odnu-v0.14.0"; $env:ODNU_NO_MODIFY_PATH = '1'
+   irm https://odnu.dev/install.ps1 | iex
    ```
 
 5. `cargo publish` from that commit, so `cargo install odnu` gets it too.

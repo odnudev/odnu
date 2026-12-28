@@ -76,7 +76,13 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 curl -fsSL https://odnu.dev/install.sh | sh
 ```
 
-支持 x86_64 的 Linux（包括 WSL）和 macOS。脚本会用发布版的校验和核对下载内容，并把 `odnu` 放到 `~/.local/bin`：[可以先读一遍脚本](../../install.sh)。或者：
+支持 x86_64 的 Linux（包括 WSL）和 macOS。脚本会用发布版的校验和核对下载内容，并把 `odnu` 放到 `~/.local/bin`：[可以先读一遍脚本](../../install.sh)。在 Windows 上，在 PowerShell 中运行这一行效果相同，还会把 `odnu` 加入你的 `PATH`：[可以先读一遍脚本](../../install.ps1)，另见 [Odnu 目前在 Windows 上能做什么](https://odnu.dev/docs/install.html#on-windows)。
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
+或者：
 
 ```sh
 brew install odnudev/tap/odnu     # Linux 和 macOS 上的 Homebrew

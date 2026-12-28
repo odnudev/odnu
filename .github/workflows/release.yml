@@ -46,7 +46,7 @@ jobs:
         run: |
           cargo build --release --locked --target "$TARGET"
           bin="target/$TARGET/release/odnu"
-          file "$bin" | grep -q static
+          file "$bin" | grep static >/dev/null
           "$bin" --version
           mkdir dist
           cp "$bin" dist/odnu-linux-x86_64
@@ -80,8 +80,8 @@ jobs:
           mkdir dist
           cp target/aarch64-apple-darwin/release/odnu dist/odnu-macos-arm64
           cp target/x86_64-apple-darwin/release/odnu dist/odnu-macos-x86_64
-          file dist/odnu-macos-arm64 | grep -q arm64
-          file dist/odnu-macos-x86_64 | grep -q x86_64
+          file dist/odnu-macos-arm64 | grep arm64 >/dev/null
+          file dist/odnu-macos-x86_64 | grep x86_64 >/dev/null
           dist/odnu-macos-arm64 --version
           (cd dist && shasum -a 256 odnu-macos-*)
       - uses: actions/upload-artifact@v4
@@ -90,9 +90,51 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Windows itself, without WSL. The C runtime is built in, so odnu.exe runs on a Windows
+  # without the Visual C++ Redistributable, and Windows 11 runs it on an Arm PC too.
+  windows:
+    name: check, test and build odnu-windows-x86_64.exe
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      # The files as they are in the repository, with Unix line endings, as on the others.
+      - name: Line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target $env:TARGET --no-self-update
+          rustup default stable
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets --target $env:TARGET -- -D warnings
+      # tests/windows.rs runs the release binary itself, so the file staged below is the
+      # one they passed with.
+      - name: Tests
+        run: cargo test --release --locked --target $env:TARGET
+      - name: Stage the binary
+        shell: bash
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          bin="target/$TARGET/release/odnu.exe"
+          if grep -qi 'vcruntime140' "$bin"; then
+            echo "::error::odnu.exe needs the Visual C++ Redistributable"
+            exit 1
+          fi
+          "$bin" --version
+          mkdir dist
+          cp "$bin" dist/odnu-windows-x86_64.exe
+          (cd dist && sha256sum odnu-windows-x86_64.exe)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/
+          if-no-files-found: error
+
   release:
     name: publish the release
-    needs: [build, macos]
+    needs: [build, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

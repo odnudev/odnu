@@ -38,6 +38,9 @@ check and undo its turns or to run other agents, has a skill for that:
 - On Windows, `cargo test --release` runs the unit tests and `tests/windows.rs`, which need
   `git`. Odnu's own terminals, `odnu ui` and the phone's page are Unix only for now: what
   they use is behind `#[cfg(unix)]`, with a Windows stand-in that says so.
+  `pwsh tests/windows-install.ps1 PATH\TO\odnu.exe` tries `install.ps1` in Windows
+  PowerShell and PowerShell 7; it puts a folder of its own on the user's `PATH` while
+  it runs.
 - `node --test tests/phone/*.test.mjs` tests how the phone's page draws a terminal, and
   what it shows of a message while it isn't open. `python3 tests/phone/browsers.py` uses
   the page as a thumb does, in Chromium and in WebKit, Safari's engine; the file says what
@@ -83,7 +86,9 @@ MDBOOK=/tmp/mdbook/mdbook sh scripts/site/build.sh /tmp/site
 python3 scripts/site/check-links.py /tmp/site
 ```
 
-For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
+For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`. For
+PowerShell, PSScriptAnalyzer, with the settings the Windows job in
+`.github/workflows/ci.yml` gives it.
 
 ## Rules that came from real failures
 
@@ -172,9 +177,10 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `docker/` | Linux image with Odnu and Claude Code, for the trial (works from Windows and macOS) |
 | `tests/osc7501/` | termstate's conformance cases for OSC 7501 (MIT), which `src/status.rs` runs |
 | `examples/` | Stand-in agents (one keeps a session log like Claude Code's, one a log like Codex's or Gemini CLI's, one reports nothing, one reviews the others), a stand-in review command, an example service, and in `api/` a small client for the protocol with programs built on it |
-| `.github/workflows/` | CI on every change, on Linux and macOS, and the release: tests, then the static Linux binary and the macOS ones on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
+| `.github/workflows/` | CI on every change, on Linux, macOS and Windows, and the release: tests, then the static Linux binary, the macOS ones and the Windows one on GitHub. Each night, the friction trial, and `Cargo.lock` against RustSec advisories. odnu.dev, its docs and its blog, published from `site/`, `docs/` and `blog/` |
 | `install.sh` | The one-line install: the latest release's binary for this machine, checked against the release's `SHA256SUMS`, into `~/.local/bin` |
-| `site/` | odnu.dev's home page, its icons and the logo, `.well-known/security.txt`, and in `replays/` pages made by `odnu replay` that the blog links to, served by GitHub Pages with `install.sh` and the docs beside it |
+| `install.ps1` | The one-line install on Windows, in PowerShell: the latest release's `odnu.exe`, checked the same way, into `%USERPROFILE%\.local\bin`, and that folder on the user's `PATH` |
+| `site/` | odnu.dev's home page, its icons and the logo, `.well-known/security.txt`, and in `replays/` pages made by `odnu replay` that the blog links to, served by GitHub Pages with `install.sh`, `install.ps1` and the docs beside them |
 | `blog/` | The blog at odnu.dev/blog: a Markdown file for each post, its pictures and video, and how to write one |
 | `docs/` | The docs at odnu.dev/docs, written in `docs/src` and built with mdBook; the protocol (`PROTOCOL.md`); the trials' reports, and in `trials/termaxa-wildcard/` a proof run as it ran, with `setup.sh` to run it again |
 | `scripts/site/` | Builds odnu.dev (the page, the docs, the blog and its feed, a sitemap) and checks every link inside it, and that `security.txt` hasn't run out |
@@ -186,6 +192,7 @@ For Python, `ruff check` and `ruff format --check`. For workflows, `actionlint`.
 | `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
 | `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, and agents in windows of their own through their hooks |
+| `tests/windows-install.ps1` | `install.ps1` in Windows PowerShell 5.1 and PowerShell 7, from a copy of a release served on the machine |
 
 ## Security
 

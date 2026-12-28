@@ -5,7 +5,8 @@ Three of them act as another user, which needs root; without it they pass at onc
 CI runs them on every change, both on the glibc build and on the static musl build that
 releases ship, and the release workflow runs them again on the very binary it
 publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
-(`tests/windows.rs`). What they check:
+(`tests/windows.rs`) on the build the release ships, with the C runtime inside
+`odnu.exe`. What they check:
 
 - **OSC 7501 conformance:** the parsing rules, limits, id grammar, lifetime rules and
   the feature probe from the rev 0.4 spec. The probe reply is checked to arrive before
@@ -657,7 +658,16 @@ publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
 - **The one-line install:** CI runs `install.sh` on Linux and on macOS, once for a
   pinned release and once for the latest, read from standard input as `curl … | sh`
   reads it, and checks that the `odnu` it installs runs; `shellcheck` checks the
-  script too.
+  script too. On Windows, `tests/windows-install.ps1` runs `install.ps1` as
+  `irm … | iex` runs it, in Windows PowerShell 5.1 and in PowerShell 7, from a copy of
+  a release served on the runner: the `odnu.exe` just built, its `SHA256SUMS`, and
+  `install.ps1` sent as bytes, as GitHub Pages sends it. The `odnu.exe` it installs
+  runs, and its folder comes first on the user's `PATH`, once however often it
+  installs, or not at all when asked. It installs over the `odnu.exe` a running server
+  was started from, the server runs on, and the next install clears the old one away
+  once the server has stopped. A download that doesn't match `SHA256SUMS` installs
+  nothing. PSScriptAnalyzer checks both scripts, against Windows PowerShell 5.1's
+  syntax too.
 
 Measured on a 2-vCPU Linux VM, release build: 30 MB of output passed through the
 PTY, the parser and the fan-out in about 1 s. `ls` stayed at 3–8 ms during the

@@ -122,6 +122,13 @@ curl -fsSL https://odnu.dev/install.sh | sh
 
 For Linux on x86_64, WSL included, and macOS. The script checks the download against
 the release's checksums and puts `odnu` in `~/.local/bin`: [read it first](install.sh).
+On Windows, in PowerShell, this one does the same and puts `odnu` on your `PATH` too:
+[read it first](install.ps1), and [what Odnu does on Windows so far](https://odnu.dev/docs/install.html#on-windows).
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
 Or:
 
 ```sh

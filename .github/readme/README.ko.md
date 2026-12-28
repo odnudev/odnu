@@ -76,7 +76,13 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 curl -fsSL https://odnu.dev/install.sh | sh
 ```
 
-x86_64 Linux(WSL 포함)와 macOS를 지원합니다. 스크립트는 다운로드한 파일을 릴리스 체크섬과 대조하고 `odnu`를 `~/.local/bin`에 넣습니다. [먼저 읽어 보세요](../../install.sh). 또는:
+x86_64 Linux(WSL 포함)와 macOS를 지원합니다. 스크립트는 다운로드한 파일을 릴리스 체크섬과 대조하고 `odnu`를 `~/.local/bin`에 넣습니다. [먼저 읽어 보세요](../../install.sh). Windows에서는 PowerShell에서 이 명령이 같은 일을 하고 `odnu`를 `PATH`에도 추가합니다. [먼저 읽어 보세요](../../install.ps1). [Windows에서 지금 Odnu가 하는 일](https://odnu.dev/docs/install.html#on-windows)도 참고하세요.
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
+또는:
 
 ```sh
 brew install odnudev/tap/odnu     # Linux와 macOS의 Homebrew

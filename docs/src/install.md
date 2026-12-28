@@ -1,6 +1,7 @@
 # Install
 
-Odnu runs on Linux, WSL included, and on macOS.
+Odnu runs on Linux, WSL included, and on macOS. On Windows itself it runs too, for
+agents in windows of their own: [On Windows](#on-windows), below.
 
 ```sh
 curl -fsSL https://odnu.dev/install.sh | sh   # Linux on x86_64, and macOS
@@ -22,6 +23,38 @@ checksum in `SHA256SUMS` and is attested by GitHub (`gh release verify-asset`). 
 won't open a file a browser downloaded until it's let out of quarantine
 (`xattr -d com.apple.quarantine odnu-macos-arm64`); Homebrew and cargo need no such
 step. From a clone, `cargo install --path . --locked`. It's one binary, `odnu`.
+
+## On Windows
+
+In PowerShell:
+
+```powershell
+irm https://odnu.dev/install.ps1 | iex
+```
+
+The script downloads the latest release's `odnu-windows-x86_64.exe`, checks it against
+the release's `SHA256SUMS`, runs it once to see that it works, and only then puts it in
+`%USERPROFILE%\.local\bin` as `odnu.exe`. It puts that folder on your `PATH`, for the
+window it ran in and the ones you open next, and says when another `odnu` comes first
+there. Nothing needs an administrator. A server running the old `odnu.exe` runs on:
+Windows won't write over a program while it runs, so the old one is moved aside, and
+cleared away at the next install. `$env:ODNU_VERSION = 'v0.31.0'` installs another
+release, `$env:ODNU_INSTALL_DIR` another folder, and `$env:ODNU_NO_MODIFY_PATH = '1'`
+leaves your `PATH` as it is. It runs in Windows PowerShell 5.1, which comes with
+Windows, and in PowerShell 7.
+[Read it first](https://github.com/odnudev/odnu/blob/main/install.ps1).
+
+The build is for x86_64 PCs; Windows 11 runs it on an Arm PC too. It needs no Visual
+C++ Redistributable. `cargo install odnu --locked` builds it as well. Windows asks
+before it runs a file a browser downloaded from a publisher it doesn't know: choose
+**More info**, then **Run anyway**, or run `Unblock-File odnu-windows-x86_64.exe`
+first. The script and cargo need no such step.
+
+What Odnu does on Windows so far: it records the turns of the agents you run in windows
+of their own, as their hooks tell it, and `odnu turns`, `odnu diff`, `odnu undo` and
+`odnu redo` work on them. Its own terminals, `odnu ui` and the phone's page need Linux,
+WSL or macOS for now, and the Claude Code and Codex plugins, which set up those hooks
+for you, aren't set up for Windows yet. [Not yet](not-yet.md) has the rest.
 
 If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
 printed.
