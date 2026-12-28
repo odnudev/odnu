@@ -152,7 +152,9 @@ class Model(BaseHTTPRequestHandler):
 
 class Plugin(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="cc-"))
+        # By its whole name: on Windows the folder for temporary files may be given by its
+        # short one (RUNNER~1), and Claude Code takes a file there for one outside its folder.
+        self.dir = Path(tempfile.mkdtemp(prefix="cc-")).resolve()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         self.model.results = []
@@ -204,7 +206,7 @@ class Plugin(unittest.TestCase):
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                AGENTS,
+                f"Write,{AGENTS}",
             ],
             cwd=self.app,
             env=self.env,
@@ -216,7 +218,9 @@ class Plugin(unittest.TestCase):
         said = f"{ran.stdout}\n{ran.stderr}\nWhat came back: {self.model.results}"
         self.assertEqual(ran.returncode, 0, said)
         self.assertIn("Done.", ran.stdout, said)
-        self.assertEqual((self.app / "notes.txt").read_text(), "hello\n")
+        notes = self.app / "notes.txt"
+        self.assertTrue(notes.exists(), said)
+        self.assertEqual(notes.read_text(), "hello\n")
         # Odnu's MCP server answered, and knew this Claude Code, which the hooks told it of.
         self.assertEqual(len(self.model.results), 2, said)
         self.assertIn("claude", self.model.results[1], said)
