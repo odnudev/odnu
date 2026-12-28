@@ -34,7 +34,9 @@ permanent, and a person checks the release before it reaches anyone's machine.
      both committed;
    - the same `version` in `plugin/.claude-plugin/plugin.json`, or nobody who has the
      Claude Code plugin gets what changed in it (a test refuses one that is behind). The Codex
-     plugin has a version of its own, which stays unless its files change;
+     plugin has a version of its own, in `codex-plugin/.codex-plugin/plugin.json`, and a new
+     one whenever its files change: Codex takes the plugin from `main` as it starts, not
+     from a release, and keeps each version in a folder of its own;
    - the line counts in `docs/src/design.md` recounted (below), and the test counts
      in `docs/src/testing.md` set to the totals `cargo test` prints.
 
@@ -100,14 +102,14 @@ bad release is followed by the next patch version.
 ## The line counts
 
 The "Small core" row of `docs/src/design.md` counts production code (every line of
-`src/` before a file's `#[cfg(test)]` line) and tests (from that line on, plus
-`tests/`). The numbers are recounted in each release-prep commit, so the docs say what
-the latest release holds:
+`src/` before a file's `#[cfg(test)]` line, or `#[cfg(all(test, unix))]` where its tests
+are for one system) and tests (from that line on, plus `tests/`). The numbers are
+recounted in each release-prep commit, so the docs say what the latest release holds:
 
 ```bash
 prod=0; tests=0
 for f in $(find src -name '*.rs'); do
-  n=$(wc -l < "$f"); i=$(grep -n -x '#\[cfg(test)\]' "$f" | head -n 1 | cut -d: -f1)
+  n=$(wc -l < "$f"); i=$(grep -n -x -E '#\[cfg\((test|all\(test, [a-z]+\))\)\]' "$f" | head -n 1 | cut -d: -f1)
   if [ -n "$i" ]; then prod=$((prod + i - 1)); tests=$((tests + n - i + 1)); else prod=$((prod + n)); fi
 done
 tests=$((tests + $(cat tests/*.rs | wc -l)))

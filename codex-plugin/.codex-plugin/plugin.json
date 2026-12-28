@@ -1,6 +1,6 @@
 {
   "name": "odnu",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Odnu is execution infrastructure for AI coding agents. In Codex, it records every turn as a diff, edits made through shell commands included, to review, undo or redo, wherever Codex runs.",
   "author": {
     "name": "Odnu",
