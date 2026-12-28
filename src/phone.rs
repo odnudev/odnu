@@ -34,7 +34,7 @@ use http::{Reader, Refused, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1270,9 +1270,14 @@ fn machine() -> String {
     }
 }
 
+/// `N` bytes from the operating system's random numbers, on every system: Windows has
+/// no `/dev/urandom`.
 fn random<const N: usize>() -> std::io::Result<[u8; N]> {
+    use ring::rand::SecureRandom;
     let mut bytes = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| std::io::Error::other("the operating system gave none"))?;
     Ok(bytes)
 }
 
