@@ -6,14 +6,66 @@ export const INSTALL = "https://odnu.dev/docs/install.html";
 /** No terminal by that id, or no turn by that number. */
 const NOT_FOUND = 1;
 
+const MISSING = `This needs the odnu program, which isn't on this computer. Install it: ${INSTALL}`;
+
 /** Runs `odnu` with these arguments and this input. What goes wrong here is told as a
     sentence to show. */
 export async function run($, args, stdin) {
+  if (await windows($)) return runOnWindows($, args, stdin);
   const r = await $.process.run(["sh", `${$.plugin.root}/scripts/odnu.sh`, ...args], { stdin });
-  if (r.exitCode === 127) {
-    throw new Error(`This needs the odnu program, which isn't on this computer. Install it: ${INSTALL}`);
-  }
+  if (r.exitCode === 127) throw new Error(MISSING);
   return r;
+}
+
+/** Whether Claude Code runs on Windows itself, where there's no `sh` it can start. Windows
+    names itself in OS, for every program; WSL is Linux, and doesn't. */
+let onWindows = null;
+
+async function windows($) {
+  onWindows ??= (await $.env.get("OS")) === "Windows_NT";
+  return onWindows;
+}
+
+/** The odnu.exe that answered last, on Windows. */
+let exe = null;
+
+/** On Windows the module runs odnu.exe itself: the one it ran last, or else the first that
+    starts of those `places` finds. */
+async function runOnWindows($, args, stdin) {
+  if (exe) {
+    try {
+      return await $.process.run([exe, ...args], { stdin });
+    } catch {
+      exe = null; // gone since: look again
+    }
+  }
+  for (const odnu of await places($)) {
+    try {
+      const r = await $.process.run([odnu, ...args], { stdin });
+      exe = odnu;
+      return r;
+    } catch {
+      // Not there, or it doesn't start: the next one.
+    }
+  }
+  throw new Error(MISSING);
+}
+
+/** Where odnu.exe may be on Windows, in order: on PATH, then where install.ps1 and cargo put
+    it. Never in the folder Claude Code works in, where Windows would look first for a bare
+    name: where.exe looks on PATH alone. */
+async function places($) {
+  const system = (await $.env.get("SystemRoot")) || "C:\\Windows";
+  const home = await $.env.get("USERPROFILE");
+  const found = [];
+  try {
+    const where = await $.process.run([`${system}\\System32\\where.exe`, "$PATH:odnu.exe"]);
+    if (where.exitCode === 0) found.push(...where.stdout.split(/\r?\n/).filter((line) => line.trim() !== ""));
+  } catch {
+    // No where.exe: the places install.ps1 and cargo use.
+  }
+  if (home) found.push(`${home}\\.local\\bin\\odnu.exe`, `${home}\\.cargo\\bin\\odnu.exe`);
+  return found;
 }
 
 /** Text as it can be shown. What nobody can see is left out, or where words can hide in it,

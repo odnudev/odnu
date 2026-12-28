@@ -100,6 +100,17 @@ jobs:
         run: |
           cargo build --release --locked --target $env:TARGET
           ./tests/windows-install.ps1 "target/$env:TARGET/release/odnu.exe"
+      # The Claude Code plugin in the real Claude Code, as on Linux: here its hooks run in
+      # Git Bash, and its MCP server through mcp.cmd.
+      - name: The Claude Code plugin
+        if: ${{ !cancelled() }}
+        env:
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP\claude" --no-audit --no-fund "@anthropic-ai/claude-code@2.1.358"
+          $env:CLAUDE = "$env:RUNNER_TEMP\claude\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+          $env:ODNU = "$PWD\target\$env:TARGET\release\odnu.exe"
+          python tests/claude-code/plugin.py
       - name: PSScriptAnalyzer
         if: ${{ !cancelled() }}
         run: |
@@ -154,6 +165,14 @@ jobs:
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Odnu
+        run: cargo build --release --locked
+      # Its module in Claude Code's test kit, and the plugin in the real Claude Code with a
+      # stand-in for the model: its hooks record a turn, and its MCP server answers.
       - name: Tests
         run: |
           oldest=$(jq -r '.engines["claude-code"] | ltrimstr(">=")' plugin/.claude-plugin/plugin.json)
@@ -163,6 +182,7 @@ jobs:
             "$claude" plugin validate --strict .
             "$claude" plugin validate --strict plugin
             "$claude" plugin test plugin
+            CLAUDE="$claude" python3 tests/claude-code/plugin.py
           done
 
   # The Codex plugin in the real Codex, with a stand-in for the model: no sign-in. With the
@@ -216,7 +236,7 @@ jobs:
       - name: shellcheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
-          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh codex-plugin/scripts/*.sh
+          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh
       - name: A release named
         run: |
           ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh

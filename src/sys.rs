@@ -52,18 +52,39 @@ pub fn own_group(cmd: &mut std::process::Command) -> &mut std::process::Command 
     cmd.process_group(0)
 }
 
-/// Start a program apart from this one: in a session of its own, so that a terminal
-/// that closes doesn't take it along.
+/// Start a program apart from this one, with this environment, writing to the end of
+/// `log`: in a session of its own, so that a terminal that closes doesn't take it along.
+/// It is reaped if it ends while this one runs.
 #[cfg(unix)]
-pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+pub fn start_apart(
+    program: &Path,
+    args: &[&str],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    log: &Path,
+) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
-    cmd.spawn()
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// The process that started this one.
@@ -185,7 +206,7 @@ pub fn hostname() -> Option<String> {
 #[cfg(windows)]
 pub use windows::{
     Resizes, Stops, all_pids, argv, born_ms, hostname, kill_group, own_group, parent, parent_id,
-    private, private_dir, runnable, same_user, set_mode, spawn_detached, try_lock,
+    private, private_dir, runnable, same_user, set_mode, start_apart, try_lock,
 };
 
 #[cfg(windows)]
@@ -401,36 +422,187 @@ mod windows {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
     }
 
-    /// Start a program apart from this one: with a console of its own that nobody sees,
-    /// which its programs share, out of the job that may end this one's programs with it
-    /// where that job allows.
+    /// Start a program apart from this one, with this environment, writing to the end of
+    /// `log`: with a console of its own that nobody sees, which its programs share, out
+    /// of the job that may end this one's programs with it where that job allows, and in
+    /// the log's folder, so that it holds no project folder open, which Windows wouldn't
+    /// then let anyone delete.
     ///
-    /// A program started on Windows gets every handle of this one's that may be handed
-    /// on, its own standard input and output included, whatever it was given in their
-    /// place. One that outlives this one would hold them open: what started this one, as
-    /// Claude Code starts a hook, would wait for this one's output to end as long as it
-    /// runs. So they are handed on no more, from now on.
-    pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    /// It gets no handle of this one's but the three it is given. A program started on
+    /// Windows the usual way gets every handle that may be handed on, and this one may
+    /// hold others than its own standard input and output: `cmd`, which runs a plugin's
+    /// script, hands on what a redirection replaced too. One that outlives this one would
+    /// hold them open, and what started this one, as Claude Code or Codex starts a hook,
+    /// would wait for its output to end as long as it runs.
+    pub fn start_apart(
+        program: &Path,
+        args: &[&str],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+        log: &Path,
+    ) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-        use windows_sys::Win32::System::Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        use windows_sys::Win32::System::Threading::{
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
         };
-        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            let h = unsafe { GetStdHandle(which) };
-            if !h.is_null() && h != INVALID_HANDLE_VALUE {
-                unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+        let failed = std::io::Error::last_os_error;
+        let open_log = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+        };
+        let (input, output, error) = (std::fs::File::open("NUL")?, open_log()?, open_log()?);
+        let handed = [
+            input.as_raw_handle() as HANDLE,
+            output.as_raw_handle() as HANDLE,
+            error.as_raw_handle() as HANDLE,
+        ];
+        for h in handed {
+            if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+                return Err(failed());
             }
         }
-        let apart = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
-        match cmd
-            .creation_flags(apart | CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-        {
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                cmd.creation_flags(apart).spawn()
-            }
-            spawned => spawned,
+        // The one attribute: which handles it gets.
+        let mut size = 0usize;
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        let mut room = vec![0u64; size.div_ceil(8)];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = room.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(failed());
         }
+        struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
+        impl Drop for List {
+            fn drop(&mut self) {
+                unsafe { DeleteProcThreadAttributeList(self.0) };
+            }
+        }
+        let _list = List(list);
+        let given = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handed.as_ptr().cast(),
+                std::mem::size_of_val(&handed),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if given == 0 {
+            return Err(failed());
+        }
+        let mut start = STARTUPINFOEXW::default();
+        start.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        start.StartupInfo.hStdInput = handed[0];
+        start.StartupInfo.hStdOutput = handed[1];
+        start.StartupInfo.hStdError = handed[2];
+        start.lpAttributeList = list;
+        let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
+        let program_w = wide(program.as_os_str());
+        let mut line = quoted_line(program.as_os_str(), args);
+        let block = environment_block(env);
+        let folder = log.parent().unwrap_or(log);
+        let folder_w = wide(folder.as_os_str());
+        let apart = CREATE_NEW_PROCESS_GROUP
+            | CREATE_NO_WINDOW
+            | EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT;
+        let mut started = PROCESS_INFORMATION::default();
+        for flags in [apart | CREATE_BREAKAWAY_FROM_JOB, apart] {
+            let ok = unsafe {
+                CreateProcessW(
+                    program_w.as_ptr(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    flags,
+                    block.as_ptr().cast(),
+                    folder_w.as_ptr(),
+                    &start.StartupInfo,
+                    &mut started,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    CloseHandle(started.hThread);
+                    CloseHandle(started.hProcess);
+                }
+                return Ok(());
+            }
+            // A job that may not be left: started in it, then.
+            let e = failed();
+            if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+                return Err(e);
+            }
+        }
+        Err(failed())
+    }
+
+    /// The command line that hands a program these arguments, quoted as programs read them
+    /// back (as `CommandLineToArgvW` and Rust do).
+    pub(super) fn quoted_line(program: &std::ffi::OsStr, args: &[&str]) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        let (quote, slash, space, tab) = (b'"' as u16, b'\\' as u16, b' ' as u16, b'\t' as u16);
+        let mut line = Vec::new();
+        let words = std::iter::once(program.encode_wide().collect::<Vec<u16>>())
+            .chain(args.iter().map(|a| a.encode_utf16().collect()));
+        for (n, word) in words.enumerate() {
+            if n > 0 {
+                line.push(space);
+            }
+            if !word.is_empty() && !word.iter().any(|&c| c == space || c == tab || c == quote) {
+                line.extend(word);
+                continue;
+            }
+            line.push(quote);
+            let mut slashes = 0;
+            for c in word {
+                if c == slash {
+                    slashes += 1;
+                    continue;
+                }
+                let more = if c == quote { slashes * 2 + 1 } else { slashes };
+                line.extend(std::iter::repeat_n(slash, more));
+                line.push(c);
+                slashes = 0;
+            }
+            line.extend(std::iter::repeat_n(slash, slashes * 2));
+            line.push(quote);
+        }
+        line.push(0);
+        line
+    }
+
+    /// An environment for CreateProcessW: `NAME=value` each, by name, in which Windows
+    /// doesn't tell upper case from lower, the later of two the same.
+    pub(super) fn environment_block(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut vars: std::collections::BTreeMap<
+            String,
+            (&std::ffi::OsString, &std::ffi::OsString),
+        > = std::collections::BTreeMap::new();
+        for (k, v) in env {
+            vars.insert(k.to_string_lossy().to_uppercase(), (k, v));
+        }
+        let mut block = Vec::new();
+        for (k, v) in vars.values() {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
     }
 
     /// `path`, or `path` with one of the endings Windows runs (`PATHEXT`), when that
@@ -616,3 +788,57 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{raised_integrity, user_sid};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows::{environment_block, quoted_line};
+    use std::ffi::OsString;
+
+    /// What a program reads back from a command line, as `CommandLineToArgvW` splits it.
+    fn read_back(line: &[u16]) -> Vec<String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let mut n = 0;
+        let args = unsafe { CommandLineToArgvW(line.as_ptr(), &mut n) };
+        assert!(!args.is_null());
+        let words = (0..n as usize)
+            .map(|i| {
+                let p = unsafe { *args.add(i) };
+                let len = (0..).take_while(|j| unsafe { *p.add(*j) } != 0).count();
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+            })
+            .collect();
+        unsafe { LocalFree(args.cast()) };
+        words
+    }
+
+    #[test]
+    fn a_program_started_apart_reads_its_arguments_back_as_they_were() {
+        let program = r"C:\Program Files\Odnu\odnu.exe";
+        let args = [
+            "server",
+            "two words",
+            "",
+            r#"a "quoted" word"#,
+            r"ends with a slash\",
+            r"C:\Users\Ann Lee\",
+            r#"slashes \\" then a quote"#,
+            "tab\there",
+        ];
+        let line = quoted_line(program.as_ref(), &args);
+        let mut want = vec![program.to_string()];
+        want.extend(args.iter().map(|a| a.to_string()));
+        assert_eq!(read_back(&line), want);
+    }
+
+    #[test]
+    fn its_environment_has_each_name_once_by_name_the_later_kept() {
+        let env: Vec<(OsString, OsString)> = [("Path", "a"), ("ODNU_X", "1"), ("PATH", "b")]
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
+        let block = String::from_utf16(&environment_block(&env)).unwrap();
+        assert_eq!(block, "ODNU_X=1\0PATH=b\0\0");
+        assert_eq!(environment_block(&[]), [0, 0]);
+    }
+}

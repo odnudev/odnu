@@ -16,7 +16,7 @@ elif [ -x /usr/local/bin/odnu ]; then
 elif [ -x /home/linuxbrew/.linuxbrew/bin/odnu ]; then
   said=$(/home/linuxbrew/.linuxbrew/bin/odnu hook codex 2>/dev/null)
 else
-  said='{"systemMessage": "Odnu records nothing here yet: the plugin needs the odnu program, for macOS, Linux and Windows with WSL. Install it: https://odnu.dev/docs/install.html"}'
+  said='{"systemMessage": "Odnu records nothing here yet: the plugin needs the odnu program, for macOS, Linux and Windows. Install it: https://odnu.dev/docs/install.html"}'
 fi
 [ -n "$said" ] || said='{"systemMessage": "Odnu records nothing here: the one installed is older than this plugin, which needs 0.30 or later. Update it: https://odnu.dev/docs/install.html"}'
 printf '%s\n' "$said"

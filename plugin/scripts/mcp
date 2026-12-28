@@ -1,6 +1,8 @@
 #!/bin/sh
 # Starts Odnu's own MCP server, `odnu mcp`: the turns Odnu recorded on this computer, as
-# tools Claude can use. It reaches nothing but the Odnu on this computer.
+# tools Claude can use. It reaches nothing but the Odnu on this computer. It has no name
+# after a dot, so that on Windows, where Claude Code can't run it, the same name finds
+# mcp.cmd beside it.
 if command -v odnu >/dev/null 2>&1; then
   exec odnu mcp
 elif [ -x ~/.local/bin/odnu ]; then

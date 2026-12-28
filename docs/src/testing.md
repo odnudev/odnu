@@ -84,7 +84,11 @@ publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
 - **On Windows** (`tests/windows.rs`): Claude Code's hooks start the server on its named
   pipe, record a turn, and undo and redo it, by its commands and by Odnu's, with the
   file's line endings as they were; each answers at once, though the server it started
-  runs on. Codex's hooks, which `cmd` runs, do the same. An agent's terminal and its turns
+  runs on. The Codex plugin's own Windows hooks, run as Codex runs them (`cmd /C`, the
+  plugin's folder in `PLUGIN_ROOT`), do the same, and answer at once though `cmd` hands
+  on what their redirections replaced: the server is handed no handle but its own. The
+  Claude Code plugin's MCP server starts from `mcp.cmd` with Odnu on `PATH`, or where
+  install.ps1 puts it. Neither runs the `odnu` left in the folder it runs in. An agent's terminal and its turns
   outlive a restart of the server. One server listens for a session, and `odnu server
   stop` returns once its process is gone. `odnu wrap` runs a program as it is, and says
   that nothing is recorded; starting a program in Odnu says why it can't, and `odnu ui`,
@@ -109,6 +113,15 @@ publishes. On Windows, CI runs the unit tests and Windows's own end-to-end tests
     older answer never overtakes a newer one.
   - Text from a file or an agent shows what a person can't see in it, as everywhere in Odnu.
   - With no Odnu, or one from before 0.28, it says what to do.
+  - On Windows it runs `odnu.exe` by its path: the one on `PATH`, else where install.ps1 or
+    cargo put it, and never a bare `odnu`, which Windows would look for in the project
+    first. It finds one installed since it looked last.
+- **The Claude Code plugin in the real Claude Code** (`tests/claude-code/`), in print mode
+  with a stand-in for the model; CI runs it on Linux with the oldest Claude Code the plugin
+  takes and with a newer one, and on Windows, where Claude Code runs the hooks in Git Bash
+  and finds `mcp.cmd` for the MCP server. Claude writes a file and asks the plugin's MCP
+  server which agents Odnu knows: the server names this Claude Code, which the hooks told
+  Odnu of, and Odnu records the turn with the file it wrote.
 - **The MCP server (`odnu mcp`):** run by an agent in a window of its own, it lists its
   turns and the agents, shows a turn or one file of it, undoes it, brings it back, refuses
   to undo what changed since, and leaves a note under the agent's name. Unit tests cover

@@ -28,9 +28,10 @@ ends with its command instead. In [T3 Code](https://t3.codes) you send the comma
 
 ## Set it up
 
-1. Install the `odnu` program, 0.28 or later, on macOS, Linux or Windows with WSL:
+1. Install the `odnu` program, 0.28 or later, on macOS, Linux or Windows:
    <https://odnu.dev/docs/install.html>. The plugin only talks to it, and says so when it
-   isn't there.
+   isn't there. On Windows itself its hooks run in Git Bash, which comes with Git for
+   Windows.
 2. Add the plugin: from the directory, or in Claude Code (2.1.337 or later) with
    `/plugin install odnu --marketplace odnudev/odnu`.
 3. Work in a git repository. Turns are recorded from your next prompt on.
@@ -99,9 +100,9 @@ Anything else: [open an issue](https://github.com/odnudev/odnu/issues) or write 
   a turn starts and ends, when you click, and every four seconds while the pane is open. It
   keeps which line of a conversation ends which turn in Claude Code's own folder, for when you
   take the conversation up again.
-- **An MCP server.** `scripts/mcp.sh` starts `odnu mcp`: tools to list agents and turns, show
-  a turn, undo it, bring it back, and leave a note on it. Claude Code asks you before it uses
-  one.
+- **An MCP server.** `scripts/mcp` starts `odnu mcp`, and on Windows `scripts/mcp.cmd`: tools
+  to list agents and turns, show a turn, undo it, bring it back, and leave a note on it. Claude
+  Code asks you before it uses one.
 - **A skill** that tells Claude how to use the `odnu` command.
 
 ## What it reads and keeps

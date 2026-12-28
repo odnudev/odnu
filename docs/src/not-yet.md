@@ -14,8 +14,10 @@
   used Odnu on a Mac day to day yet. On macOS, `odnu wrap` can't give the pane's
   process the agent's name, which the Herdr TUI goes by on Linux. On Windows itself, without
   WSL, Odnu builds and records the turns of agents in windows of their own as their hooks
-  tell it, and CI tests that on Windows; nobody has used it there yet, and no plugin is
-  set up for it yet. Its install, `install.ps1`, is tested in CI on Windows, in Windows
+  tell it, and CI tests that on Windows; nobody has used it there yet. CI runs the Claude
+  Code plugin in the real Claude Code on Windows, with a stand-in for the model, and the
+  Codex plugin's hooks as Codex runs them there, not yet in the real Codex. Its install,
+  `install.ps1`, is tested in CI on Windows, in Windows
   PowerShell 5.1 and PowerShell 7, from a copy of a release served on that machine; the
   first release with a Windows build will be its first real download. Its own terminals,
   `odnu ui` and the phone's page need Linux, WSL or macOS. What `odnu server autostart` sets up is

@@ -12739,7 +12739,8 @@ fn the_plugins_files_are_whole_and_its_skill_is_the_repositorys() {
         number(version) >= number(env!("CARGO_PKG_VERSION")),
         "{version}"
     );
-    // Each script it runs is there, and the MCP server's can be run by itself.
+    // Each script it runs is there, and the MCP server's can be run by itself: on Windows,
+    // where Claude Code can't run a shell script, its name finds the .cmd beside it.
     let hooks = json("plugin/hooks/hooks.json")["hooks"].to_string();
     let runs = format!("{hooks}{}", json("plugin/.mcp.json"));
     let mut scripts: Vec<&str> = runs
@@ -12751,12 +12752,13 @@ fn the_plugins_files_are_whole_and_its_skill_is_the_repositorys() {
     scripts.dedup();
     assert_eq!(
         scripts,
-        ["scripts/event.sh", "scripts/mcp.sh", "scripts/start.sh"]
+        ["scripts/event.sh", "scripts/mcp", "scripts/start.sh"]
     );
     for path in scripts {
         let mode = std::fs::metadata(root.join("plugin").join(path)).unwrap();
         assert_ne!(mode.permissions().mode() & 0o100, 0, "{path}");
     }
+    assert!(root.join("plugin/scripts/mcp.cmd").exists());
 }
 
 #[test]
@@ -13312,14 +13314,22 @@ fn codexs_plugin_is_whole_and_says_what_is_missing() {
     for (event, hook) in hooks.as_object().unwrap() {
         let command = hook[0]["hooks"][0]["command"].as_str().unwrap();
         let script = match event.as_str() {
-            "SessionStart" => "start.sh",
-            _ => "event.sh",
+            "SessionStart" => "start",
+            _ => "event",
         };
         assert_eq!(
             command,
-            format!("sh \"${{PLUGIN_ROOT}}/scripts/{script}\""),
+            format!("sh \"${{PLUGIN_ROOT}}/scripts/{script}.sh\""),
             "{event}"
         );
+        // On Windows, cmd.exe runs it, with the plugin's folder in a variable.
+        let windows = hook[0]["hooks"][0]["commandWindows"].as_str().unwrap();
+        assert_eq!(
+            windows,
+            format!("\"%PLUGIN_ROOT%\\scripts\\{script}.cmd\""),
+            "{event}"
+        );
+        assert!(codex_plugin(&format!("{script}.cmd")).exists());
     }
     // Each of Odnu's commands is in Codex's menu too, where Codex doesn't pick it by itself.
     for name in ["undo", "redo", "turns"] {

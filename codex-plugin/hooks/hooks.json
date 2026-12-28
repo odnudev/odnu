@@ -2,22 +2,22 @@
   "description": "Tells Odnu, a program on this computer, when a turn starts, waits for you and ends, so that it can record what the turn changed and take it back.",
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/start.sh\"", "commandWindows": "exit 0", "timeout": 10 }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/start.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\start.cmd\"", "timeout": 10 }] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "exit 0", "timeout": 10 }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\event.cmd\"", "timeout": 10 }] }
     ],
     "PermissionRequest": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "exit 0", "timeout": 10, "async": true }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\event.cmd\"", "timeout": 10, "async": true }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "exit 0", "timeout": 10 }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\event.cmd\"", "timeout": 10 }] }
     ],
     "Interrupt": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "exit 0", "timeout": 3 }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\event.cmd\"", "timeout": 3 }] }
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "exit 0", "timeout": 3 }] }
+      { "hooks": [{ "type": "command", "command": "sh \"${PLUGIN_ROOT}/scripts/event.sh\"", "commandWindows": "\"%PLUGIN_ROOT%\\scripts\\event.cmd\"", "timeout": 3 }] }
     ]
   }
 }

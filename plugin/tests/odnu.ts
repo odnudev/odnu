@@ -57,6 +57,11 @@ export function odnu(on: any, known: { turns?: any[]; [k: string]: any } = {}) {
     /** The turns of lines, kept from one session to the next. */
     kept: new Map<string, string>(),
     clock: null as any,
+    /** On Windows: what where.exe finds on PATH, and the odnu.exe files that start. */
+    where: [] as string[],
+    exes: [] as string[],
+    /** Every command run, as Claude Code was asked to start it. */
+    ran: [] as string[][],
     ...known,
   };
   const answers: Record<string, (p: any) => any> = {
@@ -82,8 +87,23 @@ export function odnu(on: any, known: { turns?: any[]; [k: string]: any } = {}) {
     }
   };
   on("process.run", async ($: any, e: any) => {
-    const [, script, ...args] = e.argv;
-    if (!script.endsWith("/scripts/odnu.sh")) throw new Error(`ran ${e.argv}`);
+    it.ran.push(e.argv);
+    const [program, ...rest] = e.argv;
+    let args: string[];
+    if (program === "sh") {
+      const [script, ...more] = rest;
+      if (!script.endsWith("/scripts/odnu.sh")) throw new Error(`ran ${e.argv}`);
+      args = more;
+    } else if (program === "C:\\Windows\\System32\\where.exe") {
+      // It looks on PATH alone, and says so with its exit code.
+      if (rest.join(" ") !== "$PATH:odnu.exe") throw new Error(`ran ${e.argv}`);
+      const stdout = it.where.map((path) => `${path}\r\n`).join("");
+      return { value: { exitCode: stdout ? 0 : 1, stdout, stderr: "", isStdoutTruncated: false, isStderrTruncated: false } };
+    } else if (it.exes.includes(program)) {
+      args = rest;
+    } else {
+      throw new Error(`${program} doesn't start`);
+    }
     it.runs += 1;
     let stdout = "";
     if (it.exitCode === 0 && args[0] === "hook") {

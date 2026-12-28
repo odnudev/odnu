@@ -315,32 +315,36 @@ pub fn start_server(session: &str) -> Result<()> {
 /// The same, in the environment given instead of this process's own, but for where
 /// Odnu keeps its files.
 pub fn start_server_in(session: &str, env: Option<HashMap<String, String>>) -> Result<()> {
+    use std::ffi::OsString;
     let dir = paths::runtime_dir();
     paths::ensure_private_dir(&dir)?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths::log_path(session))?;
     // After `cargo install`, the new Odnu: a TUI or wrapper from before an upgrade
     // starts the upgraded server.
     let exe = crate::hold::exe();
-    let mut cmd = std::process::Command::new(exe);
-    if let Some(env) = env {
-        let ours = ["ODNU_RUNTIME_DIR", "ODNU_STATE_DIR", "ODNU_CONFIG"];
-        let ours = ours.iter().filter_map(|k| Some((k, std::env::var_os(k)?)));
-        cmd.env_clear().envs(env).envs(ours);
-    }
-    cmd.args(["server", "run", "--session", session])
-        .env("ODNU_SERVER_SOCKET", paths::socket_path(session))
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    let mut child = crate::sys::spawn_detached(&mut cmd).context("starting the server")?;
-    // Reap it if it ever exits while we are still around.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    let mut vars: Vec<(OsString, OsString)> = match env {
+        Some(env) => {
+            let ours = ["ODNU_RUNTIME_DIR", "ODNU_STATE_DIR", "ODNU_CONFIG"];
+            let ours = ours
+                .iter()
+                .filter_map(|k| Some((OsString::from(k), std::env::var_os(k)?)));
+            env.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .chain(ours)
+                .collect()
+        }
+        None => std::env::vars_os().collect(),
+    };
+    vars.push((
+        "ODNU_SERVER_SOCKET".into(),
+        paths::socket_path(session).into(),
+    ));
+    crate::sys::start_apart(
+        &exe,
+        &["server", "run", "--session", session],
+        &vars,
+        &paths::log_path(session),
+    )
+    .context("starting the server")
 }
 
 #[cfg(test)]

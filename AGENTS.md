@@ -47,7 +47,9 @@ check and undo its turns or to run other agents, has a skill for that:
   it needs. A change to the page comes with its test there.
 - `claude plugin test plugin` tests what the Claude Code plugin draws, and what a click does,
   in Claude Code's own test kit: no session, no sign-in. `claude --plugin-dir plugin` tries it
-  in a real one, which loads every change as it is saved.
+  in a real one, which loads every change as it is saved. `python3 tests/claude-code/plugin.py`
+  has the real Claude Code take the plugin, with a stand-in for the model: its hooks record a
+  turn, and its MCP server answers. It runs on Windows too, where the hooks need Git Bash.
 - `python3 tests/codex/plugin.py` has the real Codex take the Codex plugin and work with it,
   with a stand-in for the model: no sign-in.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
@@ -69,8 +71,9 @@ cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
 cargo clippy --release --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # with mingw-w64: what Windows builds
 cargo package --locked --target-dir target/crate
-shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh codex-plugin/scripts/*.sh
+shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh
 claude plugin validate --strict plugin && claude plugin test plugin   # with Claude Code installed
+python3 tests/claude-code/plugin.py   # with Claude Code installed, after cargo build --release
 python3 tests/codex/plugin.py   # with Codex installed
 ```
 
@@ -188,9 +191,10 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
 | `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
-| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server, with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/` |
-| `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
+| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server (`scripts/mcp`, and `scripts/mcp.cmd` that Claude Code finds by that name on Windows), with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/` |
+| `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and a `.cmd` for each that Codex runs on Windows, three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
+| `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
 | `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, and agents in windows of their own through their hooks |
 | `tests/windows-install.ps1` | `install.ps1` in Windows PowerShell 5.1 and PowerShell 7, from a copy of a release served on the machine |
 

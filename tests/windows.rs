@@ -4,7 +4,8 @@
 #![cfg(windows)]
 
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +16,42 @@ fn bin() -> String {
     let real = std::fs::canonicalize(env!("CARGO_BIN_EXE_odnu")).unwrap();
     let real = real.to_str().unwrap();
     real.strip_prefix(r"\\?\").unwrap_or(real).to_string()
+}
+
+/// A path of this repository's as Windows gives it.
+fn repo_path(path: &str) -> String {
+    let real = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+    let real = real.to_str().unwrap();
+    real.strip_prefix(r"\\?\").unwrap_or(real).to_string()
+}
+
+/// PATH with Odnu's folder first, as an install leaves it.
+fn path_with_odnu() -> String {
+    let bin = bin();
+    let folder = Path::new(&bin)
+        .parent()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    format!("{folder};{}", std::env::var("PATH").unwrap_or_default())
+}
+
+/// An odnu in the folder a plugin's script runs in, which Windows would run before the one
+/// on PATH, as `cmd` does for a bare name: scripts that leave a mark if they run, and an
+/// odnu.exe that is another program, which answers nothing a test waits for.
+fn decoy(dir: &Path) -> PathBuf {
+    let mark = dir.join("decoy-ran.txt");
+    let decoy = format!("@echo off\r\necho ran> \"{}\"\r\n", mark.display());
+    std::fs::write(dir.join("odnu.cmd"), &decoy).unwrap();
+    std::fs::write(dir.join("odnu.bat"), &decoy).unwrap();
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::fs::copy(
+        Path::new(&system).join("System32").join("where.exe"),
+        dir.join("odnu.exe"),
+    )
+    .unwrap();
+    mark
 }
 
 /// How long a hook may take, when it starts the server too. Claude Code waits a minute.
@@ -292,8 +329,15 @@ fn codexs_turns_are_recorded_through_hooks_that_cmd_runs() {
     let id = "01a2b65c-56e0-7f60-864d-00000000000a";
     let log = day.join(format!("rollout-2026-12-28T01-00-00-{id}.jsonl"));
     std::fs::write(&log, "").unwrap();
-    // On Windows, Codex runs a hook's command with `cmd`; Odnu goes past it to Codex,
-    // here this test's process.
+    // On Windows, Codex runs the Windows command of each of the plugin's hooks with `cmd`,
+    // as codex-rs/hooks/src/engine/command_runner.rs does: `%COMSPEC% /C "<command>"`, the
+    // plugin's folder in PLUGIN_ROOT. Odnu goes past it to Codex, here this test's process.
+    let plugin = repo_path("codex-plugin");
+    let hooks: Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(&plugin).join("hooks").join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let mark = decoy(&s.dir);
     let hook = |event: &str, more: Value| {
         let mut e = json!({
             "hook_event_name": event, "session_id": id, "cwd": repo, "transcript_path": log,
@@ -302,8 +346,15 @@ fn codexs_turns_are_recorded_through_hooks_that_cmd_runs() {
         for (k, v) in more.as_object().into_iter().flatten() {
             e[k.as_str()] = v.clone();
         }
-        let mut cmd = s.cmd_of("cmd");
-        cmd.args(["/C", &bin(), "hook", "codex"]);
+        let line = hooks["hooks"][event][0]["hooks"][0]["commandWindows"]
+            .as_str()
+            .unwrap();
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+        let mut cmd = s.cmd_of(&comspec);
+        cmd.arg("/C")
+            .raw_arg(format!("\"{line}\""))
+            .env("PLUGIN_ROOT", &plugin)
+            .env("PATH", path_with_odnu());
         answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
     };
     let hello = hook("SessionStart", json!({"source": "startup"}));
@@ -330,6 +381,70 @@ fn codexs_turns_are_recorded_through_hooks_that_cmd_runs() {
     let reason = undone["reason"].as_str().unwrap_or("");
     assert!(reason.contains("Undone: turn 1"), "{undone}");
     assert!(!repo.join("greeting.txt").exists());
+    assert!(
+        !mark.exists(),
+        "the hooks ran the odnu in the folder they ran in"
+    );
+}
+
+/// The Claude Code plugin's MCP server: Claude Code can't run the shell script that
+/// `.mcp.json` names, and finds `mcp.cmd` beside it by that name, as it does for any
+/// command, and runs it with `cmd`. It finds Odnu on PATH, or where install.ps1 puts it.
+#[test]
+fn claude_codes_mcp_server_starts_from_its_cmd() {
+    let s = Server::new();
+    let mark = decoy(&s.dir);
+    let script = repo_path("plugin/scripts/mcp.cmd");
+    let tools = |path: &str, home: &Path| -> Vec<String> {
+        let mut cmd = s.cmd_of("cmd");
+        cmd.raw_arg(format!("/d /s /c \"\"{script}\"\""))
+            .env("PATH", path)
+            .env("USERPROFILE", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut ask = |request: Value| -> Value {
+            writeln!(stdin, "{request}").unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+        };
+        let hello = ask(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}}}),
+        );
+        assert!(
+            hello["result"]["capabilities"]["tools"].is_object(),
+            "{hello}"
+        );
+        let listed = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        drop(stdin);
+        let _ = child.wait();
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{listed}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let nobody = s.dir.join("nobody");
+    std::fs::create_dir_all(&nobody).unwrap();
+    assert!(tools(&path_with_odnu(), &nobody).contains(&"turns".to_string()));
+    // Not on PATH, but where install.ps1 puts it.
+    let home = s.dir.join("home");
+    let bin_folder = home.join(".local").join("bin");
+    std::fs::create_dir_all(&bin_folder).unwrap();
+    std::fs::copy(bin(), bin_folder.join("odnu.exe")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    assert!(tools(&path, &home).contains(&"turns".to_string()));
+    assert!(
+        !mark.exists(),
+        "the MCP server's script ran the odnu in its folder"
+    );
 }
 
 #[test]

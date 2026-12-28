@@ -125,6 +125,11 @@ skill](agent-skill.md) comes with it too.
   again, it keeps which line of it ends which turn, in Claude Code's own folder.
 - Between those, Odnu reads what Claude Code keeps on your disk: its session file, for
   whether it is at work, and its session log, for what a turn ran.
+- **On Windows itself**, Claude Code runs the hooks' scripts in Git Bash, which comes with
+  Git for Windows, as Odnu needs Git anyway. The MCP server starts from `scripts/mcp.cmd`,
+  and the module runs `odnu.exe` by its path, from your `PATH` or where
+  [install.ps1](install.md#on-windows) or cargo put it: never an `odnu` in the folder
+  Claude works in, where Windows would look first.
 - **Your turns stay on your computer.** The plugin reaches no network; it's that module, a few
   small scripts and Markdown files, in
   [`plugin/`](https://github.com/odnudev/odnu/tree/main/plugin). Claude is told which turns
@@ -137,7 +142,8 @@ The plugin says why when a session starts, or when you ask for `/odnu:turns`:
 - **The folder isn't in a git repository.** `git init` makes it one.
 - **`odnu` isn't installed, or is older than 0.28.** [Install it](install.md). The plugin
   looks for it on your `PATH`, in `~/.local/bin` and `~/.cargo/bin`, and where Homebrew puts
-  it.
+  it. On Windows, its hooks need Git Bash: without it, Claude Code runs them in PowerShell,
+  which has no `sh`.
 - **Odnu was updated, and its server is still the one from before.** `odnu server stop`,
   once: what runs in Odnu keeps running.
 
@@ -151,7 +157,7 @@ mods but its own.
 
 ## What it doesn't do
 
-- Windows without WSL: not yet. Odnu runs there, but the plugin isn't set up for it yet.
+- Windows without Git Bash: the hooks are shell scripts. Git for Windows brings it.
 - Claude Code in the cloud, or on another machine: install Odnu and the plugin where it
   runs.
 - It is tested with Claude Code in a terminal, with `claude -p`, and in T3 Code 0.1.18, in its

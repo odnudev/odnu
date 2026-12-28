@@ -50,11 +50,12 @@ before it runs a file a browser downloaded from a publisher it doesn't know: cho
 **More info**, then **Run anyway**, or run `Unblock-File odnu-windows-x86_64.exe`
 first. The script and cargo need no such step.
 
-What Odnu does on Windows so far: it records the turns of the agents you run in windows
-of their own, as their hooks tell it, and `odnu turns`, `odnu diff`, `odnu undo` and
-`odnu redo` work on them. Its own terminals, `odnu ui` and the phone's page need Linux,
-WSL or macOS for now, and the Claude Code and Codex plugins, which set up those hooks
-for you, aren't set up for Windows yet. [Not yet](not-yet.md) has the rest.
+What Odnu does on Windows so far: it records the turns of Claude Code and Codex in
+windows of their own, through [their plugins](claude-code.md), with Undo at the end of
+each turn in Claude Code, and `odnu turns`, `odnu diff`, `odnu undo` and `odnu redo` work
+on them. The Claude Code plugin's hooks run in Git Bash, which comes with Git for
+Windows. Its own terminals, `odnu ui` and the phone's page need Linux, WSL or macOS for
+now. [Not yet](not-yet.md) has the rest.
 
 If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
 printed.
