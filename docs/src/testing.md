@@ -89,10 +89,14 @@ that the C runtime is inside `odnu.exe`. What they check:
   on what their redirections replaced: the server is handed no handle but its own. The
   Claude Code plugin's MCP server starts from `mcp.cmd` with Odnu on `PATH`, or where
   install.ps1 puts it. Neither runs the `odnu` left in the folder it runs in. An agent's terminal and its turns
-  outlive a restart of the server. One server listens for a session, and `odnu server
-  stop` returns once its process is gone. `odnu wrap` runs a program as it is, and says
-  that nothing is recorded; starting a program in Odnu says why it can't, and `odnu ui`,
-  the phone's page and `odnu server autostart` say that they aren't on Windows yet.
+  outlive a restart of the server. A program in a terminal of Odnu's own shows what it
+  printed and how it ended to `odnu run`, takes what is typed, has the size it was
+  given and Odnu's variables, reports its status in OSC 7501 through its console, and
+  ends when killed. It outlives a restart of the server with what was set in it and its
+  size, and one that ends while no server runs is heard of by the next. One server
+  listens for a session, and `odnu server stop` returns once its process is gone.
+  `odnu wrap` runs a program as it is, and says that nothing is recorded; `odnu ui`, the
+  phone's page and `odnu server autostart` say that they aren't on Windows yet.
 - **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
   CI runs these on Linux with the oldest Codex the plugin is known to work with and with a
   newer one, and on a Mac with the newer. Codex takes it from the marketplace file and has its

@@ -20,26 +20,48 @@
 //! A server that goes away (or closes the socket) leaves the holder reading again.
 //! A second server that connects while one is connected gets `busy`.
 //!
-//! Holders are Unix only for now: on Windows, Odnu records agents that run in windows of
-//! their own, and starts no programs of its own.
+//! On Windows, where one process can't hand a console to another, the holder runs the
+//! program in a pseudo console and carries its terminal to the server connected, over a
+//! named pipe: `hold_windows.rs`.
 
-// What only the holder process uses goes unused on Windows.
-#![cfg_attr(windows, allow(unused_imports, dead_code))]
-
-use crate::sys::{LinkStream, OwnedFd, RawFd};
-use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
 #[cfg(unix)]
 use {
+    crate::sys::{LinkStream, OwnedFd, RawFd},
+    anyhow::{Context, Result, anyhow, bail},
     portable_pty::{CommandBuilder, PtySize, native_pty_system},
+    serde_json::json,
+    std::io::{Read, Write},
     std::os::fd::{AsRawFd, FromRawFd},
     std::os::unix::net::{UnixListener, UnixStream},
+    std::path::Path,
+    std::time::Duration,
 };
+
+#[cfg(windows)]
+#[path = "hold_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Frame, Link, Pty, attach, main, set_size, start};
+
+/// The terminal, as the server has it: on Unix the PTY's master end, which the holder
+/// passed over; on Windows the connection through which its holder carries it.
+#[cfg(unix)]
+pub type Pty = OwnedFd;
+/// What stops a terminal's reader: on Unix a pipe written to, on Windows a word to the
+/// holder, which takes the terminal back.
+#[cfg(unix)]
+pub type Stop = OwnedFd;
+#[cfg(windows)]
+pub type Stop = Pty;
+/// Another handle on a holder's connection, to close it from elsewhere.
+#[cfg(unix)]
+pub type LinkHandle = LinkStream;
+#[cfg(windows)]
+pub type LinkHandle = Pty;
 
 /// The holder protocol's version, sent first.
 pub const VERSION: u32 = 1;
@@ -112,8 +134,8 @@ pub struct Held {
     pub pid: u32,
     /// When it started (ms since the epoch; 0 from a holder that didn't say).
     pub started_ms: u64,
-    /// The PTY's master end.
-    pub pty: OwnedFd,
+    /// The terminal.
+    pub pty: Pty,
     /// Output that came while no server was connected, oldest first.
     pub output: Vec<u8>,
     /// Bytes of it lost from the front.
@@ -126,24 +148,10 @@ pub struct Held {
 }
 
 /// The connection to a holder, kept while the server has its terminal.
+#[cfg(unix)]
 pub struct Link {
     stream: LinkStream,
     pending: Vec<u8>,
-}
-
-#[cfg(windows)]
-impl Link {
-    pub fn next(&mut self) -> Option<Value> {
-        match self.stream {}
-    }
-
-    pub fn done(&self) {
-        match self.stream {}
-    }
-
-    pub fn handle(&self) -> Option<LinkStream> {
-        match self.stream {}
-    }
 }
 
 #[cfg(unix)]
@@ -414,14 +422,12 @@ fn hold(spec: &Spec, ready: &mut std::fs::File) -> Result<()> {
 
 /// What the holder keeps while no server is connected: the newest output, at most
 /// `cap` bytes, and how much fell off the front.
-#[cfg(unix)]
 struct Ring {
     data: VecDeque<u8>,
     cap: usize,
     dropped: u64,
 }
 
-#[cfg(unix)]
 impl Ring {
     fn new(cap: usize) -> Ring {
         Ring {
@@ -835,14 +841,14 @@ fn set_name(name: &str) {
 
 /// Set a terminal's size, through its master end.
 #[cfg(unix)]
-pub fn set_size(pty: RawFd, rows: u16, cols: u16) {
+pub fn set_size(pty: &Pty, rows: u16, cols: u16) {
     let ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    unsafe { libc::ioctl(pty, libc::TIOCSWINSZ, &ws) };
+    unsafe { libc::ioctl(pty.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
 }
 
 #[cfg(all(test, unix))]
@@ -914,30 +920,3 @@ mod tests {
         assert!(exe().is_absolute());
     }
 }
-
-/// What Windows has of holders: none yet.
-#[cfg(windows)]
-pub fn start(spec: &Spec) -> Result<()> {
-    bail!(
-        "{} isn't started: on Windows, Odnu records agents that run in windows of their own, and doesn't run programs in terminals of its own yet",
-        spec.argv
-            .first()
-            .map(String::as_str)
-            .unwrap_or("the program")
-    )
-}
-
-/// No holder is ever there to take a terminal from.
-#[cfg(windows)]
-pub fn attach(_: &Path) -> Result<Held> {
-    Err(Gone.into())
-}
-
-#[cfg(windows)]
-pub fn main() -> i32 {
-    eprintln!("odnu: holders aren't on Windows yet");
-    2
-}
-
-#[cfg(windows)]
-pub fn set_size(_: RawFd, _: u16, _: u16) {}

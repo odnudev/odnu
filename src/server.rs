@@ -19,6 +19,7 @@ use crate::review::Keep;
 use crate::sandbox;
 use crate::status::{self, Kind, Record, State, Table};
 use crate::supervise::{Backoff, Config, Restart};
+#[cfg(unix)]
 use crate::sys::{AsRawFd, OwnedFd};
 use crate::term::{Effect, Emulator, mouse_bytes};
 use crate::termaxa;
@@ -763,15 +764,16 @@ struct Term {
     seen_ms: u64,
     title: String,
     input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-    /// The terminal (its PTY's master end) while a program runs in it.
-    pty: Option<Arc<OwnedFd>>,
+    /// The terminal (its PTY's master end, or on Windows the way to it through its
+    /// holder) while a program runs in it.
+    pty: Option<Arc<hold::Pty>>,
     /// The holder keeping the program alive across server restarts: where it listens,
     /// and the connection to it while this server has the terminal.
     holder: Option<PathBuf>,
-    link: Option<crate::sys::LinkStream>,
+    link: Option<hold::LinkHandle>,
     /// Writing here stops the reader, to hand the terminal back to its holder; `idle`
     /// then says the reader reads no more.
-    reader_stop: Option<OwnedFd>,
+    reader_stop: Option<hold::Stop>,
     reader_idle: Option<Arc<AtomicBool>>,
     output: broadcast::Sender<Out>,
     /// The turn ledger.
@@ -1331,7 +1333,7 @@ impl Term {
         }
         self.emu.resize(rows, cols);
         if let Some(pty) = &self.pty {
-            hold::set_size(pty.as_raw_fd(), rows, cols);
+            hold::set_size(pty, rows, cols);
         }
         let data: Arc<[u8]> = self.emu.snapshot().into();
         let _ = self.output.send(Out::Snapshot { rows, cols, data });
@@ -2057,51 +2059,22 @@ fn spawn_term(shared: &Shared, core: &mut Core, id: u64) -> Result<()> {
 /// Make a program in its holder's terminal this terminal's: read its output, pass it
 /// input, and hear from the holder when it ends. Output that came while no server was
 /// there goes first, then its end if it ended meanwhile.
-#[cfg(unix)]
 fn take_held(shared: &Shared, core: &mut Core, id: u64, held: hold::Held) -> Result<()> {
+    let links = core.links.clone();
     let t = core
         .terms
         .get_mut(&id)
         .ok_or_else(|| anyhow!("no terminal t{id}"))?;
-    let pty = Arc::new(held.pty);
-    let reader = std::fs::File::from(pty.try_clone()?);
-    let mut writer = std::fs::File::from(pty.try_clone()?);
     t.generation += 1;
     let epoch = t.generation;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::Builder::new()
-        .name(format!("t{id}-in"))
-        .spawn(move || {
-            while let Ok(buf) = rx.recv() {
-                if writer.write_all(&buf).and_then(|_| writer.flush()).is_err() {
-                    break;
-                }
-            }
-        })?;
-    let (stop_rd, stop_wr) = hold::pipe()?;
-    let idle = Arc::new(AtomicBool::new(false));
-    let (s, i) = (shared.clone(), idle.clone());
-    std::thread::Builder::new()
-        .name(format!("t{id}-out"))
-        .spawn(move || reader_loop(s, id, epoch, reader, stop_rd, i))?;
-    let link = held.link.handle();
-    let (s, i) = (shared.clone(), idle.clone());
     let ended_before = held.exited.is_some();
-    let from_holder = held.link;
-    let links = core.links.clone();
-    links.fetch_add(1, Ordering::SeqCst);
-    std::thread::Builder::new()
-        .name(format!("t{id}-hold"))
-        .spawn(move || {
-            link_loop(s, id, epoch, from_holder, i, ended_before);
-            links.fetch_sub(1, Ordering::SeqCst);
-        })?;
+    let io = take_io(shared, links, id, epoch, held.pty, held.link, ended_before)?;
     let t = core.terms.get_mut(&id).unwrap();
-    t.pty = Some(pty);
-    t.link = link;
-    t.input = Some(tx);
-    t.reader_stop = Some(stop_wr);
-    t.reader_idle = Some(idle);
+    t.pty = Some(io.pty);
+    t.link = io.link;
+    t.input = Some(io.input);
+    t.reader_stop = Some(io.stop);
+    t.reader_idle = Some(io.idle);
     t.life = Life::Running { pid: held.pid };
     // When the program started, even if that was under another server: its first
     // turn's calls count from then.
@@ -2126,10 +2099,138 @@ fn take_held(shared: &Shared, core: &mut Core, id: u64, held: hold::Held) -> Res
     Ok(())
 }
 
-/// No holder on Windows hands a terminal over.
+/// A terminal's reading and writing, as `take_io` starts them.
+struct Io {
+    pty: Arc<hold::Pty>,
+    link: Option<hold::LinkHandle>,
+    input: std::sync::mpsc::Sender<Vec<u8>>,
+    stop: hold::Stop,
+    idle: Arc<AtomicBool>,
+}
+
+/// Read the terminal's output and the holder's word, and write what is typed: on Unix
+/// straight to the PTY the holder passed over, with the holder's link apart.
+#[cfg(unix)]
+fn take_io(
+    shared: &Shared,
+    links: Arc<std::sync::atomic::AtomicUsize>,
+    id: u64,
+    epoch: u64,
+    pty: hold::Pty,
+    link: hold::Link,
+    ended_before: bool,
+) -> Result<Io> {
+    let pty = Arc::new(pty);
+    let reader = std::fs::File::from(pty.try_clone()?);
+    let mut writer = std::fs::File::from(pty.try_clone()?);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new()
+        .name(format!("t{id}-in"))
+        .spawn(move || {
+            while let Ok(buf) = rx.recv() {
+                if writer.write_all(&buf).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let (stop_rd, stop_wr) = hold::pipe()?;
+    let idle = Arc::new(AtomicBool::new(false));
+    let (s, i) = (shared.clone(), idle.clone());
+    std::thread::Builder::new()
+        .name(format!("t{id}-out"))
+        .spawn(move || reader_loop(s, id, epoch, reader, stop_rd, i))?;
+    let handle = link.handle();
+    let (s, i) = (shared.clone(), idle.clone());
+    links.fetch_add(1, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name(format!("t{id}-hold"))
+        .spawn(move || {
+            link_loop(s, id, epoch, link, i, ended_before);
+            links.fetch_sub(1, Ordering::SeqCst);
+        })?;
+    Ok(Io {
+        pty,
+        link: handle,
+        input: tx,
+        stop: stop_wr,
+        idle,
+    })
+}
+
+/// On Windows, the holder carries the terminal: one connection brings its output and
+/// its word, in order, and takes what is typed.
 #[cfg(windows)]
-fn take_held(_: &Shared, _: &mut Core, _: u64, held: hold::Held) -> Result<()> {
-    match held.pty {}
+fn take_io(
+    shared: &Shared,
+    links: Arc<std::sync::atomic::AtomicUsize>,
+    id: u64,
+    epoch: u64,
+    pty: hold::Pty,
+    link: hold::Link,
+    ended_before: bool,
+) -> Result<Io> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let typed = pty.clone();
+    std::thread::Builder::new()
+        .name(format!("t{id}-in"))
+        .spawn(move || {
+            while let Ok(buf) = rx.recv() {
+                if typed.input(&buf).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let idle = Arc::new(AtomicBool::new(false));
+    let (s, i) = (shared.clone(), idle.clone());
+    links.fetch_add(1, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name(format!("t{id}-hold"))
+        .spawn(move || {
+            relay_loop(s, id, epoch, link, i, ended_before);
+            links.fetch_sub(1, Ordering::SeqCst);
+        })?;
+    Ok(Io {
+        pty: Arc::new(pty.clone()),
+        link: Some(pty.clone()),
+        input: tx,
+        stop: pty,
+        idle,
+    })
+}
+
+/// Read what the holder carries until the program's end is recorded, the holder has the
+/// terminal back, or the holder is gone: then, unless this server let it go, the
+/// program ended with it.
+#[cfg(windows)]
+fn relay_loop(
+    shared: Shared,
+    id: u64,
+    epoch: u64,
+    mut link: hold::Link,
+    idle: Arc<AtomicBool>,
+    mut ended: bool,
+) {
+    if ended {
+        link.done();
+    }
+    loop {
+        match link.next() {
+            Some(hold::Frame::Output(bytes)) => lock(&shared).on_output(id, epoch, &bytes),
+            Some(hold::Frame::Exited(exit)) => {
+                lock(&shared).on_exit(&shared, id, epoch, exit.code, exit.signal);
+                link.done();
+                ended = true;
+            }
+            Some(hold::Frame::HandedBack) => break,
+            None => {
+                if !ended && !lock(&shared).letting_go {
+                    lock(&shared).on_exit(&shared, id, epoch, None, None);
+                }
+                break;
+            }
+        }
+    }
+    idle.store(true, Ordering::SeqCst);
 }
 
 /// Read the program's output until its terminal closes, or until `stop` is written
@@ -3298,15 +3399,16 @@ fn name_of(argv: &[String]) -> Option<String> {
 /// The process in front in a terminal: the leader of its PTY's foreground process
 /// group, as tmux reads it.
 #[cfg(unix)]
-fn front_of(pty: &OwnedFd) -> Option<i32> {
+fn front_of(pty: &hold::Pty) -> Option<i32> {
     // SAFETY: tcgetpgrp only reads, from a descriptor the terminal keeps open.
     let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
     (group > 0).then_some(group)
 }
 
+/// Windows doesn't say which of a console's programs is in front.
 #[cfg(windows)]
-fn front_of(pty: &OwnedFd) -> Option<i32> {
-    match *pty {}
+fn front_of(_: &hold::Pty) -> Option<i32> {
+    None
 }
 
 /// A process's name, by [`name_of`] from its command line.
@@ -3340,7 +3442,7 @@ fn is_shell(argv: &[String]) -> bool {
 /// What runs in front in a terminal, named by [`name_of`], as tmux names its windows:
 /// `claude` while Claude Code runs in a shell, `npm` for a dev server, the shell at
 /// its prompt; none when it can't be read.
-fn foreground_name(pty: &OwnedFd) -> Option<String> {
+fn foreground_name(pty: &hold::Pty) -> Option<String> {
     name_at(front_of(pty)?)
 }
 
@@ -7638,13 +7740,13 @@ impl Core {
 }
 
 /// Tell a terminal's reader to stop reading.
-fn stop_reader(stop: &OwnedFd) {
+fn stop_reader(stop: &hold::Stop) {
     #[cfg(unix)]
     unsafe {
         libc::write(stop.as_raw_fd(), b"x".as_ptr() as *const libc::c_void, 1)
     };
     #[cfg(windows)]
-    match *stop {}
+    stop.let_go();
 }
 
 /// Stop reading every terminal, write down what each shows, and hand each back to its
@@ -7893,9 +7995,9 @@ fn finish_adoption(shared: &Shared, pending: Vec<(u64, hold::Held)>, reviews: Sa
         t.unsaved = true;
         let (rows, cols) = t.emu.size();
         if !carried {
-            hold::set_size(held.pty.as_raw_fd(), rows, cols.saturating_sub(1).max(2));
+            hold::set_size(&held.pty, rows, cols.saturating_sub(1).max(2));
         }
-        hold::set_size(held.pty.as_raw_fd(), rows, cols);
+        hold::set_size(&held.pty, rows, cols);
         if let Err(e) = take_held(shared, &mut core, id, held) {
             eprintln!("t{id}: taking it over: {e:#}");
         }

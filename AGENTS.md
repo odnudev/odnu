@@ -36,8 +36,9 @@ check and undo its turns or to run other agents, has a skill for that:
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
 - On Windows, `cargo test --release` runs the unit tests and `tests/windows.rs`, which need
-  `git`. Odnu's own terminals, `odnu ui` and the phone's page are Unix only for now: what
-  they use is behind `#[cfg(unix)]`, with a Windows stand-in that says so.
+  `git`. Odnu's own terminals run there in pseudo consoles (`src/conpty.rs`). `odnu ui` and
+  the phone's page are Unix only for now: what they use is behind `#[cfg(unix)]`, with a
+  Windows stand-in that says so.
   `pwsh tests/windows-install.ps1 PATH\TO\odnu.exe` tries `install.ps1` in Windows
   PowerShell and PowerShell 7; it puts a folder of its own on the user's `PATH` while
   it runs.
@@ -157,10 +158,12 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `src/hook.rs` | `odnu hook claude-code` and `odnu hook codex`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
 | `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
+| `src/hold_windows.rs` | Holders on Windows, where a console can't be handed over: the holder carries its program's terminal to the server, over a named pipe |
+| `src/conpty.rs` | A pseudo console on Windows: the terminal a program of Odnu's runs in there, and which program a name runs |
 | `src/procs.rs` | Other processes on macOS: state, start, session and environment, which Linux reads from `/proc` |
 | `src/sys.rs` | What Unix and Windows do differently: other processes, files only their owner reads, a program started apart from this one, the server's lock |
 | `src/ipc.rs` | How the CLI and the server reach each other: a Unix socket, or on Windows a named pipe, only this user's at either end |
-| `src/wrap_windows.rs` | `odnu wrap` on Windows, where Odnu has no terminals of its own yet: the program runs as it is |
+| `src/wrap_windows.rs` | `odnu wrap` on Windows, which records nothing yet: the program runs as it is |
 | `src/proto.rs` | Wire types and compatibility rules |
 | `src/supervise.rs` | Restart policies, services, login environment |
 | `src/notify.rs` | Notifications: their words, the desktop's own tool to show them, and a command of yours |
@@ -195,7 +198,7 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and a `.cmd` for each that Codex runs on Windows, three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, with a new version in its `plugin.json`, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
 | `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
-| `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, and agents in windows of their own through their hooks |
+| `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, and agents in windows of their own through their hooks |
 | `tests/windows-install.ps1` | `install.ps1` in Windows PowerShell 5.1 and PowerShell 7, from a copy of a release served on the machine |
 
 ## Security

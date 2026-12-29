@@ -258,6 +258,13 @@ async fn run(mut cli: Cli) -> Result<i32> {
             sandbox,
             argv,
         } => {
+            // Until it is, nothing would show the program here, which still ran.
+            #[cfg(windows)]
+            if !bg && std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                bail!(
+                    "odnu ui isn't on Windows yet, and odnu run shows the program in it: odnu run --bg starts it, odnu read shows its screen, and odnu send types into it"
+                );
+            }
             let client = open().await?;
             // An older server would leave the sandbox out and run the agent here.
             if sandbox.is_some() {
@@ -1632,6 +1639,9 @@ pub fn emit(
         r.msg = msg.clone();
         status::encode(&id, &r)
     };
+    // A console on Windows shows an escape sequence as text unless asked to read it.
+    #[cfg(windows)]
+    crate::sys::read_sequences_out();
     let mut out = std::io::stdout();
     let _ = out.write_all(&bytes).and_then(|_| out.flush());
     0

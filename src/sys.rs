@@ -2,20 +2,12 @@
 //! their owner may read, and how a program is started apart from the terminal it was
 //! started from.
 //!
-//! On Windows, Odnu records agents that run in windows of their own, through their
-//! plugins. Its own terminals, which hand a PTY from one process to another, are Unix
-//! only for now: there, [`OwnedFd`] and [`LinkStream`] are types that never hold a
-//! value, so the code that uses them builds and is never reached.
-
 use std::path::Path;
 
 #[cfg(unix)]
 pub use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 pub use std::os::unix::net::UnixStream as LinkStream;
-
-#[cfg(windows)]
-pub use windows::{AsRawFd, LinkStream, OwnedFd, RawFd};
 
 /// Stop a process at once, with what it started: on Unix, its process group, which
 /// [`own_group`] gave it.
@@ -205,8 +197,9 @@ pub fn hostname() -> Option<String> {
 
 #[cfg(windows)]
 pub use windows::{
-    Resizes, Stops, all_pids, argv, born_ms, hostname, kill_group, own_group, parent, parent_id,
-    private, private_dir, runnable, same_user, set_mode, start_apart, try_lock,
+    Resizes, Stops, all_pids, argv, born_ms, environment_block, hostname, kill_group, own_group,
+    parent, parent_id, private, private_dir, quoted_line, read_sequences_out, runnable, same_user,
+    set_mode, start_apart, start_with, try_lock,
 };
 
 #[cfg(windows)]
@@ -229,46 +222,6 @@ mod windows {
         GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
-
-    /// Never a value: Odnu's own terminals are Unix only for now.
-    pub enum OwnedFd {}
-    /// Never a value, as [`OwnedFd`].
-    pub enum LinkStream {}
-    pub type RawFd = i32;
-
-    pub trait AsRawFd {
-        fn as_raw_fd(&self) -> RawFd;
-    }
-
-    impl AsRawFd for OwnedFd {
-        fn as_raw_fd(&self) -> RawFd {
-            match *self {}
-        }
-    }
-
-    impl LinkStream {
-        pub fn try_clone(&self) -> std::io::Result<LinkStream> {
-            match *self {}
-        }
-        pub fn shutdown(&self, _: std::net::Shutdown) -> std::io::Result<()> {
-            match *self {}
-        }
-    }
-
-    impl std::io::Write for &LinkStream {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            match **self {}
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            match **self {}
-        }
-    }
-
-    impl From<OwnedFd> for std::fs::File {
-        fn from(fd: OwnedFd) -> std::fs::File {
-            match fd {}
-        }
-    }
 
     /// A handle that is closed when it goes.
     struct Handle(HANDLE);
@@ -440,8 +393,38 @@ mod windows {
         env: &[(std::ffi::OsString, std::ffi::OsString)],
         log: &Path,
     ) -> std::io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::io::AsRawHandle;
+        let open_log = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+        };
+        let (input, output, error) = (std::fs::File::open("NUL")?, open_log()?, open_log()?);
+        start_with(
+            program,
+            args,
+            env,
+            log.parent().unwrap_or(log),
+            [
+                input.as_raw_handle(),
+                output.as_raw_handle(),
+                error.as_raw_handle(),
+            ],
+        )
+    }
+
+    /// Start a program apart from this one, as [`start_apart`] does, in `folder`, with
+    /// these three handles of this one's as its standard input, output and error, and no
+    /// other.
+    pub fn start_with(
+        program: &Path,
+        args: &[&str],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+        folder: &Path,
+        handed: [HANDLE; 3],
+    ) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
         use windows_sys::Win32::System::Threading::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -450,18 +433,6 @@ mod windows {
             STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
         };
         let failed = std::io::Error::last_os_error;
-        let open_log = || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-        };
-        let (input, output, error) = (std::fs::File::open("NUL")?, open_log()?, open_log()?);
-        let handed = [
-            input.as_raw_handle() as HANDLE,
-            output.as_raw_handle() as HANDLE,
-            error.as_raw_handle() as HANDLE,
-        ];
         for h in handed {
             if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
                 return Err(failed());
@@ -507,7 +478,6 @@ mod windows {
         let program_w = wide(program.as_os_str());
         let mut line = quoted_line(program.as_os_str(), args);
         let block = environment_block(env);
-        let folder = log.parent().unwrap_or(log);
         let folder_w = wide(folder.as_os_str());
         let apart = CREATE_NEW_PROCESS_GROUP
             | CREATE_NO_WINDOW
@@ -547,7 +517,7 @@ mod windows {
 
     /// The command line that hands a program these arguments, quoted as programs read them
     /// back (as `CommandLineToArgvW` and Rust do).
-    pub(super) fn quoted_line(program: &std::ffi::OsStr, args: &[&str]) -> Vec<u16> {
+    pub fn quoted_line(program: &std::ffi::OsStr, args: &[&str]) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
         let (quote, slash, space, tab) = (b'"' as u16, b'\\' as u16, b' ' as u16, b'\t' as u16);
         let mut line = Vec::new();
@@ -582,7 +552,7 @@ mod windows {
 
     /// An environment for CreateProcessW: `NAME=value` each, by name, in which Windows
     /// doesn't tell upper case from lower, the later of two the same.
-    pub(super) fn environment_block(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
+    pub fn environment_block(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
         let mut vars: std::collections::BTreeMap<
             String,
@@ -625,6 +595,21 @@ mod windows {
                 std::path::PathBuf::from(p)
             })
             .find(|p| p.is_file())
+    }
+
+    /// Have the console this process writes to read the escape sequences it is sent, as
+    /// a terminal does, rather than show them as text. Nothing where it writes elsewhere.
+    pub fn read_sequences_out() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+            GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+        };
+        let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let mut mode = 0u32;
+        if unsafe { GetConsoleMode(out, &mut mode) } != 0 {
+            let wanted = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            unsafe { SetConsoleMode(out, wanted) };
+        }
     }
 
     pub fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {

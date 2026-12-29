@@ -21,6 +21,8 @@ mod autostart;
 mod cli;
 mod click;
 mod client;
+#[cfg(windows)]
+mod conpty;
 mod far;
 mod flags;
 mod hold;

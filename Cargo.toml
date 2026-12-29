@@ -33,7 +33,7 @@ vtsift = "0.1.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-# Odnu's own terminals, which are Unix only for now.
+# Odnu's own terminals on Unix. On Windows, src/conpty.rs makes their consoles.
 portable-pty = "0.9.0"
 
 [target.'cfg(windows)'.dependencies]

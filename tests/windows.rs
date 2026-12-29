@@ -1,6 +1,8 @@
-//! Odnu on Windows, end to end: a real server on a named pipe, and agents in windows of
-//! their own, recorded through their hooks as the plugins run them. Each test gets its own
-//! folders and server. Needs `git`. `tests/e2e.rs` has the rest, on Unix.
+//! Odnu on Windows, end to end: a real server on a named pipe, programs in terminals of its
+//! own, each in a pseudo console that its holder keeps while servers come and go, and
+//! agents in windows of their own, recorded through their hooks as the plugins run them.
+//! Each test gets its own folders and server. Needs `git`. `tests/e2e.rs` has the rest, on
+//! Unix.
 #![cfg(windows)]
 
 use serde_json::{Value, json};
@@ -139,6 +141,66 @@ impl Server {
         dir
     }
 
+    fn get(&self, id: &str) -> Value {
+        serde_json::from_str(&self.ok(&["get", id])).unwrap()
+    }
+
+    /// Wait until the screen of terminal `id` shows `text`: the screen, then.
+    fn shows(&self, id: &str, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let screen = self.ok(&["read", id]);
+            if screen.contains(text) {
+                return screen;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "{id} didn't show {text:?}. It showed:\n{screen}\nIts facts: {}\nThe log:\n{}",
+                    self.get(id),
+                    std::fs::read_to_string(self.dir.join("run").join("default.log"))
+                        .unwrap_or_default()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Wait until terminal `id` holds `want` in its facts' `key`.
+    fn until(&self, id: &str, key: &str, want: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let t = self.get(id);
+            if t[key] == want {
+                return t;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "{id}'s {key} isn't {want:?}: {t}\nIts screen:\n{}",
+                    self.ok(&["read", id])
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A `cmd` in a terminal of Odnu's own, 30 rows by 100 columns, waiting at its prompt.
+    fn cmd(&self) -> String {
+        let id = first_field(&self.ok(&[
+            "run",
+            "--bg",
+            "--size",
+            "30x100",
+            "--",
+            "cmd",
+            "/d",
+            "/q",
+            "/k",
+            "prompt $G$G",
+        ]));
+        self.shows(&id, ">>");
+        id
+    }
+
     fn turns(&self) -> Vec<Value> {
         serde_json::from_str(&self.ok(&["turns", "--json"])).unwrap()
     }
@@ -167,6 +229,27 @@ impl Drop for Server {
         let _ = self.cli(&["server", "stop", "--kill"]);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Whether process `pid` runs, as `tasklist` says.
+fn running(pid: u64) -> bool {
+    let listed = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout).contains(&format!("\"{pid}\""))
+}
+
+fn first_field(line: &str) -> String {
+    line.split_whitespace().next().unwrap_or("").to_string()
+}
+
+/// The columns `mode con` says the console has.
+fn columns_in(screen: &str) -> Option<u32> {
+    screen
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Columns:"))
+        .and_then(|n| n.trim().parse().ok())
 }
 
 /// What a command prints, given this to read, within `within`. It has to end well, and its
@@ -472,16 +555,92 @@ fn one_server_listens_for_a_session_and_its_commands_reach_it() {
 }
 
 #[test]
+fn a_program_runs_in_a_terminal_of_odnus_own() {
+    let s = Server::new();
+    // As `odnu run` waits for it when nobody watches: what it showed, and how it ended.
+    let out = s.cli(&[
+        "run",
+        "--",
+        "cmd",
+        "/d",
+        "/c",
+        "echo hello from cmd& exit 3",
+    ]);
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(shown.contains("hello from cmd"), "{shown}");
+    // One that stays takes what is typed, in the environment Odnu gives it, at its size.
+    let id = s.cmd();
+    s.ok(&["send", &id, "echo typed in %ODNU_TERMINAL_ID%"]);
+    s.shows(&id, &format!("typed in {id}"));
+    s.ok(&["send", &id, "mode con"]);
+    let screen = s.shows(&id, "Columns:");
+    assert_eq!(columns_in(&screen), Some(100), "{screen}");
+    // A program it starts reports how it is, through the console, in OSC 7501.
+    s.ok(&[
+        "send",
+        &id,
+        &format!("\"{}\" emit working --msg \"on Windows\"", bin()),
+    ]);
+    let t = s.until(&id, "summary", "working");
+    assert_eq!(t["reported"], true, "{t}");
+    // Killed, it ends, with what it started.
+    s.ok(&["kill", &id]);
+    s.until(&id, "life", "exited");
+}
+
+#[test]
+fn a_program_in_a_terminal_of_odnus_own_outlives_a_restart_of_the_server() {
+    let s = Server::new();
+    let id = s.cmd();
+    let pid = s.get(&id)["pid"].clone();
+    s.ok(&["send", &id, "set ODNU_MARK=kept"]);
+    s.ok(&["send", &id, "echo mark is %ODNU_MARK%"]);
+    s.shows(&id, "mark is kept");
+    s.ok(&["server", "stop"]);
+    // The next command starts the next server, which takes the program over from its
+    // holder: the same program, which still has what was set in it.
+    let t = s.get(&id);
+    assert_eq!(
+        (t["life"].as_str(), &t["pid"]),
+        (Some("running"), &pid),
+        "{t}"
+    );
+    s.ok(&["send", &id, "echo still %ODNU_MARK%"]);
+    s.shows(&id, "still kept");
+    // At the size it had, which the next server gave it again.
+    s.ok(&["send", &id, "cls"]);
+    s.ok(&["send", &id, "mode con"]);
+    let screen = s.shows(&id, "Columns:");
+    assert_eq!(columns_in(&screen), Some(100), "{screen}");
+    // One that ends while no server has it: the next server hears how.
+    let ends = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--",
+        "cmd",
+        "/d",
+        "/c",
+        "ping -n 5 127.0.0.1 >nul& exit 7",
+    ]));
+    let pid = s.get(&ends)["pid"].as_u64().unwrap();
+    s.ok(&["server", "stop"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while running(pid) {
+        assert!(Instant::now() < deadline, "process {pid} still runs");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let t = s.until(&ends, "life", "exited");
+    assert_eq!(t["exit_code"], 7, "{t}");
+}
+
+#[test]
 fn what_isnt_on_windows_yet_says_so_and_wrap_runs_the_program_as_it_is() {
     let s = Server::new();
     let out = s.cli(&["wrap", "--", "cmd", "/C", "exit 3"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("doesn't record"), "{said}");
-    let out = s.cli(&["run", "--", "cmd"]);
-    assert!(!out.status.success());
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("windows of their own"), "{said}");
     for args in [vec!["ui"], vec!["phone"], vec!["server", "autostart"]] {
         let out = s.cli(&args);
         assert!(!out.status.success(), "{args:?}");

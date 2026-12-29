@@ -1,7 +1,8 @@
 # Install
 
 Odnu runs on Linux, WSL included, and on macOS. On Windows itself it runs too, for
-agents in windows of their own: [On Windows](#on-windows), below.
+agents in windows of their own and programs in terminals of its own: [On
+Windows](#on-windows), below.
 
 ```sh
 curl -fsSL https://odnu.dev/install.sh | sh   # Linux on x86_64, and macOS
@@ -54,8 +55,14 @@ What Odnu does on Windows so far: it records the turns of Claude Code and Codex 
 windows of their own, through [their plugins](claude-code.md), with Undo at the end of
 each turn in Claude Code, and `odnu turns`, `odnu diff`, `odnu undo` and `odnu redo` work
 on them. The Claude Code plugin's hooks run in Git Bash, which comes with Git for
-Windows. Its own terminals, `odnu ui` and the phone's page need Linux, WSL or macOS for
-now. [Not yet](not-yet.md) has the rest.
+Windows.
+
+It runs programs in terminals of its own too, each in a console of its own that outlives
+the server, as on Linux. `odnu run --bg -- claude` starts one and says its id; `odnu read`
+shows its screen, `odnu send` and `odnu keys` type into it, `odnu ls` lists them all, and
+`odnu kill` ends one. `odnu server stop` leaves each running, and the next server takes
+them over. `odnu ui`, which would show them, and the phone's page need Linux, WSL or
+macOS for now. [Not yet](not-yet.md) has the rest.
 
 If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
 printed.

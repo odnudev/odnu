@@ -9,7 +9,7 @@ use std::path::Path;
 #[cfg(unix)]
 pub use unix::{Listener, Stream, split};
 #[cfg(windows)]
-pub use windows::{Listener, Stream, split};
+pub use windows::{Listener, Stream, pipe_name, split};
 
 /// The server at `socket` runs as another user, so it isn't used.
 #[derive(Debug)]

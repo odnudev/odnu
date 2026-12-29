@@ -4310,7 +4310,7 @@ impl Ui {
 pub async fn run(client: Client, opts: Options) -> Result<i32> {
     if cfg!(windows) {
         anyhow::bail!(
-            "odnu ui isn't on Windows yet. Your agents' turns are there with odnu turns, odnu diff and odnu undo"
+            "odnu ui isn't on Windows yet. Your agents' turns are there with odnu turns, odnu diff and odnu undo, and odnu read and odnu send show and type into Odnu's terminals"
         );
     }
     let mut notes = client.take_notes();
