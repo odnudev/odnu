@@ -93,10 +93,13 @@ that the C runtime is inside `odnu.exe`. What they check:
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
   ends when killed. It outlives a restart of the server with what was set in it and its
-  size, and one that ends while no server runs is heard of by the next. One server
-  listens for a session, and `odnu server stop` returns once its process is gone.
-  `odnu wrap` runs a program as it is, and says that nothing is recorded; `odnu ui`, the
-  phone's page and `odnu server autostart` say that they aren't on Windows yet.
+  size, and one that ends while no server runs is heard of by the next. `odnu ui`, run in
+  one of those terminals as in a console, shows a terminal, passes on what is typed and
+  the arrow keys, opens PowerShell for `Ctrl-b c`, and leaves with `Ctrl-b d`, the
+  terminals running on. One server listens for a session, and `odnu server stop` returns
+  once its process is gone. `odnu wrap` runs a program as it is, and says that nothing is
+  recorded; the phone's page and `odnu server autostart` say that they aren't on Windows
+  yet.
 - **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
   CI runs these on Linux with the oldest Codex the plugin is known to work with and with a
   newer one, and on a Mac with the newer. Codex takes it from the marketplace file and has its

@@ -1755,6 +1755,20 @@ impl Core {
             .find(|(k, _)| k == "SHELL")
             .map(|(_, v)| v.clone())
             .filter(|s| !s.is_empty());
+        // On Windows, SHELL is what Git Bash sets, as a path of its own that Windows may
+        // not know; without one that runs, PowerShell, as Windows Terminal opens: the
+        // newer one where it is installed.
+        #[cfg(windows)]
+        {
+            let here = std::env::temp_dir();
+            let runs = |name: &str| crate::conpty::find(name, &here, env).is_some();
+            if let Some(shell) = shell.filter(|s| runs(s)) {
+                return vec![shell];
+            }
+            let ps = if runs("pwsh") { "pwsh" } else { "powershell" };
+            vec![ps.into()]
+        }
+        #[cfg(unix)]
         vec![shell.unwrap_or_else(|| "/bin/sh".into())]
     }
 

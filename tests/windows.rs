@@ -1,6 +1,7 @@
 //! Odnu on Windows, end to end: a real server on a named pipe, programs in terminals of its
-//! own, each in a pseudo console that its holder keeps while servers come and go, and
-//! agents in windows of their own, recorded through their hooks as the plugins run them.
+//! own, each in a pseudo console that its holder keeps while servers come and go, `odnu ui`
+//! in one of them, and agents in windows of their own, recorded through their hooks as the
+//! plugins run them.
 //! Each test gets its own folders and server. Needs `git`. `tests/e2e.rs` has the rest, on
 //! Unix.
 #![cfg(windows)]
@@ -635,13 +636,73 @@ fn a_program_in_a_terminal_of_odnus_own_outlives_a_restart_of_the_server() {
 }
 
 #[test]
+fn odnu_ui_shows_a_terminal_types_into_it_and_opens_a_shell() {
+    let s = Server::new();
+    let id = s.cmd();
+    s.ok(&["send", &id, "echo shown in the ui"]);
+    s.shows(&id, "shown in the ui");
+    // The TUI, in a terminal of Odnu's own: a console, as a person runs it in.
+    let ui = first_field(&s.ok(&[
+        "run",
+        "--bg",
+        "--size",
+        "30x120",
+        "--",
+        &bin(),
+        "attach",
+        &id,
+    ]));
+    s.shows(&ui, "shown in the ui");
+    // What is typed in it goes to the program on screen, keys as a terminal sends them.
+    s.ok(&["send", &ui, "echo typed through odnu ui"]);
+    s.shows(&id, "typed through odnu ui");
+    s.ok(&["keys", &ui, "up", "enter"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s
+        .ok(&["read", &id])
+        .matches("typed through odnu ui")
+        .count()
+        < 4
+    {
+        assert!(Instant::now() < deadline, "{}", s.ok(&["read", &id]));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Ctrl-b c opens a new shell: PowerShell, as Windows has no SHELL.
+    let before = s.ok(&["ls"]).lines().count();
+    s.ok(&["keys", &ui, "ctrl-b"]);
+    s.ok(&["send", "--no-enter", &ui, "c"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = s.ok(&["ls"]);
+        if listed.lines().count() > before {
+            assert!(
+                listed.contains("pwsh") || listed.contains("powershell"),
+                "{listed}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no new shell:\n{listed}\n{}",
+            s.ok(&["read", &ui])
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Ctrl-b d leaves it, and the terminals run on.
+    s.ok(&["keys", &ui, "ctrl-b"]);
+    s.ok(&["send", "--no-enter", &ui, "d"]);
+    s.until(&ui, "life", "exited");
+    assert_eq!(s.get(&id)["life"], "running");
+}
+
+#[test]
 fn what_isnt_on_windows_yet_says_so_and_wrap_runs_the_program_as_it_is() {
     let s = Server::new();
     let out = s.cli(&["wrap", "--", "cmd", "/C", "exit 3"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("doesn't record"), "{said}");
-    for args in [vec!["ui"], vec!["phone"], vec!["server", "autostart"]] {
+    for args in [vec!["phone"], vec!["server", "autostart"]] {
         let out = s.cli(&args);
         assert!(!out.status.success(), "{args:?}");
         let said = String::from_utf8_lossy(&out.stderr);

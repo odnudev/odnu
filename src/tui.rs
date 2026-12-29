@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 
 pub(crate) mod board;
@@ -4308,11 +4309,6 @@ impl Ui {
 }
 
 pub async fn run(client: Client, opts: Options) -> Result<i32> {
-    if cfg!(windows) {
-        anyhow::bail!(
-            "odnu ui isn't on Windows yet. Your agents' turns are there with odnu turns, odnu diff and odnu undo, and odnu read and odnu send show and type into Odnu's terminals"
-        );
-    }
     let mut notes = client.take_notes();
     let (history, instance, terms) = greet(&client).await?;
     let clicked = match opts.clicks {
@@ -4408,6 +4404,9 @@ pub async fn run(client: Client, opts: Options) -> Result<i32> {
         ui.on_far(ev).await?;
     }
 
+    // A console on Windows, as a terminal: how it was comes back after `restore`.
+    #[cfg(windows)]
+    let _console = crate::sys::ConsoleModes::set();
     crossterm::terminal::enable_raw_mode()?;
     let restore = Restore;
     crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
@@ -4467,7 +4466,10 @@ async fn event_loop(
     notes: &mut tokio::sync::mpsc::UnboundedReceiver<Note>,
     far: &mut tokio::sync::mpsc::UnboundedReceiver<far::FarEvent>,
 ) -> Result<i32> {
+    #[cfg(unix)]
     let mut stdin = tokio::io::stdin();
+    #[cfg(windows)]
+    let mut stdin = crate::sys::Keys::new()?;
     let mut buf = vec![0u8; 8192];
     let mut winch = crate::sys::Resizes::new()?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));

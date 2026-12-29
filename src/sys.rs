@@ -197,9 +197,9 @@ pub fn hostname() -> Option<String> {
 
 #[cfg(windows)]
 pub use windows::{
-    Resizes, Stops, all_pids, argv, born_ms, environment_block, hostname, kill_group, own_group,
-    parent, parent_id, private, private_dir, quoted_line, read_sequences_out, runnable, same_user,
-    set_mode, start_apart, start_with, try_lock,
+    ConsoleModes, Keys, Resizes, Stops, all_pids, argv, born_ms, environment_block, hostname,
+    kill_group, own_group, parent, parent_id, private, private_dir, quoted_line,
+    read_sequences_out, runnable, same_user, set_mode, start_apart, start_with, try_lock,
 };
 
 #[cfg(windows)]
@@ -645,6 +645,139 @@ mod windows {
         match e.raw_os_error() {
             Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Ok(false),
             _ => Err(e),
+        }
+    }
+
+    /// The console this process runs in, set up as a terminal is for the TUI: what is
+    /// typed comes as a terminal sends it, keys as escape sequences, with nothing taken
+    /// for editing a line, Ctrl-C included; what is written is read as escape sequences;
+    /// and Quick Edit leaves the mouse to the TUI. How it was comes back when this goes.
+    pub struct ConsoleModes {
+        was: Vec<(HANDLE, u32)>,
+    }
+
+    impl ConsoleModes {
+        pub fn set() -> ConsoleModes {
+            use windows_sys::Win32::System::Console::{
+                ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT,
+                ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
+                ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+                GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+            };
+            let mut was = Vec::new();
+            let mut change = |which, set: u32, clear: u32| {
+                let h = unsafe { GetStdHandle(which) };
+                let mut mode = 0u32;
+                if unsafe { GetConsoleMode(h, &mut mode) } != 0 {
+                    was.push((h, mode));
+                    unsafe { SetConsoleMode(h, (mode | set) & !clear) };
+                }
+            };
+            change(
+                STD_INPUT_HANDLE,
+                ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_EXTENDED_FLAGS,
+                ENABLE_LINE_INPUT
+                    | ENABLE_ECHO_INPUT
+                    | ENABLE_PROCESSED_INPUT
+                    | ENABLE_QUICK_EDIT_MODE,
+            );
+            change(
+                STD_OUTPUT_HANDLE,
+                ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                0,
+            );
+            ConsoleModes { was }
+        }
+    }
+
+    impl Drop for ConsoleModes {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Console::SetConsoleMode;
+            for (h, mode) in &self.was {
+                unsafe { SetConsoleMode(*h, *mode) };
+            }
+        }
+    }
+
+    /// What is typed in the console, as UTF-8: read a whole key at a time, as the console
+    /// gives it, by a thread of its own. Ctrl-Z comes as itself, not as an end.
+    pub struct Keys {
+        typed: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        rest: Vec<u8>,
+    }
+
+    impl Keys {
+        pub fn new() -> std::io::Result<Keys> {
+            use windows_sys::Win32::System::Console::{
+                GetConsoleMode, GetStdHandle, ReadConsoleW, STD_INPUT_HANDLE,
+            };
+            let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) } as usize;
+            let mut mode = 0u32;
+            let console = unsafe { GetConsoleMode(input as HANDLE, &mut mode) } != 0;
+            let (tx, typed) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            std::thread::Builder::new()
+                .name("keys".into())
+                .spawn(move || {
+                    if !console {
+                        // A pipe, as some terminals give: its bytes as they come.
+                        use std::io::Read;
+                        let mut buf = vec![0u8; 4096];
+                        while let Ok(n @ 1..) = std::io::stdin().read(&mut buf) {
+                            if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    let mut wide = vec![0u16; 4096];
+                    // The first half of a character that came at the end of a read.
+                    let mut half: Option<u16> = None;
+                    loop {
+                        let mut n = 0u32;
+                        let ok = unsafe {
+                            ReadConsoleW(
+                                input as HANDLE,
+                                wide.as_mut_ptr().cast(),
+                                wide.len() as u32,
+                                &mut n,
+                                std::ptr::null(),
+                            )
+                        };
+                        if ok == 0 {
+                            break;
+                        }
+                        let mut units: Vec<u16> = half.take().into_iter().collect();
+                        units.extend_from_slice(&wide[..n as usize]);
+                        if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+                            half = units.pop();
+                        }
+                        if units.is_empty() {
+                            continue;
+                        }
+                        let text = String::from_utf16_lossy(&units);
+                        if tx.blocking_send(text.into_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Keys {
+                typed,
+                rest: Vec::new(),
+            })
+        }
+
+        /// What was typed since, at most `buf.len()` bytes; 0 once the console is gone.
+        pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.rest.is_empty() {
+                match self.typed.recv().await {
+                    Some(bytes) => self.rest = bytes,
+                    None => return Ok(0),
+                }
+            }
+            let n = self.rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.rest[..n]);
+            self.rest.drain(..n);
+            Ok(n)
         }
     }
 

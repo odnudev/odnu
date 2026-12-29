@@ -58,11 +58,12 @@ on them. The Claude Code plugin's hooks run in Git Bash, which comes with Git fo
 Windows.
 
 It runs programs in terminals of its own too, each in a console of its own that outlives
-the server, as on Linux. `odnu run --bg -- claude` starts one and says its id; `odnu read`
-shows its screen, `odnu send` and `odnu keys` type into it, `odnu ls` lists them all, and
-`odnu kill` ends one. `odnu server stop` leaves each running, and the next server takes
-them over. `odnu ui`, which would show them, and the phone's page need Linux, WSL or
-macOS for now. [Not yet](not-yet.md) has the rest.
+the server, as on Linux. Run `odnu` in Windows Terminal or any console, and the [quick
+start](quick-start.md) goes as it does elsewhere: `Ctrl-b c` opens a shell, PowerShell
+unless the config names another (`shell`, [in the config](services.md)), and `odnu run --bg
+-- claude`, `odnu read` and `odnu send` work from scripts. `odnu server stop` leaves each
+program running, and the next server takes them over. The phone's page needs Linux, WSL
+or macOS for now. [Not yet](not-yet.md) has the rest.
 
 If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
 printed.

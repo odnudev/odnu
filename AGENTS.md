@@ -36,9 +36,10 @@ check and undo its turns or to run other agents, has a skill for that:
   pass at once.
 - One test: `cargo test --release --test e2e NAME -- --exact`.
 - On Windows, `cargo test --release` runs the unit tests and `tests/windows.rs`, which need
-  `git`. Odnu's own terminals run there in pseudo consoles (`src/conpty.rs`). `odnu ui` and
-  the phone's page are Unix only for now: what they use is behind `#[cfg(unix)]`, with a
-  Windows stand-in that says so.
+  `git`. Odnu's own terminals run there in pseudo consoles (`src/conpty.rs`), and `odnu ui`
+  in a console set up as a terminal (`ConsoleModes` and `Keys` in `src/sys.rs`). The
+  phone's page is Unix only for now: what it uses is behind `#[cfg(unix)]`, with a Windows
+  stand-in that says so.
   `pwsh tests/windows-install.ps1 PATH\TO\odnu.exe` tries `install.ps1` in Windows
   PowerShell and PowerShell 7; it puts a folder of its own on the user's `PATH` while
   it runs.

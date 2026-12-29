@@ -258,13 +258,6 @@ async fn run(mut cli: Cli) -> Result<i32> {
             sandbox,
             argv,
         } => {
-            // Until it is, nothing would show the program here, which still ran.
-            #[cfg(windows)]
-            if !bg && std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
-                bail!(
-                    "odnu ui isn't on Windows yet, and odnu run shows the program in it: odnu run --bg starts it, odnu read shows its screen, and odnu send types into it"
-                );
-            }
             let client = open().await?;
             // An older server would leave the sandbox out and run the agent here.
             if sandbox.is_some() {
