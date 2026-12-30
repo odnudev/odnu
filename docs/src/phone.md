@@ -38,11 +38,15 @@ Safari keeps, an app on the Home Screen can't see.
   says so; then run `odnu phone` again.
 - On WSL, Tailscale runs in Windows, not in WSL. Odnu finds it there, and Windows
   reaches Odnu in WSL as long as `localhostForwarding` isn't off in `.wslconfig`.
+- On Windows itself, Odnu finds Tailscale on your `PATH`, or where its installer puts
+  it, in `C:\Program Files\Tailscale`. Run `odnu phone` in PowerShell, or in a terminal
+  of Odnu's own.
 - For another phone, run `odnu phone` again.
 
 The computer has to be on and awake for the page to open.
 [`odnu server autostart`](quick-start.md) has Odnu there after a restart, and on WSL
-keeps it there with no window open.
+keeps it there with no window open. On Windows itself it isn't there yet: after a
+restart, any `odnu` command brings the page back.
 
 ## What you can do there
 

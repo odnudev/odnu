@@ -38,8 +38,8 @@ check and undo its turns or to run other agents, has a skill for that:
 - On Windows, `cargo test --release` runs the unit tests and `tests/windows.rs`, which need
   `git`. Odnu's own terminals run there in pseudo consoles (`src/conpty.rs`), and `odnu ui`
   in a console set up as a terminal (`ConsoleModes` and `Keys` in `src/sys.rs`). The
-  phone's page is Unix only for now: what it uses is behind `#[cfg(unix)]`, with a Windows
-  stand-in that says so.
+  phone's page runs there too: `odnu phone` finds Tailscale on `PATH` with the endings
+  Windows runs, or where its installer puts it.
   `pwsh tests/windows-install.ps1 PATH\TO\odnu.exe` tries `install.ps1` in Windows
   PowerShell and PowerShell 7; it puts a folder of its own on the user's `PATH` while
   it runs.
@@ -199,7 +199,7 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and a `.cmd` for each that Codex runs on Windows, three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, with a new version in its `plugin.json`, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
 | `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
-| `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, and agents in windows of their own through their hooks |
+| `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, agents in windows of their own through their hooks, and the phone's page with a stand-in Tailscale |
 | `tests/windows-install.ps1` | `install.ps1` in Windows PowerShell 5.1 and PowerShell 7, from a copy of a release served on the machine |
 
 ## Security

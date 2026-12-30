@@ -98,8 +98,11 @@ that the C runtime is inside `odnu.exe`. What they check:
   the arrow keys, opens PowerShell for `Ctrl-b c`, and leaves with `Ctrl-b d`, the
   terminals running on. One server listens for a session, and `odnu server stop` returns
   once its process is gone. `odnu wrap` runs a program as it is, and says that nothing is
-  recorded; the phone's page and `odnu server autostart` say that they aren't on Windows
-  yet.
+  recorded; `odnu server autostart` says that it isn't on Windows yet. `odnu phone` finds
+  a stand-in Tailscale on `PATH` as a `.cmd`, has it carry the page, opens the page once
+  with Windows' own way of calling `curl`, and shows a code; a phone paired with it types
+  into a program in a terminal of Odnu's own, the log keeping only how much, and
+  `odnu phone off` takes the page off Tailscale again.
 - **The Codex plugin in the real Codex** (`tests/codex/`), with a stand-in for the model;
   CI runs these on Linux with the oldest Codex the plugin is known to work with and with a
   newer one, and on a Mac with the newer. Codex takes it from the marketplace file and has its

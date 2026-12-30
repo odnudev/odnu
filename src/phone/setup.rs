@@ -66,6 +66,9 @@ pub async fn pair(client: &Client, o: Options) -> Result<i32> {
     if std::io::stdout().is_terminal()
         && let Some(code) = qr(&link)
     {
+        // Black on white: a console of Windows' draws the colours once it is asked to.
+        #[cfg(windows)]
+        crate::sys::read_sequences_out();
         outln!("Scan this with the phone's camera. Tailscale has to be on there too.\n");
         outln!("{code}");
     }
@@ -152,11 +155,11 @@ async fn said(program: &Path, args: &[&str], within: u64) -> Option<(bool, Strin
     }
 }
 
+/// A program on the `PATH`, as a shell finds it: on Windows, with one of the endings
+/// Windows runs (`PATHEXT`), such as `tailscale.exe` for `tailscale`.
 fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+    std::env::split_paths(&path).find_map(|dir| crate::sys::runnable(&dir.join(name)))
 }
 
 /// Tailscale's program on this machine, and what it says of itself. On WSL that is
@@ -172,6 +175,11 @@ async fn found(system: System) -> Option<(PathBuf, Value)> {
             "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into(),
         )),
         System::Linux => {}
+    }
+    // On Windows itself, where its installer puts it.
+    if cfg!(windows) {
+        let programs = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        all.push(programs.map(|p| p.join("Tailscale").join("tailscale.exe")));
     }
     let mut last = None;
     for program in all.into_iter().flatten().filter(|p| p.is_file()) {
@@ -352,15 +360,15 @@ fn agreed(question: &str) -> Result<bool> {
 /// phone will then either. When this computer can't open it at all, that is only said: a
 /// phone still may, such as when this one doesn't take its names from Tailscale.
 async fn reach(url: &str, port: &Value) -> bool {
-    let windows = System::here() == System::Wsl;
-    // On WSL the address is Windows' own, so Windows opens it.
-    let (curl, nowhere) = match windows {
-        true => (Some("/mnt/c/Windows/System32/curl.exe".into()), "NUL"),
-        false => (None, "/dev/null"),
+    let wsl = System::here() == System::Wsl;
+    // On WSL the address is Windows' own, so Windows opens it, with its own curl.
+    let windows = wsl || cfg!(windows);
+    let curl = match wsl {
+        true => Some(PathBuf::from("/mnt/c/Windows/System32/curl.exe")),
+        false => None,
     };
-    let curl = curl
-        .filter(|p: &PathBuf| p.is_file())
-        .or_else(|| on_path("curl"));
+    let nowhere = if windows { "NUL" } else { "/dev/null" };
+    let curl = curl.filter(|p| p.is_file()).or_else(|| on_path("curl"));
     let Some(curl) = curl else {
         return true;
     };
@@ -395,7 +403,7 @@ async fn reach(url: &str, port: &Value) -> bool {
             "200" => outln!("✓ It answers."),
             "502" | "503" | "504" => {
                 outln!("What answers there can't get to Odnu, at http://127.0.0.1:{port}.");
-                if windows {
+                if wsl {
                     outln!("{forwarding}");
                 }
                 return false;
@@ -413,7 +421,7 @@ async fn reach(url: &str, port: &Value) -> bool {
         },
         Some((false, why)) => {
             outln!("This computer can't open it yet: {why}");
-            if windows {
+            if wsl {
                 outln!("{forwarding}");
             }
         }

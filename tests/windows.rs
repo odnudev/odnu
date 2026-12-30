@@ -1,7 +1,7 @@
 //! Odnu on Windows, end to end: a real server on a named pipe, programs in terminals of its
 //! own, each in a pseudo console that its holder keeps while servers come and go, `odnu ui`
-//! in one of them, and agents in windows of their own, recorded through their hooks as the
-//! plugins run them.
+//! in one of them, agents in windows of their own, recorded through their hooks as the
+//! plugins run them, and the phone's page, set up through a stand-in Tailscale.
 //! Each test gets its own folders and server. Needs `git`. `tests/e2e.rs` has the rest, on
 //! Unix.
 #![cfg(windows)]
@@ -702,10 +702,182 @@ fn what_isnt_on_windows_yet_says_so_and_wrap_runs_the_program_as_it_is() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("doesn't record"), "{said}");
-    for args in [vec!["phone"], vec!["server", "autostart"]] {
-        let out = s.cli(&args);
-        assert!(!out.status.success(), "{args:?}");
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(said.contains("on Windows yet"), "{args:?}: {said}");
+    let out = s.cli(&["server", "autostart"]);
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("on Windows yet"), "{said}");
+}
+
+/// A stand-in Tailscale for a machine named box, run by `cmd`: what it was told goes into
+/// `tailscale-told` beside its folder, and what it serves into `tailscale-serves`.
+const TAILSCALE: &str = "@echo off\r
+setlocal\r
+set \"dir=%~dp0..\"\r
+set \"said=%~1\"\r
+if not \"%~2\"==\"\" set \"said=%said% %~2\"\r
+if not \"%~3\"==\"\" set \"said=%said% %~3\"\r
+if not \"%~4\"==\"\" set \"said=%said% %~4\"\r
+>>\"%dir%\\tailscale-told\" echo %said%\r
+if \"%said%\"==\"status --json\" goto status\r
+if \"%said%\"==\"serve status --json\" goto served\r
+if \"%~1 %~2 %~3\"==\"serve --bg --https=443\" goto serve\r
+if \"%said%\"==\"serve --https=443 off\" goto off\r
+>&2 echo stand-in tailscale: %said%\r
+exit /b 1\r
+:status\r
+echo {\"BackendState\": \"Running\", \"Self\": {\"DNSName\": \"box.tail1234.ts.net.\", \"CapMap\": {\"https\": null}}}\r
+exit /b 0\r
+:served\r
+if exist \"%dir%\\tailscale-serves\" (type \"%dir%\\tailscale-serves\") else echo {}\r
+exit /b 0\r
+:serve\r
+>\"%dir%\\tailscale-serves\" echo {\"TCP\": {\"443\": {\"HTTPS\": true}}, \"Web\": {\"box.tail1234.ts.net:443\": {\"Handlers\": {\"/\": {\"Proxy\": \"%~4\"}}}}}\r
+echo Available within your tailnet:\r
+exit /b 0\r
+:off\r
+del \"%dir%\\tailscale-serves\"\r
+exit /b 0\r
+";
+
+/// The page's address on the machine named box, as Tailscale carries it.
+const AT: &str = "box.tail1234.ts.net";
+
+/// One request to the phone's page as the page makes it there, with a phone's key if it
+/// has one: the answer's status, its head and its body.
+fn page(
+    port: u16,
+    key: Option<&(String, String)>,
+    path: &str,
+    body: &Value,
+) -> (u16, String, Value) {
+    use std::io::Read;
+    let body = body.to_string();
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {AT}\r\nOrigin: https://{AT}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some((cookie, half)) = key {
+        head += &format!("Cookie: {cookie}\r\nOdnu-Key: {half}\r\n");
     }
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(format!("{head}\r\n{body}").as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let mut byte = [0u8; 1];
+    while !answer.ends_with(b"\r\n\r\n") {
+        c.read_exact(&mut byte).expect("a whole answer");
+        answer.push(byte[0]);
+    }
+    let head = String::from_utf8(answer).unwrap();
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .map_or(0, |n| n.parse().unwrap());
+    let mut body = vec![0u8; length];
+    c.read_exact(&mut body).unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        head,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+fn odnu_phone_sets_tailscale_up_and_a_phone_paired_there_types_into_a_terminal() {
+    let s = Server::new();
+    // Tailscale and curl stand in for the real ones, first on the PATH: Odnu finds a
+    // program there as a shell does, with the endings Windows runs.
+    let desktop = s.dir.join("desktop");
+    std::fs::create_dir_all(&desktop).unwrap();
+    std::fs::write(desktop.join("tailscale.cmd"), TAILSCALE).unwrap();
+    let curl = "@echo off\r\n:next\r\nif \"%~1\"==\"\" goto done\r\n>>\"%~dp0..\\curl-told\" echo %~1\r\nshift\r\ngoto next\r\n:done\r\necho 200\r\n";
+    std::fs::write(desktop.join("curl.cmd"), curl).unwrap();
+    let path = format!("{};{}", desktop.display(), path_with_odnu());
+    let lines_of = |file: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(s.dir.join(file)).unwrap_or_default();
+        text.lines().map(|l| l.trim().to_string()).collect()
+    };
+    let errors = s.dir.join("phone-errors.txt");
+    let mut child = s
+        .cmd_of(&bin())
+        .args(["phone", "--yes", "--port", "0"])
+        .env("PATH", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut said = String::new();
+    while !said.contains("Waiting for it") {
+        let more = out.read_line(&mut said).unwrap();
+        assert!(
+            more > 0,
+            "it ended: {said}{}",
+            std::fs::read_to_string(&errors).unwrap_or_default()
+        );
+    }
+    let status: Value = serde_json::from_str(&s.ok(&["phone", "ls", "--json"])).unwrap();
+    let port = status["port"].as_u64().unwrap() as u16;
+    assert_eq!(status["url"], format!("https://{AT}"), "{status}");
+    let serve = format!("serve --bg --https=443 http://127.0.0.1:{port}");
+    let asked = "serve status --json";
+    assert_eq!(
+        lines_of("tailscale-told"),
+        ["status --json", asked, &serve, asked]
+    );
+    assert!(said.contains(&format!("tailscale {serve}")), "{said}");
+    assert!(said.contains("✓ It answers."), "{said}");
+    // Windows' curl, as Windows runs it: no file to write to, and no asking whether a
+    // certificate was taken back where nothing can be asked.
+    let curled = lines_of("curl-told");
+    let after = |arg: &str| curled.iter().skip_while(|a| *a != arg).nth(1).cloned();
+    assert_eq!(after("-o").as_deref(), Some("NUL"), "{curled:?}");
+    let checks = "--ssl-revoke-best-effort".to_string();
+    assert!(curled.contains(&checks), "{curled:?}");
+    let url = format!("https://{AT}");
+    assert_eq!(curled.last(), Some(&url), "{curled:?}");
+    // The phone types the code it was shown.
+    let words = format!("Or open https://{AT} on the phone and type ");
+    let code = &said.split_once(&words).unwrap().1[..9];
+    let (got, head, body) = page(port, None, "/pair", &json!({"code": code, "name": "Pixel"}));
+    assert_eq!(got, 200, "{head}{body}");
+    let cookie = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string();
+    let key = (cookie, body["key"].as_str().unwrap().to_string());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(rest.contains("✓ Pixel is paired"), "{rest}");
+    // It types into a program in a terminal of Odnu's own, and the log keeps only how much.
+    let id = s.cmd();
+    let typed = json!({"method": "terminal.send", "params": {
+        "id": id, "text": "echo typed on the phone", "enter": true,
+    }});
+    let (got, head, body) = page(port, Some(&key), "/rpc", &typed);
+    assert_eq!(got, 200, "{head}{body}");
+    s.shows(&id, "typed on the phone");
+    let log = s.ok(&["phone", "log"]);
+    assert!(
+        log.contains(&format!("typed 23 characters into {id}")),
+        "{log}"
+    );
+    let kept = std::fs::read_to_string(s.dir.join("state").join("default.phone.log")).unwrap();
+    assert!(!kept.contains("on the phone"), "{kept}");
+    // Off: Tailscale carries the page no more.
+    let off = s
+        .cmd_of(&bin())
+        .args(["phone", "off"])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&off.stdout);
+    assert!(said.contains("Tailscale carries it no more"), "{said}");
+    let told = lines_of("tailscale-told");
+    assert_eq!(told.last().unwrap(), "serve --https=443 off", "{told:?}");
 }

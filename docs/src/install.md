@@ -1,8 +1,8 @@
 # Install
 
 Odnu runs on Linux, WSL included, and on macOS. On Windows itself it runs too, for
-agents in windows of their own and programs in terminals of its own: [On
-Windows](#on-windows), below.
+agents in windows of their own, programs in terminals of its own and the phone's page:
+[On Windows](#on-windows), below.
 
 ```sh
 curl -fsSL https://odnu.dev/install.sh | sh   # Linux on x86_64, and macOS
@@ -62,8 +62,9 @@ the server, as on Linux. Run `odnu` in Windows Terminal or any console, and the 
 start](quick-start.md) goes as it does elsewhere: `Ctrl-b c` opens a shell, PowerShell
 unless the config names another (`shell`, [in the config](services.md)), and `odnu run --bg
 -- claude`, `odnu read` and `odnu send` work from scripts. `odnu server stop` leaves each
-program running, and the next server takes them over. The phone's page needs Linux, WSL
-or macOS for now. [Not yet](not-yet.md) has the rest.
+program running, and the next server takes them over. [`odnu phone`](phone.md) puts them
+on your phone as it does elsewhere, through Tailscale for Windows. [Not yet](not-yet.md)
+has the rest.
 
 If it won't install, write to [support@odnu.dev](mailto:support@odnu.dev) with what it
 printed.

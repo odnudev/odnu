@@ -1420,9 +1420,6 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     "`odnu phone` sets up the machine it runs on: run it there, not with --via or --machine"
                 );
             }
-            if cfg!(windows) && action.is_none() {
-                bail!("the phone's page isn't on Windows yet: run Odnu in WSL for it");
-            }
             let client = open().await?;
             use crate::phone::setup;
             match action {

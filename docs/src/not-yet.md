@@ -23,7 +23,8 @@
   Dec 29, 2026. Its own terminals and `odnu ui` run there too, a pseudo console each,
   and CI tests them on Windows, with `odnu ui` itself in one of them; nobody has used
   them there day to day yet, nor in a console other than Windows's own. The phone's page
-  needs Linux, WSL or macOS. What `odnu server autostart` sets up is
+  runs there too, and CI tests it on Windows with stand-ins for Tailscale and the phone;
+  no phone has opened it from there yet. What `odnu server autostart` sets up is
   tested without a real systemd or launchd. On WSL its Windows task has started a server
   on a real Windows 11, run by hand on Dec 20, 2026; none of it has yet been seen to
   start one at a login. Clicking a notification shows its terminal on WSL only,
