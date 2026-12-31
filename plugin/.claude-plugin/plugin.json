@@ -1,7 +1,7 @@
 {
   "name": "odnu",
   "displayName": "Odnu",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "description": "Odnu is execution infrastructure for AI coding agents. In Claude Code, it records every turn as a diff, edits made through shell commands included, to review, undo or redo, wherever Claude Code runs.",
   "author": {
     "name": "Odnu",
