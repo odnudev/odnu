@@ -660,8 +660,12 @@ page alone. A request's `Host` must be `url`'s, or `localhost` or `127.0.0.1` wi
 port, else it gets `421`. A POST must have the page's own `Origin`, and nothing may come
 from another site (`Origin`, `Sec-Fetch-Site`) or over Tailscale's Funnel
 (`Tailscale-Funnel-Request`), else `403`. All but `/pair` need both halves of the key
-`/pair` gave, one in its cookie and one in the header `Odnu-Key`, else `401`. A refusal
-is `{"refused": WHY}`.
+`/pair` gave, one in its cookie and one in the header `Odnu-Key`, else `401`. The cookie
+is `odnu-SESSION-PORT`, PORT being that of the address the page was opened at, since a
+browser sends a name's cookies to all its ports: two Odnus behind one name, such as in WSL
+and on Windows itself, keep their phones apart. One paired by 0.33.0 or before holds
+`odnu-SESSION`, read until the page renews it under the new name. A refusal is
+`{"refused": WHY}`.
 
 | request | what it does |
 |---|---|

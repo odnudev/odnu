@@ -40,7 +40,9 @@ Safari keeps, an app on the Home Screen can't see.
   reaches Odnu in WSL as long as `localhostForwarding` isn't off in `.wslconfig`.
 - On Windows itself, Odnu finds Tailscale on your `PATH`, or where its installer puts
   it, in `C:\Program Files\Tailscale`. Run `odnu phone` in PowerShell, or in a terminal
-  of Odnu's own.
+  of Odnu's own. If Odnu in WSL has a page too, give this one a port of its own,
+  `odnu phone --port 7502`: Tailscale carries it at the same name on another port, and
+  one phone can be paired with both.
 - For another phone, run `odnu phone` again.
 
 The computer has to be on and awake for the page to open.
