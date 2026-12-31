@@ -700,14 +700,14 @@ impl Phone {
         if posted && req.path == "/pair" {
             return self.pair(req, at).map(Answer::Whole);
         }
-        let Some(who) = self.held(req).and_then(|key| self.known(&key)) else {
+        let Some(who) = self.held(req, at).and_then(|key| self.known(&key)) else {
             return Err(Refused(401, "this phone isn't paired"));
         };
         match (posted, req.path.as_str()) {
             (true, "/rpc") => self.rpc(&who, req).await.map(Answer::Whole),
             (true, "/notify") => self.notify(&who, req).await.map(Answer::Whole),
             (false, "/events") => {
-                let half = req.cookie(&self.cookie_name()).unwrap_or("");
+                let half = self.half_of(req, at).unwrap_or("");
                 Ok(Answer::Events(who, self.cookie(half, at)))
             }
             (false, "/screen") => {
@@ -733,8 +733,21 @@ impl Phone {
         here.into_iter().chain(inner.saved.url.clone()).collect()
     }
 
-    fn cookie_name(&self) -> String {
-        format!("odnu-{}", self.session)
+    /// The cookie's name at `at`, one for each port. A browser keeps a name's cookies for
+    /// all its ports together, so two pages on one name, such as Odnu in WSL on Tailscale's
+    /// 443 and Odnu on Windows itself on 8443, would each overwrite the other's half of a
+    /// key, and each unpair the other's phone.
+    fn cookie_name(&self, at: &str) -> String {
+        format!("odnu-{}-{}", self.session, port_of(at))
+    }
+
+    /// The half in the cookie `req` came with. A phone paired before each port had a name
+    /// of its own (0.33.0 and before) holds it under the old one, until the page sends it
+    /// again under the new.
+    fn half_of<'a>(&self, req: &'a Request, at: &str) -> Option<&'a str> {
+        let before = format!("odnu-{}", self.session);
+        req.cookie(&self.cookie_name(at))
+            .or_else(|| req.cookie(&before))
     }
 
     /// The cookie with its half of a phone's key, for the page at `at`.
@@ -748,13 +761,13 @@ impl Phone {
         };
         format!(
             "{}={half}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_SECONDS}{secure}",
-            self.cookie_name(),
+            self.cookie_name(at),
         )
     }
 
     /// What Odnu would keep of the key that came with `req`, if both its halves did.
-    fn held(&self, req: &Request) -> Option<String> {
-        let cookie = req.cookie(&self.cookie_name())?;
+    fn held(&self, req: &Request, at: &str) -> Option<String> {
+        let cookie = self.half_of(req, at)?;
         Some(fingerprint(cookie, req.header(HALF)?))
     }
 
@@ -805,7 +818,7 @@ impl Phone {
         };
         let (cookie, page) = (half()?, half()?);
         let key = fingerprint(&cookie, &page);
-        let had = self.held(req);
+        let had = self.held(req, at);
         let mut inner = self.lock();
         let Some(code) = inner.code.as_mut().filter(|c| c.until_ms > now) else {
             inner.code = None;
@@ -1159,6 +1172,16 @@ fn forgotten(p: &Paired, now: u64) -> bool {
     now.saturating_sub(p.seen_ms) > FORGET_AFTER_MS
 }
 
+/// The port of one of the page's addresses, as a browser takes it.
+fn port_of(at: &str) -> u16 {
+    let (scheme, host) = at.split_once("://").unwrap_or(("https", at));
+    match host.rsplit_once(':') {
+        Some((_, port)) if !port.contains(']') => port.parse().unwrap_or(0),
+        _ if scheme == "http" => 80,
+        _ => 443,
+    }
+}
+
 /// Whether the page itself made this request. A browser names the page that makes one:
 /// every POST says where it comes from, and the rest say when it is another site.
 fn from_the_page(req: &Request, at: &str) -> bool {
@@ -1380,6 +1403,17 @@ mod tests {
             seen_ms: now_ms(),
             push: None,
         }
+    }
+
+    #[test]
+    fn each_of_the_pages_addresses_has_its_port() {
+        assert_eq!(port_of("https://box.tail1234.ts.net"), 443);
+        assert_eq!(port_of("https://box.tail1234.ts.net:8443"), 8443);
+        assert_eq!(port_of("http://localhost:7501"), 7501);
+        assert_eq!(port_of("http://127.0.0.1:7502"), 7502);
+        assert_eq!(port_of("http://box"), 80);
+        assert_eq!(port_of("http://[::1]:7501"), 7501);
+        assert_eq!(port_of("https://[::1]"), 443);
     }
 
     #[test]

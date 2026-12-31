@@ -10884,6 +10884,61 @@ command = ["sh", "-c", "printf '%s|%s|%s\\n' \"$ODNU_REASON\" \"$ODNU_TITLE\" \"
 /// A browser sends a cookie to whatever answers at the same name, on any port: a program
 /// an agent serves there gets this phone's. It opens nothing without the page's own half.
 #[test]
+fn two_odnus_on_one_name_keep_their_phones_apart() {
+    // A browser keeps a name's cookies for all its ports together: what one page sets, it
+    // sends to the page at the other port too. Odnu in WSL and on Windows itself are such
+    // a pair, behind one name on Tailscale.
+    let config = "[notify]\ndesktop = false\n";
+    let (one, two) = (Server::start(config), Server::start(config));
+    let mut first = phone_page(&one);
+    let mut second = phone_page(&two);
+    let a = first.pair(&phone_code(&one), "Pixel");
+    assert_eq!(a.status, 200, "{}", a.body);
+    // The same browser pairs with the other page, sending what the first one set.
+    second.cookie = first.cookie.clone();
+    let a = second.pair(&phone_code(&two), "Pixel");
+    assert_eq!(a.status, 200, "{}", a.body);
+    // What the browser keeps of it: a cookie for each name, the newer of two by one name.
+    let name = |c: &str| c.split_once('=').unwrap().0.to_string();
+    let jar = if name(&first.cookie) == name(&second.cookie) {
+        second.cookie.clone()
+    } else {
+        format!("{}; {}", first.cookie, second.cookie)
+    };
+    first.cookie = jar.clone();
+    second.cookie = jar;
+    for (phone, which) in [(&first, "first"), (&second, "second")] {
+        let a = phone.call("phone.status", json!({}));
+        assert_eq!(a.status, 200, "the {which} page: {}", a.body);
+    }
+}
+
+#[test]
+fn a_phone_paired_before_each_port_had_its_cookie_stays_paired() {
+    let s = Server::start("[notify]\ndesktop = false\n");
+    let mut phone = paired_phone(&s);
+    // The cookie by the name 0.33.0 and before gave it.
+    let (named, half) = phone
+        .cookie
+        .clone()
+        .split_once('=')
+        .map(|(n, h)| (n.to_string(), h.to_string()))
+        .unwrap();
+    assert!(named.starts_with("odnu-default-"), "{named}");
+    phone.cookie = format!("odnu-default={half}");
+    let a = phone.call("phone.status", json!({}));
+    assert_eq!(a.status, 200, "{}", a.body);
+    // The page renews it under the new name, as its stream of events opens.
+    let mut c = BufReader::new(phone.connect(&phone.head("GET", "/events", &[], 0)));
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(c.read_line(&mut head).unwrap() > 0, "{head}");
+    }
+    let renewed = format!("Set-Cookie: {named}={half};");
+    assert!(head.contains(&renewed), "{head}");
+}
+
+#[test]
 fn half_a_phones_key_opens_nothing() {
     let s = Server::start("");
     let b = paired_phone(&s);
@@ -10957,8 +11012,10 @@ fn the_page_answers_only_at_its_own_address_and_only_to_itself() {
     rebound.host = format!("evil.example:{}", b.port);
     assert_eq!(rebound.call("phone.status", json!({})).status, 421);
     assert_eq!(rebound.raw("GET", "/", &[], "").status, 421);
-    // The private network's address, once it is known, and never from the internet.
+    // The private network's address, once it is known, and never from the internet. A
+    // browser keeps there what the page sets there: the cookie named for that port.
     b.host = "box.tail1234.ts.net".into();
+    b.cookie = b.cookie.replacen(&format!("-{}=", b.port), "-443=", 1);
     let private = "Origin: https://box.tail1234.ts.net";
     assert_eq!(status(&b, &[private]), 421);
     let url = json!({"url": "https://Box.tail1234.ts.net/"});
