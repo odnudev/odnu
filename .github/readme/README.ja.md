@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## 実際の実行で Undo
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+エージェントの 2 ターン目がテストを壊しましたが、そのターンだけを元に戻すと、テストはまた通りました。途中で何かを待つことはありませんでした。レビュアーを設定していなければ、各ターンは終わった時点で自動的に残され、コマンドひとつで元に戻せる状態のままになります。これは [`scripts/demo/session.sh`](../../scripts/demo/session.sh) を実際に動かしたもので、エージェントにはダミーを使っています。
+
 ## インストール
 
 ```sh
@@ -106,6 +125,8 @@ odnu run -- claude                # codex、gemini も可
 | Ctrl-b `c` | 新しいシェル |
 | Ctrl-b `%` / `"` | 左右に分割、または上下に分割 |
 | Ctrl-b `d` | デタッチ：すべて動き続けます |
+
+続きは[クイックスタート](https://odnu.dev/docs/quick-start.html)にあります。
 
 ## 続き（英語）
 

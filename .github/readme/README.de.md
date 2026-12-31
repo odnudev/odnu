@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ In [Codex](https://odnu.dev/docs/codex.html) endet jeder solche Turn mit der Nac
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## Undo, in einem echten Lauf
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+Der zweite Turn eines Agenten hat die Tests kaputtgemacht, und als nur dieser Turn rückgängig gemacht wurde, liefen sie wieder durch. Unterwegs hat nichts gewartet: Ohne eingerichteten Reviewer wird jeder Turn automatisch behalten, sobald er endet, und bleibt nur einen Befehl vom Undo entfernt. Das ist ein echter Lauf von [`scripts/demo/session.sh`](../../scripts/demo/session.sh), mit einem simulierten Agenten.
+
 ## Installation
 
 ```sh
@@ -106,6 +125,8 @@ Gib ihm eine Aufgabe. Wenn der Turn endet, siehst du mit Ctrl-b `v` den Diff und
 | Ctrl-b `c` | Eine neue Shell |
 | Ctrl-b `%` / `"` | Nebeneinander oder übereinander teilen |
 | Ctrl-b `d` | Trennen: alles läuft weiter |
+
+Den Rest findest du im [Schnellstart](https://odnu.dev/docs/quick-start.html).
 
 ## Mehr (auf Englisch)
 

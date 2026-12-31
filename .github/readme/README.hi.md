@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## Undo, एक असली रन में
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+एक एजेंट के दूसरे टर्न ने टेस्ट तोड़ दिए, और सिर्फ़ उसी टर्न को वापस लेने से वे फिर से पास हो गए। रास्ते में कुछ भी रुका नहीं: कोई रिव्यूअर सेट न हो, तो हर टर्न ख़त्म होते ही अपने-आप रख लिया जाता है, और उसे वापस लेना बस एक कमांड दूर रहता है। यह [`scripts/demo/session.sh`](../../scripts/demo/session.sh) का एक असली रन है, एक नकली एजेंट के साथ।
+
 ## इंस्टॉल
 
 ```sh
@@ -106,6 +125,8 @@ odnu run -- claude                # या codex, gemini
 | Ctrl-b `c` | नया shell |
 | Ctrl-b `%` / `"` | दाएँ-बाएँ या ऊपर-नीचे बाँटें |
 | Ctrl-b `d` | अलग हों: सब कुछ चलता रहता है |
+
+बाक़ी सब [शुरुआत](https://odnu.dev/docs/quick-start.html) गाइड में है।
 
 ## आगे (अंग्रेज़ी में)
 

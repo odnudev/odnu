@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ En [Codex](https://odnu.dev/docs/codex.html), cada uno de esos turnos termina co
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## Undo, en una ejecución real
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+El segundo turno de un agente rompió las pruebas, y deshacer solo ese turno hizo que volvieran a pasar. Nada se quedó esperando por el camino: sin un revisor configurado, cada turno se conserva automáticamente al terminar, y deshacerlo sigue estando a un comando de distancia. Esta es una ejecución real de [`scripts/demo/session.sh`](../../scripts/demo/session.sh), con un agente simulado.
+
 ## Instalación
 
 ```sh
@@ -106,6 +125,8 @@ Pídele algo. Cuando termine el turno, pulsa Ctrl-b `v` para ver el diff y conse
 | Ctrl-b `c` | Una shell nueva |
 | Ctrl-b `%` / `"` | Dividir en vertical u horizontal |
 | Ctrl-b `d` | Salir: todo sigue en marcha |
+
+El resto está en [Primeros pasos](https://odnu.dev/docs/quick-start.html).
 
 ## Más (en inglés)
 
