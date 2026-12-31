@@ -5,18 +5,18 @@
   </picture>
 </h1>
 
-<h3 align="center">Infraestrutura de execução para agentes de código com IA.</h3>
+<h3 align="center">Infraestrutura de execução para agentes de programação com IA.</h3>
 
 <p align="center">
-  Uma única integração para executar, observar, revisar e recuperar as execuções dos seus agentes.
+  Uma só integração para executar, observar, revisar e recuperar execuções de agentes.
 </p>
 
 <p align="center">
-  <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
-  <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
-  <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
-  <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
+  <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Versão no crates.io"></a>
+  <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI na main"></a>
+  <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Documentação em odnu.dev"></a>
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Roda em Linux, macOS e WSL">
+  <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="Licença: MIT ou Apache-2.0"></a>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
   <a href="https://odnu.dev/docs/">Documentação</a> ·
   <a href="https://odnu.dev/docs/quick-start.html">Início rápido</a> ·
   <a href="https://odnu.dev/blog/">Blog</a> ·
-  <a href="https://github.com/odnudev/odnu/releases">Versões</a> ·
+  <a href="https://github.com/odnudev/odnu/releases">Lançamentos</a> ·
   <a href="https://x.com/odnudev">X</a>
 </p>
 
@@ -44,31 +44,50 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 
 ## Por que o Odnu
 
-**Um agente de código pode fazer dez turnos de bom trabalho e um ruim. Com o Odnu, você mantém os dez e desfaz esse um.**
+**Um agente de programação pode fazer dez turnos de bom trabalho e um ruim. Com o Odnu, você fica com os dez e desfaz só o ruim.**
 
-- **Cada turno é registrado.** O Odnu captura cada turno de um agente assim que ele termina: o prompt, as mudanças nos arquivos e os comandos. Edições feitas pelo shell também contam, incluindo mudanças de subagentes que os checkpoints comuns dos agentes podem deixar passar.
-- **Desfaça um turno, não a sessão.** Cada turno é o seu próprio diff. Desfazer restaura apenas os arquivos daquele turno, sem mexer no resto do trabalho. Se você editou algum deles desde então, o Odnu não toca em nada.
-- **Uma única fila de revisão para todos os agentes.** Claude Code, Codex e Gemini CLI, juntos no mesmo lugar. Cada turno tem seu prompt, diff, comandos e o seu veredito. Revise o trabalho de todos os agentes sem alternar entre os históricos de cada um.
-- **Seus agentes continuam rodando.** Feche o terminal, reinicie o Odnu, atualize-o ou recupere-o de uma falha: seus agentes em execução e as sessões deles continuam lá.
-- **Saiba qual agente precisa de você.** Os agentes informam o próprio status por OSC 7501 quando têm suporte. O Odnu deduz o status dos que não informam. Receba notificações e revise, mantenha ou desfaça pelo celular com `odnu phone`, pela sua própria rede privada. [Como](https://odnu.dev/docs/phone.html).
-- **Se encaixa no jeito como você já trabalha.** Continue com o tmux ou o Herdr. Use `odnu wrap -- claude` para registrar turnos em qualquer painel sem mudar a tela dele ([como](https://odnu.dev/docs/wrap.html)). Use os plugins para Claude Code e Codex para ter Desfazer por turno direto no seu agente ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Rode em um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quando precisar de isolamento.
-- **Seu repositório continua sendo seu.** O Odnu guarda os snapshots como árvores do Git sob uma ref própria. Suas branches, o HEAD, o índice e o estado da árvore de trabalho ficam intactos.
+- **Cada turno é registrado.** O Odnu registra cada turno ao terminar: o prompt, as alterações nos arquivos e os comandos. Alterações feitas via shell também entram, inclusive as de subagentes, que os checkpoints usuais dos agentes podem não capturar.
+- **Desfaça um turno, não a sessão.** Cada turno tem seu próprio diff. O undo restaura só os arquivos daquele turno, sem afetar o restante do trabalho. Se você tiver editado algum deles depois, o Odnu não altera nada.
+- **Uma única fila de revisão para todos os agentes.** Claude Code, Codex e Gemini CLI, todos num só lugar. Cada turno tem seu prompt, diff, comandos e a sua decisão. Revise o trabalho de todos os agentes sem ficar alternando entre os históricos deles.
+- **Seus agentes continuam rodando.** Feche o terminal, reinicie o Odnu, atualize-o, ou mesmo se ele travar: os agentes em execução e suas sessões continuam ativos.
+- **Saiba qual agente precisa de você.** Os agentes informam o próprio status via OSC 7501, quando o suportam. Nos demais, o Odnu infere o status. Seja avisado e, pelo celular, revise e escolha manter ou desfazer com `odnu phone`, na sua rede privada. [Como](https://odnu.dev/docs/phone.html).
+- **Cabe no fluxo que você já usa.** Continue com o tmux ou o Herdr. Use `odnu wrap -- claude` para registrar turnos em qualquer painel sem alterar o que aparece na tela ([como](https://odnu.dev/docs/wrap.html)). Use os plugins para Claude Code e Codex para desfazer por turno direto no agente ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Use um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quando precisar de isolamento.
+- **Seu repositório continua sendo seu.** O Odnu guarda os snapshots como trees do Git, numa ref própria dele. Suas branches, o HEAD, o índice e o estado da working tree permanecem intocados.
 
 ## Undo, dentro do Claude Code e do Codex
 
-![O Claude Code em um terminal. Três turnos terminam cada um com os arquivos que mudaram e um botão Undo, e um painel ao lado da conversa mostra o diff do segundo.](../../docs/src/claude-code.png)
+![O Claude Code em um terminal. Três turnos, cada um terminando com os arquivos alterados e um botão Undo; um painel ao lado da conversa mostra o diff do segundo.](../../docs/src/claude-code.png)
 
-Com o [plugin do Odnu](https://odnu.dev/docs/claude-code.html), cada turno que mudou arquivos termina com um Undo, no mesmo Claude Code que você já usa. Um clique desfaz esse turno, mesmo um que você interrompeu no meio, e mantém todos os outros. [Instale o Odnu](#instalação) e depois envie isto no Claude Code:
+Com o [plugin do Odnu](https://odnu.dev/docs/claude-code.html), cada turno que alterou arquivos termina com um Undo, no mesmo Claude Code que você já usa. Um clique desfaz esse turno — inclusive um interrompido no meio — e preserva os demais. [Instale o Odnu](#instalação) e depois envie o comando abaixo no Claude Code:
 
 ```text
 /plugin install odnu --marketplace odnudev/odnu
 ```
 
-No [Codex](https://odnu.dev/docs/codex.html), cada turno desses termina com a mensagem que o desfaz, como `odnu undo 3`:
+No [Codex](https://odnu.dev/docs/codex.html), cada turno desses termina com o comando para desfazê-lo, como `odnu undo 3`:
 
 ```sh
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
+
+## Undo numa execução real
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+O segundo turno do agente quebrou os testes, e desfazer só esse turno os fez passar de novo. Nada ficou esperando no caminho: sem um revisor configurado, cada turno se mantém ao terminar e continua a um comando de distância do undo. Esta é uma execução real de [`scripts/demo/session.sh`](../../scripts/demo/session.sh), com um agente de mentira.
 
 ## Instalação
 
@@ -76,7 +95,7 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 curl -fsSL https://odnu.dev/install.sh | sh
 ```
 
-Para Linux em x86_64, incluindo WSL, e macOS. O script confere o download com os checksums da versão e coloca o `odnu` em `~/.local/bin`: [leia antes](../../install.sh). No Windows, no PowerShell, este faz o mesmo e ainda coloca o `odnu` no seu `PATH`: [leia antes](../../install.ps1), e veja [o que o Odnu faz no Windows por enquanto](https://odnu.dev/docs/install.html#on-windows).
+Linux x86_64 (incluindo WSL) e macOS. O script verifica o download pelos checksums da release e instala o `odnu` em `~/.local/bin`: [leia antes](../../install.sh). No Windows, no PowerShell, o comando abaixo faz o mesmo e ainda adiciona o `odnu` ao seu `PATH`: [leia antes](../../install.ps1), e veja [o que o Odnu faz no Windows por enquanto](https://odnu.dev/docs/install.html#on-windows).
 
 ```powershell
 irm https://odnu.dev/install.ps1 | iex
@@ -86,7 +105,7 @@ Ou:
 
 ```sh
 brew install odnudev/tap/odnu     # Homebrew no Linux e no macOS
-cargo install odnu --locked       # onde o Rust compilar
+cargo install odnu --locked       # em qualquer lugar onde o Rust compile
 ```
 
 ## Início rápido
@@ -96,21 +115,23 @@ cd ~/code/my-project              # um repositório git
 odnu run -- claude                # ou codex, gemini
 ```
 
-Peça alguma coisa. Quando o turno terminar, pressione Ctrl-b `v` para ver o diff e manter ou desfazer. Rode só `odnu` para voltar a tudo o que está rodando.
+Peça uma tarefa. Quando o turno terminar, aperte Ctrl-b `v` para ver o diff e manter ou desfazer. Execute apenas `odnu` para voltar a tudo o que está rodando.
 
 | Teclas | |
 |---|---|
 | Ctrl-b `v` | A fila de revisão: `y` mantém um turno, `u` desfaz |
-| Ctrl-b `a` | Ir para o próximo agente que precisa de você |
-| Ctrl-b `b` | O quadro: todos os terminais e o que cada um precisa |
+| Ctrl-b `a` | Pula para o próximo agente que precisa de você |
+| Ctrl-b `b` | A visão geral: todos os terminais e o que cada um precisa |
 | Ctrl-b `c` | Um novo shell |
-| Ctrl-b `%` / `"` | Dividir lado a lado ou em cima e embaixo |
-| Ctrl-b `d` | Sair: tudo continua rodando |
+| Ctrl-b `%` / `"` | Divide em painéis lado a lado, ou um sobre o outro |
+| Ctrl-b `d` | Desanexa (detach): tudo continua rodando |
 
-## Mais (em inglês)
+O [início rápido](https://odnu.dev/docs/quick-start.html) traz o restante.
+
+## Restante (em inglês)
 
 - [Comparação com outras ferramentas](../../README.md#how-it-compares)
 - [Documentação](../../README.md#documentation)
 - [Ajuda](../../README.md#help)
 
-Tradução do [README em inglês](../../README.md), que prevalece se houver diferenças. [Correções são bem-vindas](https://github.com/odnudev/odnu/issues).
+Tradução do [README em inglês](../../README.md), que vale em caso de divergência. [Correções são bem-vindas](https://github.com/odnudev/odnu/issues/85).
