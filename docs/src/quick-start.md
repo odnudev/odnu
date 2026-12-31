@@ -4,9 +4,9 @@
 odnu                          # the TUI; starts the server if needed
 ```
 
-Claude Code or Codex in a window you already have open can stay there: a plugin
-([Claude Code](claude-code.md), [Codex](codex.md)) records its turns, and ends each that
-changed files with a way to undo it.
+Claude Code, Codex or Copilot CLI in a window you already have open can stay there: a plugin
+([Claude Code](claude-code.md), [Codex](codex.md), [Copilot CLI](copilot.md)) records its
+turns, and has a way to undo each that changed files.
 
 In the TUI, press **Ctrl-b** then:
 

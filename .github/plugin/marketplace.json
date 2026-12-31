@@ -1,0 +1,15 @@
+{
+  "name": "odnu",
+  "owner": {
+    "name": "Odnu",
+    "url": "https://github.com/odnudev"
+  },
+  "plugins": [
+    {
+      "name": "odnu",
+      "source": "./copilot-plugin",
+      "description": "Execution infrastructure for AI coding agents, in Copilot CLI: every turn recorded as a diff to review, undo or redo.",
+      "version": "1.0.0"
+    }
+  ]
+}

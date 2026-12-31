@@ -1,0 +1,21 @@
+{
+  "name": "odnu",
+  "version": "1.0.0",
+  "description": "Odnu is execution infrastructure for AI coding agents. In Copilot CLI, it records every turn as a diff, edits made through shell commands included, to review, undo or redo.",
+  "author": {
+    "name": "Odnu",
+    "url": "https://github.com/odnudev"
+  },
+  "homepage": "https://odnu.dev",
+  "repository": "https://github.com/odnudev/odnu",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "undo",
+    "diff",
+    "checkpoint",
+    "review",
+    "git",
+    "turns",
+    "agents"
+  ]
+}

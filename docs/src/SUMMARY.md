@@ -12,6 +12,7 @@
   - [A reviewer agent](reviewer-agent.md)
 - [Claude Code, in any window](claude-code.md)
 - [Codex, in any window](codex.md)
+- [Copilot CLI, in any window](copilot.md)
 - [Alongside Herdr, tmux, or any terminal](wrap.md)
 - [Agents in Docker Sandboxes](sandboxes.md)
 - [Termaxa, if you want it](termaxa.md)

@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **Passt dazu, wie du schon arbeitest.** Bleib bei tmux oder Herdr. Mit `odnu wrap -- claude` zeichnest du in jedem Pane Turns auf, ohne seinen Bildschirm zu verändern ([so geht’s](https://odnu.dev/docs/wrap.html)). Mit den Plugins für Claude Code und Codex bekommst du Undo für einzelne Turns direkt in deinem Agenten ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Starte ihn in einer [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), wenn du Isolation brauchst.
 - **Dein Repository bleibt deins.** Odnu speichert Snapshots als Git-Trees unter einer eigenen Ref. Deine Branches, HEAD, der Index und der Zustand des Arbeitsverzeichnisses bleiben unberührt.
 
-## Undo, direkt in Claude Code und Codex
+## Undo, direkt in Claude Code, Codex und Copilot CLI
 
 ![Claude Code in einem Terminal. Drei Turns enden jeweils mit den geänderten Dateien und einem Undo-Knopf, und ein Bereich daneben zeigt den Diff des zweiten.](../../docs/src/claude-code.png)
 
@@ -68,6 +68,12 @@ In [Codex](https://odnu.dev/docs/codex.html) endet jeder solche Turn mit der Nac
 
 ```sh
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
+```
+
+In [Copilot CLI](https://odnu.dev/docs/copilot.html) macht `/odnu:undo` den letzten Turn rückgängig, der Dateien geändert hat, und `/odnu:turns` listet die Turns auf:
+
+```sh
+copilot plugin marketplace add odnudev/odnu && copilot plugin install odnu@odnu
 ```
 
 ## Undo, in einem echten Lauf

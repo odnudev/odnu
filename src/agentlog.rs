@@ -29,6 +29,12 @@
 //! time a call's status changes. Neither agent names its log anywhere a terminal could
 //! look, so a turn's log is the one written while the turn ran, by the agent in the
 //! terminal's process session, that holds the turn's prompt.
+//! Copilot CLI (1.0.129) keeps a log per session, `<config>/session-state/<id>/events.jsonl`,
+//! `<config>` being `$COPILOT_HOME` or `~/.copilot`, which its hooks name at a turn's end.
+//! Each line has a `type`, a `timestamp` and its `data`: `session.start` has the folder
+//! (`context.cwd`), `user.message` the prompt, and a call is a `tool.execution_start` with its
+//! `toolCallId`, `toolName` and `arguments`, then a `tool.execution_complete` that says how it
+//! went (`success`, and a command's `shellExecution.exitCode`).
 //!
 //! None of this is a documented interface. If it changes, turns lose the list of what
 //! they ran, and nothing else.
@@ -261,6 +267,38 @@ pub(crate) fn codex_daemon(log: &Path) -> Option<u32> {
     })
 }
 
+/// Whether a log has a line from `at` (RFC 3339) or later. Copilot CLI writes its log a
+/// moment after the fact, and the hook at its turn's end is logged as it starts.
+pub(crate) fn caught_up(log: &Path, at: &str) -> bool {
+    let Some(at) = parse_time(at) else {
+        return true;
+    };
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return false;
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if file
+        .seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct Line {
+        timestamp: String,
+    }
+    let whole = tail.rsplit(|b| *b == b'\n').skip(1);
+    let mut lines = whole.filter_map(|l| serde_json::from_slice::<Line>(l).ok());
+    lines
+        .next()
+        .and_then(|l| parse_time(&l.timestamp))
+        .is_some_and(|last| last >= at)
+}
+
 /// Whether the agent went on after `since_ms`: its log, read from byte `from` on, has
 /// something it said, or a call that began or ended, from after then.
 pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
@@ -298,6 +336,8 @@ pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
         .any(|l| {
             let went = match l.kind.as_str() {
                 "assistant" | "user" | "call-started" => true,
+                // Copilot CLI's: a call that began or ended, or what it said.
+                "tool.execution_start" | "tool.execution_complete" | "assistant.message" => true,
                 "event_msg" | "response_item" => CODEXS.contains(&l.payload.kind.as_str()),
                 _ => false,
             };
@@ -722,8 +762,8 @@ impl File {
     }
 }
 
-/// What a Codex or Gemini CLI line holds that matters here.
-const OTHER_NEEDLES: [&[u8]; 8] = [
+/// What a Codex, Gemini CLI or Copilot CLI line holds that matters here.
+const OTHER_NEEDLES: [&[u8]; 11] = [
     b"\"function_call",
     b"\"custom_tool_call",
     b"\"local_shell_call\"",
@@ -732,10 +772,13 @@ const OTHER_NEEDLES: [&[u8]; 8] = [
     b"\"user_message\"",
     b"\"toolCalls\"",
     b"\"type\":\"user\"",
+    b"\"type\":\"session.start\"",
+    b"\"type\":\"user.message\"",
+    b"\"type\":\"tool.execution_",
 ];
 
 impl File {
-    /// A line of a Codex rollout or a Gemini CLI chat.
+    /// A line of a Codex rollout, a Gemini CLI chat or a Copilot CLI log.
     fn take_other(&mut self, line: &[u8]) {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return;
@@ -748,6 +791,25 @@ impl File {
             Some("response_item") => self.codex_item(&v["payload"], at_ms),
             Some("event_msg") => self.codex_event(&v["payload"], at_ms),
             Some("gemini") => self.gemini_calls(&v["toolCalls"], at_ms),
+            Some("session.start") => {
+                self.cwd = v["data"]["context"]["cwd"].as_str().map(String::from);
+            }
+            Some("user.message") => {
+                let text = v["data"]["content"].as_str().unwrap_or("").trim();
+                if !text.is_empty() {
+                    self.prompts.push((at_ms, text.to_string()));
+                }
+            }
+            Some("tool.execution_start") => {
+                let d = &v["data"];
+                let (Some(id), Some(tool)) = (d["toolCallId"].as_str(), d["toolName"].as_str())
+                else {
+                    return;
+                };
+                let what = what_of(tool, &d["arguments"]);
+                self.call(id.to_string(), id, tool, what, at_ms);
+            }
+            Some("tool.execution_complete") => self.copilot_done(&v["data"]),
             // Claude Code's prompts are `user` entries too, with a `message`.
             Some("user") if v.get("message").is_none() => self.gemini_user(&v["content"], at_ms),
             Some("user") if v["isMeta"] != true && v["isSidechain"] != true => {
@@ -766,6 +828,33 @@ impl File {
             }
             _ => {}
         }
+    }
+
+    /// How one of Copilot CLI's calls went. A command that ran and failed went well as a
+    /// call: its exit code says it failed.
+    fn copilot_done(&mut self, d: &Value) {
+        let Some(id) = d["toolCallId"].as_str() else {
+            return;
+        };
+        let out = d["result"]["content"].as_str().unwrap_or("");
+        // What Copilot adds to a command's output: `<shellId: 0 completed with exit code 1>`.
+        let out = out
+            .rsplit_once("<shellId:")
+            .map_or(out, |(printed, _)| printed);
+        let out = result_text(&Value::String(out.trim().to_string()));
+        let error = match (
+            d["success"].as_bool(),
+            d["shellExecution"]["exitCode"].as_i64(),
+        ) {
+            (Some(false), _) => {
+                let said = d["error"]["message"].as_str().map(str::trim);
+                let said = said.filter(|m| !m.is_empty()).unwrap_or(&out);
+                Some(shown(said.as_bytes(), ERROR_MAX))
+            }
+            (_, Some(code)) if code != 0 => Some(with_output(&format!("exit code {code}"), &out)),
+            _ => None,
+        };
+        self.results.insert(id.to_string(), error);
     }
 
     fn call(&mut self, key: String, id: &str, tool: &str, what: String, at_ms: u64) {
@@ -1233,8 +1322,10 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
             };
             command.trim().replace('\n', " ⏎ ")
         }
-        // Gemini CLI.
-        "run_shell_command" => s("command").trim().replace('\n', " ⏎ "),
+        // Gemini CLI, and Copilot CLI's shells.
+        "run_shell_command" | "bash" | "powershell" => s("command").trim().replace('\n', " ⏎ "),
+        // Copilot CLI's files.
+        "view" | "create" | "edit" => s("path"),
         "write_file" | "replace" | "read_file" => ["file_path", "absolute_path", "path"]
             .iter()
             .find_map(|k| input[*k].as_str())
@@ -1245,7 +1336,7 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
             .find_map(|k| input[*k].as_str())
             .unwrap_or("")
             .to_string(),
-        "glob" | "grep_search" | "search_file_content" => {
+        "glob" | "grep" | "grep_search" | "search_file_content" => {
             match ["dir_path", "path"]
                 .iter()
                 .find_map(|k| input[*k].as_str())
@@ -1255,10 +1346,14 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
                 None => s("pattern"),
             }
         }
-        "web_fetch" => s("prompt"),
+        // Gemini CLI's asks a question of a page, Copilot CLI's names it.
+        "web_fetch" => match input["url"].as_str() {
+            Some(url) => url.to_string(),
+            None => s("prompt"),
+        },
         "google_web_search" => s("query"),
-        "Agent" | "Task" => s("description"),
-        "Skill" => ["skill", "name", "command"]
+        "Agent" | "Task" | "task" => s("description"),
+        "Skill" | "skill" => ["skill", "name", "command"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .unwrap_or("")
@@ -1319,6 +1414,9 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
             | "replace"
             | "read_file"
             | "apply_patch"
+            | "view"
+            | "create"
+            | "edit"
     );
     if let Some(rest) = root
         .filter(|_| file_tool)
@@ -2575,6 +2673,92 @@ mod tests {
                 (T0 + 1700, "and test it".to_string())
             ]
         );
+    }
+
+    /// A line of Copilot CLI's log, as 1.0.129 writes it.
+    fn copilot(ms: u64, kind: &str, data: Value) -> Value {
+        json!({"type": kind, "data": data, "id": "e1", "timestamp": at(ms), "parentId": null})
+    }
+
+    #[test]
+    fn a_copilot_log_gives_calls_results_prompts_and_its_folder() {
+        let d = dir();
+        let root = d.join("repo");
+        let log = d.join("events.jsonl");
+        let started = |ms, id: &str, tool: &str, arguments: Value| {
+            let data =
+                json!({"toolCallId": id, "toolName": tool, "arguments": arguments, "turnId": "0"});
+            copilot(ms, "tool.execution_start", data)
+        };
+        let ran = |ms, id: &str, code: i64, out: &str| {
+            let out = format!("{out}\n<shellId: 0 completed with exit code {code}>");
+            let data = json!({
+                "toolCallId": id, "success": true, "shellExecution": {"exitCode": code},
+                "result": {"content": out, "structuredContent": {"shellId": "0"}},
+            });
+            copilot(ms, "tool.execution_complete", data)
+        };
+        let context = json!({"context": {"cwd": root.display().to_string()}});
+        append(
+            &log,
+            &[
+                copilot(0, "session.start", context),
+                copilot(1000, "user.message", json!({"content": "Add a header"})),
+                started(
+                    1100,
+                    "c1",
+                    "bash",
+                    json!({"command": "cat old.txt", "description": "Read"}),
+                ),
+                ran(1200, "c1", 1, "cat: old.txt: No such file or directory"),
+                started(
+                    1300,
+                    "c2",
+                    "create",
+                    json!({"path": root.join("header.html"), "file_text": "<h1>Tea</h1>"}),
+                ),
+                copilot(
+                    1301,
+                    "tool.execution_complete",
+                    json!({"toolCallId": "c2", "success": true, "result": {"content": "Created file"}}),
+                ),
+                started(
+                    1400,
+                    "c3",
+                    "edit",
+                    json!({"path": root.join("header.html"), "old_str": "Tea", "new_str": "Tea house"}),
+                ),
+                copilot(
+                    1401,
+                    "tool.execution_complete",
+                    json!({"toolCallId": "c3", "success": false, "error": {"message": "No match found"}}),
+                ),
+                copilot(1500, "user.message", json!({"content": "and the footer"})),
+            ],
+        );
+        let mut logs = Logs::default();
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            [
+                "✗ bash cat old.txt",
+                "create header.html",
+                "✗ edit header.html"
+            ]
+        );
+        assert_eq!(
+            calls[0].error.as_deref(),
+            Some("exit code 1 · cat: old.txt: No such file or directory")
+        );
+        assert_eq!(calls[1].ok, Some(true));
+        assert_eq!(calls[2].error.as_deref(), Some("No match found"));
+        let file = &logs.files[&log];
+        assert_eq!(file.cwd.as_deref(), Some(root.to_str().unwrap()));
+        let prompts = [(T0 + 1000, "Add a header"), (T0 + 1500, "and the footer")];
+        let prompts = prompts.map(|(at, p)| (at, p.to_string()));
+        assert_eq!(file.prompts, prompts);
+        assert!(went_on(&log, 0, T0 + 1300));
+        assert!(!went_on(&log, 0, T0 + 1401));
     }
 
     #[test]

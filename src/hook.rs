@@ -1,7 +1,7 @@
 //! `odnu hook AGENT`: what an agent's own hooks run, so that an agent in a window of its
 //! own (a terminal, an editor, an app) has its turns recorded as one in Odnu's terminals
-//! has (`agent.event`). The plugins for Claude Code (`plugin/`) and for Codex
-//! (`codex-plugin/`) run it.
+//! has (`agent.event`). The plugins for Claude Code (`plugin/`), Codex (`codex-plugin/`) and
+//! Copilot CLI (`copilot-plugin/`) run it.
 //!
 //! It never gets in the agent's way. Whatever goes wrong, it exits with 0 and says
 //! nothing, and a prompt waits for it a few seconds at most.
@@ -29,8 +29,8 @@ const FILES_MAX: usize = 10;
 const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code and Codex set for one run of a hook.
-const HOOKS_OWN: [&str; 14] = [
+/// How the variables begin that Claude Code, Codex and Copilot CLI set for a hook.
+const HOOKS_OWN: [&str; 18] = [
     "AI_AGENT",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_",
@@ -43,6 +43,10 @@ const HOOKS_OWN: [&str; 14] = [
     "CLAUDE_PLUGIN_",
     "CLAUDE_PROJECT_DIR",
     "COLUMNS",
+    "COPILOT_CLI",
+    "COPILOT_HOOK_",
+    "COPILOT_PLUGIN_",
+    "COPILOT_PROJECT_DIR",
     "LINES",
     "PLUGIN_",
 ];
@@ -77,6 +81,15 @@ static CODEX: Agent = Agent {
     command: "odnu ",
 };
 
+/// Copilot CLI has each of a plugin's skills as a slash command, `/odnu:undo`.
+static COPILOT: Agent = Agent {
+    app: "copilot",
+    name: "copilot",
+    program: "Copilot CLI",
+    called: "Copilot",
+    command: "/odnu:",
+};
+
 /// The hook's command: the event on standard input, the answer on standard output.
 pub async fn run(agent: &str, session: &str) {
     let mut text = String::new();
@@ -88,6 +101,7 @@ pub async fn run(agent: &str, session: &str) {
         match agent {
             "claude-code" if !codexs(&event) => claude_code(&event, session).await,
             "codex" => codex(&event, session).await,
+            "copilot" => copilot(&event, session).await,
             _ => None,
         }
     };
@@ -95,8 +109,28 @@ pub async fn run(agent: &str, session: &str) {
     // Codex's plugin takes no answer to a first event for an Odnu too old to know Codex.
     let first = agent == "codex" && event["hook_event_name"] == "SessionStart";
     if let Some(answer) = answer.ok().flatten().or(first.then(|| json!({}))) {
-        outln!("{answer}");
+        match agent {
+            "copilot" => outln!("{}", ascii(&answer)),
+            _ => outln!("{answer}"),
+        }
     }
+}
+
+/// JSON with each character past ASCII written as an escape. On Windows, Copilot CLI's hooks
+/// run in PowerShell, which passes a program's output on in a code page of its own.
+fn ascii(v: &Value) -> String {
+    let mut out = String::new();
+    for c in v.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        let mut units = [0u16; 2];
+        for unit in c.encode_utf16(&mut units) {
+            out.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    out
 }
 
 /// Codex waits for three seconds at most when a turn is interrupted or a conversation ends,
@@ -268,6 +302,131 @@ async fn codex(e: &Value, session: &str) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// One of Copilot CLI's events, and what to tell it back, if anything. The plugin takes them
+/// by Claude Code's names, which come with Claude Code's fields, but for `Notification`, which
+/// keeps its own. Of what a hook answers, Copilot shows why it held a prompt back, and gives
+/// its model `additionalContext`. Nothing else shows.
+async fn copilot(e: &Value, session: &str) -> Option<Value> {
+    let place = Place {
+        agent: &COPILOT,
+        pid: agent_above()?,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &COPILOT,
+        shown: Shown::Plain,
+    };
+    let log = copilot_log(e, copilot_config().as_deref());
+    let asks = match e["hook_event_name"] == "UserPromptSubmit" {
+        true => copilot_asks(e["prompt"].as_str().unwrap_or("")),
+        false => None,
+    };
+    if let Some(asked) = asks {
+        // Copilot tells no hook of a turn stopped with Ctrl-C. One still open when a message
+        // can be sent was stopped, and is the one meant.
+        if let Some(client) = place.server(false).await {
+            let stopped = json!({
+                "app": COPILOT.app, "name": COPILOT.name, "pid": place.pid,
+                "terminal": place.terminal, "event": "idle", "cwd": e["cwd"], "log": log,
+            });
+            let _ = client.call("agent.event", stopped).await;
+        }
+        if let Some(reason) = command(&place, &asked, e, how).await {
+            return Some(json!({"decision": "block", "reason": reason}));
+        }
+    }
+    let said = copilot_says(e)?;
+    let starts = matches!(said.event, "start" | "prompt");
+    let client = place.server(starts).await?;
+    // What the turn ran is read from the log as it ends.
+    if let (Some(log), Some(at), "done") = (&log, e["timestamp"].as_str(), said.event) {
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !agentlog::caught_up(log, at) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let asked = json!({
+        "app": COPILOT.app, "name": COPILOT.name, "pid": place.pid, "terminal": place.terminal,
+        "event": said.event, "text": said.text, "kind": said.kind, "cwd": e["cwd"], "log": log,
+    });
+    let answer = client.call("agent.event", asked).await.ok()?;
+    match said.event {
+        "prompt" => news(&answer).map(|news| json!({ "additionalContext": news })),
+        _ => None,
+    }
+}
+
+/// What Copilot CLI's prompt asks of Odnu: `/odnu:undo 2` as it was typed, or one of the
+/// plugin's skills as Copilot hands it to its model, in a window of its own: the skill's text
+/// after a line that names it, the first line of the text `/odnu:undo 2` in backticks.
+fn copilot_asks(prompt: &str) -> Option<String> {
+    if let Some(asked) = prompt.trim().strip_prefix(COPILOT.command) {
+        return Some(asked.trim().to_string());
+    }
+    let named = prompt
+        .lines()
+        .next()?
+        .contains(&format!("\"{}", COPILOT.command));
+    if !named || !prompt.contains("<skill-context name=") {
+        return None;
+    }
+    let asked = prompt.lines().find_map(|line| {
+        let line = line.trim().strip_prefix('`')?.strip_suffix('`')?;
+        line.strip_prefix(COPILOT.command)
+    })?;
+    Some(asked.trim().to_string())
+}
+
+/// Copilot CLI's events, as `agent.event` takes them. It tells a hook of a permission before
+/// it asks for one, and asks nobody where all is allowed: the notification that it asks is the
+/// one that says it waits. An error says nothing of the turn: Copilot tries again, and where it
+/// gives up, the next prompt ends the turn.
+fn copilot_says(e: &Value) -> Option<Said> {
+    let said = |event, text: Option<&str>| Said {
+        event,
+        text: text
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from),
+        ..Said::default()
+    };
+    Some(match e["hook_event_name"].as_str()? {
+        "SessionStart" => said("start", None),
+        "UserPromptSubmit" => said("prompt", e["prompt"].as_str()),
+        "Notification" if e["notification_type"] == "permission_prompt" => Said {
+            kind: Some("permission"),
+            ..said("blocked", e["message"].as_str())
+        },
+        "Stop" => said("done", None),
+        "SessionEnd" => said("exit", None),
+        _ => return None,
+    })
+}
+
+/// Copilot CLI's log of a session, `<config>/session-state/<id>/events.jsonl`. Only the end of
+/// a turn names it, and when its first prompt comes the file may not be written yet: the
+/// session's folder is there.
+fn copilot_log(e: &Value, config: Option<&Path>) -> Option<PathBuf> {
+    if let Some(named) = e["transcript_path"].as_str() {
+        return Some(PathBuf::from(named));
+    }
+    let id = e["session_id"].as_str()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if id.is_empty() || id.len() > 64 || !id.chars().all(plain) {
+        return None;
+    }
+    let session = config?.join("session-state").join(id);
+    session.is_dir().then(|| session.join("events.jsonl"))
+}
+
+/// Where Copilot CLI keeps its files: `$COPILOT_HOME`, or `~/.copilot`.
+fn copilot_config() -> Option<PathBuf> {
+    let own = std::env::var_os("COPILOT_HOME").filter(|h| !h.is_empty());
+    own.map(PathBuf::from)
+        .or_else(|| Some(home()?.join(".copilot")))
 }
 
 /// What Codex's prompt asks of Odnu: `odnu undo`, `odnu undo 2`, or the same as one of the
@@ -952,6 +1111,75 @@ mod tests {
             let e = json!({"hook_event_name": "SessionEnd", "reason": reason});
             assert_eq!(says(e), None, "{reason}");
         }
+    }
+
+    #[test]
+    fn copilots_events_say_where_its_turn_is_and_when_it_asks() {
+        let says = |e: Value| copilot_says(&e).map(|s| (s.event, s.text, s.kind));
+        let asked = json!({"hook_event_name": "UserPromptSubmit", "prompt": " Fix it\n"});
+        assert_eq!(says(asked), Some(("prompt", Some("Fix it".into()), None)));
+        // As Copilot CLI 1.0.129 sends it when it asks you, after a permissionRequest that it
+        // sends all the same where all is allowed.
+        let asks = json!({
+            "sessionId": "e479eb3f", "cwd": "/tmp/app", "hook_event_name": "Notification",
+            "title": "Permission needed", "notification_type": "permission_prompt",
+            "message": "Run command: echo hi > header.html",
+        });
+        let wanted = Some("Run command: echo hi > header.html".to_string());
+        assert_eq!(says(asks), Some(("blocked", wanted, Some("permission"))));
+        let idle = json!({"hook_event_name": "Notification", "notification_type": "idle"});
+        assert_eq!(says(idle), None);
+        for (event, want) in [
+            ("SessionStart", Some("start")),
+            ("Stop", Some("done")),
+            ("SessionEnd", Some("exit")),
+            // Copilot tries again after each, and says nothing when it gives up.
+            ("ErrorOccurred", None),
+            ("PreToolUse", None),
+        ] {
+            let got = says(json!({"hook_event_name": event})).map(|s| s.0);
+            assert_eq!(got, want, "{event}");
+        }
+        let early = json!({"hookName": "permissionRequest", "toolName": "bash"});
+        assert_eq!(says(early), None);
+    }
+
+    #[test]
+    fn a_command_is_found_as_typed_and_as_copilot_hands_its_skill_on() {
+        assert_eq!(copilot_asks(" /odnu:undo 2\n").as_deref(), Some("undo 2"));
+        // As Copilot CLI 1.0.129 hands on `/odnu:turns`, typed in its own window.
+        let skill = "The user explicitly invoked the \"/odnu:turns\" skill. Follow its instructions now.\n\n<skill-context name=\"turns\">\nBase directory for this skill: /home/me/.copilot/installed-plugins/odnu/odnu/skills/turns\n\n`/odnu:turns `\n\nOdnu's hook answers this itself, before you see it.\n</skill-context>";
+        assert_eq!(copilot_asks(skill).as_deref(), Some("turns"));
+        let given = skill
+            .replace("turns `", "undo 3`")
+            .replace("\"/odnu:turns\"", "\"/odnu:undo\"");
+        assert_eq!(copilot_asks(&given).as_deref(), Some("undo 3"));
+        assert_eq!(copilot_asks("Explain `/odnu:undo 2` to me"), None);
+        assert_eq!(copilot_asks("Fix the build"), None);
+    }
+
+    #[test]
+    fn what_copilot_is_told_is_ascii_and_means_the_same() {
+        let said = json!({"reason": "Undone: turn 1, \"Tee \u{2615} · caf\u{e9}\"."});
+        let written = ascii(&said);
+        assert!(written.is_ascii(), "{written}");
+        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), said);
+    }
+
+    #[test]
+    fn copilots_log_is_found_by_its_session_where_its_turn_end_doesnt_name_it() {
+        let config = std::env::temp_dir().join(format!("odnu-copilot-{}", std::process::id()));
+        let id = "0dbb310f-13a5-4f77-b243-0a3a16d7c237";
+        let log = config.join("session-state").join(id).join("events.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let found = |e: Value| copilot_log(&e, Some(&config));
+        assert_eq!(found(json!({"session_id": id})), Some(log.clone()));
+        let named = json!({"session_id": id, "transcript_path": "/elsewhere/events.jsonl"});
+        assert_eq!(found(named), Some(PathBuf::from("/elsewhere/events.jsonl")));
+        assert_eq!(found(json!({"session_id": "0dbb310f-0000"})), None);
+        assert_eq!(found(json!({"session_id": "../session-state"})), None);
+        assert_eq!(copilot_log(&json!({"session_id": id}), None), None);
+        std::fs::remove_dir_all(&config).unwrap();
     }
 
     #[test]

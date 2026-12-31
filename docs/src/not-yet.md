@@ -43,8 +43,15 @@
 - **Codex's plugin:** used with Codex 0.180.0 in its own window on WSL, and tried on Linux
   against a stand-in model, with `codex exec` and in T3 Code's web page too (Dec 27, 2026); on
   macOS only by the tests, and not yet in the Codex app or in its editor extension. A question
-  that Codex asks in a window of its own doesn't show as something that needs you. Other
-  agents have no such plugin yet: they run in Odnu or through `odnu wrap`.
+  that Codex asks in a window of its own doesn't show as something that needs you.
+- **Copilot CLI's plugin:** tried with Copilot CLI 1.0.129 on Linux against a stand-in model,
+  in its own window and with `copilot -p`, and on a Mac by the tests; on Windows only its
+  hooks, as PowerShell runs them. Nobody has used it with a real model yet, nor in the GitHub
+  Copilot app. Copilot shows nothing a hook says but why it held a prompt back, so no line at
+  the end of a turn says how to undo it. It tells no hook that a turn was stopped with Ctrl-C,
+  or that an error ended it: your next message does. A question it asks you doesn't show as
+  something that needs you. A permission does. Other agents have no such plugin yet: they run
+  in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

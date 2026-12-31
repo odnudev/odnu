@@ -13446,3 +13446,228 @@ fn codexs_plugin_is_whole_and_says_what_is_missing() {
     assert_eq!(fed(&mut c, &prompt), "");
     assert!(!s.dir.join("nowhere").exists());
 }
+
+fn copilot_plugin(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("copilot-plugin")
+        .join(path)
+}
+
+/// Copilot CLI, as its plugin's hooks see it: a shell by its name, which runs each hook's
+/// `bash` command the way Copilot does, with the plugin's folder in a variable, and a log of
+/// its session where Copilot keeps one.
+struct Copilot {
+    process: Own,
+    config: PathBuf,
+    session: String,
+    hooks: Value,
+}
+
+impl Copilot {
+    fn open(s: &Server, cwd: &Path) -> Copilot {
+        let home = s.dir.join("copilot-home");
+        let config = home.join(".copilot");
+        let session = "0dbb310f-13a5-4f77-b243-0a3a16d7c237".to_string();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(config.join("session-state").join(&session)).unwrap();
+        let program = home.join("bin/copilot");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .arg("-s")
+            .env("COPILOT_HOME", &config)
+            .env("COPILOT_PLUGIN_ROOT", copilot_plugin(""))
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        let hooks = std::fs::read_to_string(copilot_plugin("hooks/hooks.json")).unwrap();
+        let hooks = serde_json::from_str(&hooks).unwrap();
+        Copilot {
+            process,
+            config,
+            session,
+            hooks,
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        let session = self.config.join("session-state").join(&self.session);
+        session.join("events.jsonl")
+    }
+
+    /// Its log goes on, a line as Copilot CLI 1.0.129 writes one.
+    fn logs(&self, kind: &str, data: Value, at: u64) {
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.log())
+            .unwrap();
+        let line = json!({"type": kind, "data": data, "id": "e", "timestamp": iso(at)});
+        writeln!(log, "{line}").unwrap();
+    }
+
+    /// One of its events, by Claude Code's name, through the plugin's hook: what the hook
+    /// answers, or null.
+    fn hook(&mut self, s: &Server, event: &str, more: Value) -> Value {
+        let at = now_ms();
+        let mut e = json!({
+            "hook_event_name": event, "session_id": self.session, "timestamp": iso(at),
+            "cwd": self.process.cwd,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        // Copilot logs a hook as it starts it, and writes its log a moment later.
+        if event == "Stop" {
+            e["transcript_path"] = json!(self.log());
+            self.logs("hook.start", json!({"hookType": "agentStop"}), at);
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let line = self.hooks["hooks"][event][0]["bash"].as_str().unwrap();
+        let command = format!("{line} < '{}'", given.display());
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+}
+
+#[test]
+fn copilots_turns_are_recorded_through_its_plugin_and_answered_in_its_window() {
+    if !copilot_plugin("scripts/event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut copilot = Copilot::open(&s, &repo);
+    assert_eq!(
+        copilot.hook(&s, "SessionStart", json!({"source": "new"})),
+        Value::Null
+    );
+    let first = json!({"prompt": "write a greeting"});
+    assert_eq!(copilot.hook(&s, "UserPromptSubmit", first), Value::Null);
+    let wrote = json!({
+        "toolCallId": "c1", "toolName": "create",
+        "arguments": {"path": repo.join("greeting.txt"), "file_text": "good morning\n"},
+    });
+    copilot.logs("tool.execution_start", wrote, now_ms());
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    copilot.logs(
+        "tool.execution_complete",
+        json!({"toolCallId": "c1", "success": true}),
+        now_ms(),
+    );
+    // It asks before a command, and Odnu shows that it waits for you.
+    let asks = json!({
+        "notification_type": "permission_prompt", "title": "Permission needed",
+        "message": "Run command: make",
+    });
+    copilot.hook(&s, "Notification", asks);
+    s.eventually("it asks", Duration::from_secs(5), || {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        let t = all.iter().find(|t| t["name"] == "copilot");
+        let asks = t.is_some_and(|t| {
+            t["summary"] == "blocked" && t["attention"]["msg"] == "Run command: make"
+        });
+        (!asks).then(|| format!("{all:?}"))
+    });
+    let over = json!({"stop_reason": "end_turn", "stop_hook_active": false});
+    assert_eq!(copilot.hook(&s, "Stop", over), Value::Null);
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    let id = all.iter().find(|t| t["name"] == "copilot").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["ran"][0]["tool"], "create", "{turn}");
+    assert_eq!(turn["ran"][0]["what"], "greeting.txt", "{turn}");
+    // Odnu answers its commands itself, and Copilot never gives them to its model.
+    let undo = json!({"prompt": "/odnu:undo"});
+    let undone = copilot.hook(&s, "UserPromptSubmit", undo);
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let reason = undone["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Undone: turn 1, \"write a greeting\"."),
+        "{undone}"
+    );
+    assert!(!repo.join("greeting.txt").exists());
+    let next = copilot.hook(&s, "UserPromptSubmit", json!({"prompt": "go on"}));
+    let told = next["additionalContext"].as_str().unwrap_or("");
+    let undid = "The user undid your turn 1 (\"write a greeting\", which changed greeting.txt)";
+    assert!(told.contains(undid), "{next}");
+}
+
+#[test]
+fn copilots_plugin_is_whole_and_listed_where_copilot_looks_first() {
+    if !copilot_plugin("scripts/event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let json = |path: &str| -> Value { serde_json::from_str(&read(path)).unwrap() };
+    // Copilot CLI looks here before it takes the marketplace made for Claude Code.
+    let listed = json(".github/plugin/marketplace.json")["plugins"][0].clone();
+    assert_eq!(listed["source"], "./copilot-plugin", "{listed}");
+    let plugin = json("copilot-plugin/plugin.json");
+    assert_eq!(plugin["name"], listed["name"], "{plugin}");
+    assert_eq!(plugin["version"], listed["version"], "{plugin}");
+    let hooks = json("copilot-plugin/hooks/hooks.json");
+    assert_eq!(hooks["version"], 1, "{hooks}");
+    let events: Vec<&String> = hooks["hooks"].as_object().unwrap().keys().collect();
+    let wanted = [
+        "Notification",
+        "SessionEnd",
+        "SessionStart",
+        "Stop",
+        "UserPromptSubmit",
+    ];
+    assert_eq!(events, wanted);
+    for (event, hook) in hooks["hooks"].as_object().unwrap() {
+        let bash = hook[0]["bash"].as_str().unwrap();
+        assert_eq!(
+            bash, "sh \"$COPILOT_PLUGIN_ROOT/scripts/event.sh\"",
+            "{event}"
+        );
+        // On Windows, PowerShell runs it: not an odnu in the folder it works in.
+        assert_eq!(hook[0]["powershell"], "odnu hook copilot", "{event}");
+    }
+    // Each of Odnu's commands is a skill, which Copilot doesn't pick by itself. Its first
+    // line is how the hook knows it.
+    for name in ["undo", "redo", "turns"] {
+        let skill = read(&format!("copilot-plugin/skills/{name}/SKILL.md"));
+        assert!(
+            skill.starts_with(&format!("---\nname: {name}\n")),
+            "{skill}"
+        );
+        assert!(
+            skill.contains("\ndisable-model-invocation: true\n"),
+            "{skill}"
+        );
+        let named = format!("---\n\n`/odnu:{name} $ARGUMENTS`\n");
+        assert!(skill.contains(&named), "{skill}");
+    }
+    // Without Odnu, it says nothing and holds nothing up.
+    let s = Server::start("");
+    let empty = s.dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut c = Command::new("/bin/sh");
+    c.arg(copilot_plugin("scripts/event.sh"))
+        .env("PATH", &empty)
+        .env("HOME", &empty)
+        .env("ODNU_RUNTIME_DIR", s.dir.join("nowhere"));
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "/odnu:undo"});
+    assert_eq!(fed(&mut c, &prompt.to_string()), "");
+}

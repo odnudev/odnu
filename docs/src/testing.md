@@ -73,6 +73,9 @@ that the C runtime is inside `odnu.exe`. What they check:
     prompt. In a folder without a git repository they say that nothing is recorded, and
     after `git init` the next turn is. An agent another one started is part of its turn.
     An answer that an app draws as Markdown, as T3 Code does, keeps its lines and names.
+  - Copilot CLI's plugin hooks, run as Copilot runs them, record a turn with what it ran from
+    Copilot's log, show a permission it asks for as needing you, answer `/odnu:undo`, and
+    tell of the undo with the next prompt. Without Odnu they say nothing.
   - Codex's windows share one process, and each conversation has a terminal and turns of its
     own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
     the command or from the ones before. A turn goes on when Codex replaces that process in
@@ -88,7 +91,9 @@ that the C runtime is inside `odnu.exe`. What they check:
   plugin's folder in `PLUGIN_ROOT`), do the same, and answer at once though `cmd` hands
   on what their redirections replaced: the server is handed no handle but its own. The
   Claude Code plugin's MCP server starts from `mcp.cmd` with Odnu on `PATH`, or where
-  install.ps1 puts it. Neither runs the `odnu` left in the folder it runs in. An agent's terminal and its turns
+  install.ps1 puts it. The Copilot CLI plugin's hooks, run in PowerShell, record a turn and
+  undo it, a prompt in other letters than English's coming and going back whole. None runs
+  the `odnu` left in the folder it runs in. An agent's terminal and its turns
   outlive a restart of the server. A program in a terminal of Odnu's own shows what it
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
@@ -109,6 +114,12 @@ that the C runtime is inside `odnu.exe`. What they check:
   hooks reviewed. A turn of `codex exec` and one in Codex's own window are recorded and
   undone, the model never gets the message that undoes one, and hears of it with the next.
   What a model calls from code, as Codex's newer ones do, is listed by what it called.
+- **The Copilot CLI plugin in the real Copilot CLI** (`tests/copilot/`), with a stand-in for
+  the model; CI runs these on Linux and on a Mac. Copilot takes it from the marketplace file.
+  A turn of `copilot -p` and one in Copilot's own window are recorded and undone, the model
+  never gets the message that undoes one, and hears of it with the next. What a turn ran is
+  read from Copilot's log, a turn stopped with Ctrl-C is the one `/odnu:undo` takes back, and
+  a permission Copilot asks for needs you in Odnu.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:
