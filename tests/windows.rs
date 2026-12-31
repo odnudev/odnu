@@ -791,7 +791,8 @@ fn odnu_phone_sets_tailscale_up_and_a_phone_paired_there_types_into_a_terminal()
     let desktop = s.dir.join("desktop");
     std::fs::create_dir_all(&desktop).unwrap();
     std::fs::write(desktop.join("tailscale.cmd"), TAILSCALE).unwrap();
-    let curl = "@echo off\r\n:next\r\nif \"%~1\"==\"\" goto done\r\n>>\"%~dp0..\\curl-told\" echo %~1\r\nshift\r\ngoto next\r\n:done\r\necho 200\r\n";
+    // Its arguments one to a line. The file is named first: `shift` moves `%0` too.
+    let curl = "@echo off\r\nset \"told=%~dp0..\\curl-told\"\r\n:next\r\nif \"%~1\"==\"\" goto done\r\n>>\"%told%\" echo %~1\r\nshift\r\ngoto next\r\n:done\r\necho 200\r\n";
     std::fs::write(desktop.join("curl.cmd"), curl).unwrap();
     let path = format!("{};{}", desktop.display(), path_with_odnu());
     let lines_of = |file: &str| -> Vec<String> {
