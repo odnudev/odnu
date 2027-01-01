@@ -1,6 +1,6 @@
 {
   "name": "odnu",
-  "version": "0.33.1",
+  "version": "0.34.0",
   "description": "Odnu is execution infrastructure for AI coding agents. In Grok Build, it records every turn as a diff, edits made through shell commands included, to review, undo or redo.",
   "author": {
     "name": "Odnu",
