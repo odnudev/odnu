@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ Dans [Codex](https://odnu.dev/docs/codex.html), chacun de ces tours se termine p
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## Undo, dans une exécution réelle
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+Le deuxième tour d’un agent a cassé les tests, et annuler ce seul tour les a fait repasser. Rien n’a attendu en chemin : sans relecteur configuré, chaque tour est gardé automatiquement dès qu’il se termine, et reste annulable d’une seule commande. Voici une vraie exécution de [`scripts/demo/session.sh`](../../scripts/demo/session.sh), avec un agent factice.
+
 ## Installation
 
 ```sh
@@ -106,6 +125,8 @@ Demandez-lui quelque chose. À la fin du tour, appuyez sur Ctrl-b `v` pour voir 
 | Ctrl-b `c` | Un nouveau shell |
 | Ctrl-b `%` / `"` | Diviser côte à côte, ou l’un au-dessus de l’autre |
 | Ctrl-b `d` | Se détacher : tout continue de tourner |
+
+Le reste est dans la [prise en main](https://odnu.dev/docs/quick-start.html).
 
 ## La suite (en anglais)
 

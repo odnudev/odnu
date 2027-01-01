@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## 실제 실행에서 Undo
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+에이전트의 두 번째 턴이 테스트를 깨뜨렸고, 그 턴 하나만 되돌리자 테스트가 다시 통과했습니다. 중간에 멈춰 기다린 것은 없었습니다. 리뷰어를 설정하지 않으면 각 턴은 끝나는 즉시 자동으로 유지되고, 명령 하나로 언제든 되돌릴 수 있습니다. 이것은 [`scripts/demo/session.sh`](../../scripts/demo/session.sh)를 실제로 실행한 결과이며, 에이전트는 가짜입니다.
+
 ## 설치
 
 ```sh
@@ -106,6 +125,8 @@ odnu run -- claude                # 또는 codex, gemini
 | Ctrl-b `c` | 새 셸 |
 | Ctrl-b `%` / `"` | 좌우 분할 또는 상하 분할 |
 | Ctrl-b `d` | 분리: 모두 계속 실행됩니다 |
+
+나머지는 [빠른 시작](https://odnu.dev/docs/quick-start.html)에 있습니다.
 
 ## 더 보기 (영어)
 

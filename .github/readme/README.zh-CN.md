@@ -15,7 +15,7 @@
   <a href="https://crates.io/crates/odnu"><img src="https://img.shields.io/crates/v/odnu?color=FFB547&amp;label=crates.io" alt="Version on crates.io"></a>
   <a href="https://github.com/odnudev/odnu/actions/workflows/ci.yml"><img src="https://github.com/odnudev/odnu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://odnu.dev/docs/"><img src="https://img.shields.io/badge/docs-odnu.dev-FFB547" alt="Docs at odnu.dev"></a>
-  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_WSL-555" alt="Runs on Linux, macOS and WSL">
+  <img src="https://img.shields.io/badge/runs_on-Linux_%7C_macOS_%7C_Windows-555" alt="Runs on Linux, macOS and Windows">
   <a href="../../README.md#license"><img src="https://img.shields.io/badge/license-MIT_or_Apache--2.0-555" alt="License: MIT or Apache-2.0"></a>
 </p>
 
@@ -70,6 +70,25 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 ```
 
+## 在真实运行中 Undo
+
+```console
+$ pytest
+FF
+2 failed in 0.01s
+$ odnu turns
+t1   agent          turn 1   auto-kept   2 files  +13   -0    Added --json, with a test
+t1   agent          turn 2   auto-kept   2 files  +0    -10   Removed the config module
+$ odnu undo agent 2
+t1 turn 2 undone: restored [tasks/config.py, tasks/store.py] deleted []
+backup of the files as they were: git restore --source=bb5c9f70f1… -- <path>
+$ pytest
+..
+2 passed in 0.01s
+```
+
+智能体的第二轮把测试弄坏了，只撤销这一轮，测试就又通过了。中途没有任何等待：没有设置审查者时，每一轮一结束就自动保留，而撤销始终只差一条命令。这是 [`scripts/demo/session.sh`](../../scripts/demo/session.sh) 的一次真实运行，用的是模拟的智能体。
+
 ## 安装
 
 ```sh
@@ -106,6 +125,8 @@ odnu run -- claude                # 或 codex、gemini
 | Ctrl-b `c` | 新建 shell |
 | Ctrl-b `%` / `"` | 左右分屏，或上下分屏 |
 | Ctrl-b `d` | 脱离：一切继续运行 |
+
+其余内容见[快速上手](https://odnu.dev/docs/quick-start.html)。
 
 ## 更多内容（英文）
 
