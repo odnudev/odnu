@@ -246,6 +246,17 @@ class Plugin(unittest.TestCase):
             self.assertLess(time.time(), until, now)
             time.sleep(0.1)
 
+    def ended(self, n):
+        """Waits for turn n to end in Odnu: Grok shows that it stopped a turn before the hook
+        that tells Odnu is done, and a command sent then would find the turn still open."""
+        until = time.time() + SECONDS
+        while True:
+            turns = json.loads(self.odnu("turns", "--json"))
+            if any(t["turn"] == n and t["state"] == "finished" for t in turns):
+                return
+            self.assertLess(time.time(), until, turns)
+            time.sleep(0.1)
+
     def files(self):
         return sorted(f.name for f in self.app.glob("*.html"))
 
@@ -318,6 +329,7 @@ class Plugin(unittest.TestCase):
             time.sleep(0.1)
         window.press("C-c")
         window.shows("Turn cancelled by user")
+        self.ended(2)
         window.send("/odnu:undo")
         window.shows('Undone: turn 2, "Write slowly".')
         self.assertEqual(self.files(), ["header.html"])
