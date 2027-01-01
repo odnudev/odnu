@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **지금 일하는 방식 그대로.** tmux나 Herdr를 계속 쓰세요. `odnu wrap -- claude`로 어떤 패널에서든 화면을 바꾸지 않고 턴을 기록할 수 있습니다([방법](https://odnu.dev/docs/wrap.html)). Claude Code와 Codex 플러그인으로 에이전트 안에서 바로 턴 단위 Undo를 쓸 수 있습니다([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). 격리가 필요하면 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html)에서 실행하세요.
 - **저장소는 당신의 것입니다.** Odnu는 스냅샷을 자체 ref 아래 Git 트리로 저장합니다. 브랜치, HEAD, 인덱스, 작업 트리 상태는 그대로입니다.
 
-## Claude Code, Codex, Copilot CLI 안에서 Undo
+## Claude Code, Codex, Copilot CLI, Grok Build 안에서 Undo
 
 ![터미널의 Claude Code. 세 턴이 각각 바꾼 파일과 Undo 버튼으로 끝나고, 대화 옆 창에 두 번째 턴의 diff가 보인다.](../../docs/src/claude-code.png)
 
@@ -74,6 +74,12 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 
 ```sh
 copilot plugin marketplace add odnudev/odnu && copilot plugin install odnu@odnu
+```
+
+[Grok Build](https://odnu.dev/docs/grok.html)는 Claude Code용 플러그인도 그대로 읽습니다. `/odnu:undo`는 똑같이 쓰고, `/turns`로 턴 목록을 볼 수 있습니다:
+
+```sh
+grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 ```
 
 ## 실제 실행에서 Undo

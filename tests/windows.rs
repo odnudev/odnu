@@ -524,6 +524,91 @@ fn copilots_turns_are_recorded_through_hooks_that_powershell_runs() {
     );
 }
 
+/// Grok Build runs its plugin's hooks as programs, with no shell: here `odnu.exe` itself, with
+/// Grok's log of the session in the folder Grok keeps it in.
+#[test]
+fn groks_turns_are_recorded_through_hooks_it_runs_as_programs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let grok_home = s.dir.join("grok");
+    let session = "01a2ce8f-423a-7f30-ad8f-841d0384659a";
+    let folder: String = repo
+        .to_str()
+        .unwrap()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    let log = grok_home
+        .join("sessions")
+        .join(folder)
+        .join(session)
+        .join("updates.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let hook = |event: &str, own: &str, more: Value| {
+        let mut e = json!({
+            "hookEventName": own, "hook_event_name": event, "sessionId": session,
+            "session_id": session, "cwd": repo, "workspaceRoot": repo,
+            "timestamp": "2027-01-01T00:03:44.85+00:00", "permissionMode": "default",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut cmd = s.cmd_of(&bin());
+        cmd.args(["hook", "grok"]).env("GROK_HOME", &grok_home);
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    hook("SessionStart", "session_start", json!({"source": "new"}));
+    let asked = "write a greeting: \u{e9}t\u{e9} \u{2615}";
+    hook(
+        "UserPromptSubmit",
+        "user_prompt_submit",
+        json!({ "prompt": asked }),
+    );
+    let file = repo.join("greeting.txt");
+    std::fs::write(&file, "good morning\n").unwrap();
+    let update = |u: Value| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let us = now.unwrap().as_micros() as u64;
+        let line = json!({
+            "timestamp": us / 1_000_000, "timestamp_us": us, "method": "session/update",
+            "params": {"sessionId": session, "update": u},
+        });
+        format!("{line}\n")
+    };
+    let lines = [
+        update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "write",
+            "rawInput": {"file_path": file, "content": "good morning\n"},
+            "_meta": {"x.ai/tool": {"name": "write", "kind": "write"}},
+        })),
+        update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed",
+        })),
+    ];
+    std::fs::write(&log, lines.concat()).unwrap();
+    let over = json!({"reason": "end_turn", "transcript_path": log});
+    hook("Stop", "stop", over);
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "grok", "{turn}");
+    assert_eq!(turn["input"], asked, "{turn}");
+    assert_eq!(turn["ran"][0]["what"], "greeting.txt", "{turn}");
+    let undone = hook(
+        "UserPromptSubmit",
+        "user_prompt_submit",
+        json!({"prompt": "/odnu:undo"}),
+    );
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(&format!("Undone: turn 1, \"{asked}\".")),
+        "{undone}"
+    );
+    assert!(!file.exists());
+}
+
 /// The Claude Code plugin's MCP server: Claude Code can't run the shell script that
 /// `.mcp.json` names, and finds `mcp.cmd` beside it by that name, as it does for any
 /// command, and runs it with `cmd`. It finds Odnu on PATH, or where install.ps1 puts it.

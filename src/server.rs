@@ -2004,11 +2004,21 @@ fn respawn(shared: &Shared, id: u64, epoch: u64) {
     }
 }
 
-/// The environment a terminal's program gets: its own, and Odnu's.
+/// The environment a terminal's program gets: its own, and Odnu's. The terminal it runs in
+/// is Odnu's, not the terminal app, tmux, screen or zellij that started it: a program that
+/// goes by what those say, as Grok Build does before it reports its status, would go wrong.
 fn program_env(t: &Term, socket: &Path) -> Vec<(String, String)> {
-    const OURS: [&str; 5] = [
+    const OURS: [&str; 13] = [
         "TERM",
         "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
         "ODNU",
         "ODNU_SOCKET",
         "ODNU_TERMINAL_ID",
@@ -2022,6 +2032,9 @@ fn program_env(t: &Term, socket: &Path) -> Vec<(String, String)> {
         .collect();
     env.push(("TERM".into(), "xterm-256color".into()));
     env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("TERM_PROGRAM".into(), "odnu".into()));
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    env.push(("TERM_PROGRAM_VERSION".into(), version));
     env.push(("ODNU".into(), "1".into()));
     env.push(("ODNU_SOCKET".into(), socket.display().to_string()));
     env.push(("ODNU_TERMINAL_ID".into(), t.label()));
@@ -5244,14 +5257,16 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
     let tr = t.turns.get(i)?;
     let from = match i.checked_sub(1).and_then(|p| t.turns.get(p)) {
         Some(prev) => prev.ended_ms.unwrap_or(prev.started_ms),
-        None => t.started_ms,
+        // A terminal that an agent's conversation was taken up again in starts again, after
+        // the turns it kept.
+        None => t.started_ms.min(tr.started_ms),
     };
     Some((from, tr.started_ms, tr.ended_ms.unwrap_or_else(now_ms)))
 }
 
 /// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, Copilot
-/// CLI's, and Codex's patches, one call per file.
-const EDIT_TOOLS: [&str; 9] = [
+/// CLI's, Grok Build's, and Codex's patches, one call per file.
+const EDIT_TOOLS: [&str; 11] = [
     "Edit",
     "MultiEdit",
     "Write",
@@ -5261,6 +5276,8 @@ const EDIT_TOOLS: [&str; 9] = [
     "apply_patch",
     "edit",
     "create",
+    "write",
+    "search_replace",
 ];
 
 /// The files an agent's calls wrote while the turn was open: not calls made before

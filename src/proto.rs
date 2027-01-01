@@ -810,16 +810,16 @@ impl RanInfo {
     pub fn line(&self) -> String {
         let verb = match self.tool.as_str() {
             t if is_command(t) => "$",
-            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" => "edit",
-            "Write" | "write_file" | "create" => "write",
+            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" | "search_replace" => "edit",
+            "Write" | "write_file" | "create" | "write" => "write",
             "apply_patch" => "patch",
             "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" => "read",
-            "list_directory" => "ls",
+            "list_directory" | "list_dir" => "ls",
             "Grep" | "grep_search" | "search_file_content" | "grep" => "grep",
             "Glob" | "glob" => "glob",
             "WebFetch" | "web_fetch" => "fetch",
             "WebSearch" | "google_web_search" | "web_search" => "search",
-            "Agent" | "Task" | "task" => "agent",
+            "Agent" | "Task" | "task" | "spawn_subagent" => "agent",
             other => other,
         };
         let mut line = String::new();
@@ -842,7 +842,8 @@ impl RanInfo {
     }
 }
 
-/// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's and Copilot CLI's.
+/// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's and
+/// Grok Build's.
 fn is_command(tool: &str) -> bool {
     matches!(
         tool,
@@ -854,6 +855,7 @@ fn is_command(tool: &str) -> bool {
             | "run_shell_command"
             | "bash"
             | "powershell"
+            | "run_terminal_command"
     )
 }
 
@@ -864,7 +866,7 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
         match r.tool.as_str() {
             t if is_command(t) => commands += 1,
             "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "write_file" | "replace"
-            | "apply_patch" | "edit" | "create" => edits += 1,
+            | "apply_patch" | "edit" | "create" | "write" | "search_replace" => edits += 1,
             "Read"
             | "NotebookRead"
             | "Grep"
@@ -876,7 +878,8 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
             | "grep_search"
             | "search_file_content"
             | "view"
-            | "grep" => reads += 1,
+            | "grep"
+            | "list_dir" => reads += 1,
             _ => other += 1,
         }
         if r.ok == Some(false) {
@@ -1303,6 +1306,40 @@ mod tests {
         ];
         assert_eq!(lines, wanted);
         assert_eq!(ran_summary(&ran), "1 command · 2 edits · 2 reads · 1 other");
+    }
+
+    #[test]
+    fn grok_builds_calls_are_named_and_counted_as_the_others_are() {
+        let call = |tool: &str, what: &str| RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            at_ms: 0,
+            ok: Some(true),
+            error: None,
+            by: None,
+            gap: false,
+        };
+        let ran = [
+            call("run_terminal_command", "cargo test"),
+            call("write", "notes.md"),
+            call("search_replace", "src/main.rs"),
+            call("read_file", "Cargo.toml"),
+            call("list_dir", "src"),
+            call("grep", "TODO"),
+            call("spawn_subagent", "Review the diff"),
+        ];
+        let lines: Vec<String> = ran.iter().map(RanInfo::line).collect();
+        let wanted = [
+            "$ cargo test",
+            "write notes.md",
+            "edit src/main.rs",
+            "read Cargo.toml",
+            "ls src",
+            "grep TODO",
+            "agent Review the diff",
+        ];
+        assert_eq!(lines, wanted);
+        assert_eq!(ran_summary(&ran), "1 command · 2 edits · 3 reads · 1 other");
     }
 
     #[test]

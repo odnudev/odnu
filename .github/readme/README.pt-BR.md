@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **Cabe no fluxo que você já usa.** Continue com o tmux ou o Herdr. Use `odnu wrap -- claude` para registrar turnos em qualquer painel sem alterar o que aparece na tela ([como](https://odnu.dev/docs/wrap.html)). Use os plugins para Claude Code e Codex para desfazer por turno direto no agente ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Use um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quando precisar de isolamento.
 - **Seu repositório continua sendo seu.** O Odnu guarda os snapshots como trees do Git, numa ref própria dele. Suas branches, o HEAD, o índice e o estado da working tree permanecem intocados.
 
-## Undo, dentro do Claude Code, do Codex e do Copilot CLI
+## Undo, dentro do Claude Code, do Codex, do Copilot CLI e do Grok Build
 
 ![O Claude Code em um terminal. Três turnos, cada um terminando com os arquivos alterados e um botão Undo; um painel ao lado da conversa mostra o diff do segundo.](../../docs/src/claude-code.png)
 
@@ -74,6 +74,12 @@ No [Copilot CLI](https://odnu.dev/docs/copilot.html), `/odnu:undo` desfaz o últ
 
 ```sh
 copilot plugin marketplace add odnudev/odnu && copilot plugin install odnu@odnu
+```
+
+No [Grok Build](https://odnu.dev/docs/grok.html), que também usa o plugin do Claude Code, `/odnu:undo` funciona do mesmo jeito, e `/turns` lista os turnos:
+
+```sh
+grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 ```
 
 ## Undo numa execução real

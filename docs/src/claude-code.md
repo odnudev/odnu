@@ -102,6 +102,8 @@ again or have it review for you either. Run Claude Code [in Odnu](quick-start.md
   as it did before, and the plugin adds the commands and tells Claude of an undo.
 - **What Claude Code starts itself** (`claude -p` in one of its commands, say) works in its
   turn and is recorded as part of it.
+- **[Grok Build](grok.md)** takes the plugins that Claude Code installed, this one included,
+  and has its turns recorded as Grok's own.
 
 ## Tools for Claude
 

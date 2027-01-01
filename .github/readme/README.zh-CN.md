@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **契合你现有的工作方式。** 继续用 tmux 或 Herdr。用 `odnu wrap -- claude` 就能在任意窗格里记录每一轮，而不改变它的画面（[用法](https://odnu.dev/docs/wrap.html)）。用 Claude Code 和 Codex 的插件，直接在智能体里按轮撤销（[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)）。需要隔离时，可以在 [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) 中运行。
 - **仓库仍然是你的。** Odnu 把快照存为 Git 树，放在它自己的 ref 下。你的分支、HEAD、索引和工作区状态都不会被改动。
 
-## 在 Claude Code、Codex 和 Copilot CLI 里直接 Undo
+## 在 Claude Code、Codex、Copilot CLI 和 Grok Build 里直接 Undo
 
 ![终端里的 Claude Code。三轮的末尾各有改动过的文件和一个 Undo 按钮，对话旁边的面板显示第二轮的 diff。](../../docs/src/claude-code.png)
 
@@ -74,6 +74,12 @@ codex plugin marketplace add odnudev/odnu && codex plugin add odnu@odnu
 
 ```sh
 copilot plugin marketplace add odnudev/odnu && copilot plugin install odnu@odnu
+```
+
+[Grok Build](https://odnu.dev/docs/grok.html) 也会读取 Claude Code 的插件，`/odnu:undo` 用法相同，`/turns` 列出所有轮次：
+
+```sh
+grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 ```
 
 ## 在真实运行中 Undo

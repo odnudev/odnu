@@ -1,0 +1,29 @@
+{
+  "description": "Tells Odnu, a program on this computer, when a turn of Grok Build starts, waits for you and ends, so that it can record what the turn changed; answers /odnu:undo, /redo and /turns; and tells Grok of a turn undone. Grok takes this file from the manifest in .grok-plugin; Claude Code takes hooks/hooks.json.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt", "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "StopCancelled": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "StopFailure": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "grok"], "timeout": 10 }] }
+    ]
+  }
+}

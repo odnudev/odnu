@@ -32,8 +32,9 @@ permanent, and a person checks the release before it reaches anyone's machine.
    `v0.14.0: a second opinion on every turn`:
    - `version` in `Cargo.toml` bumped, then `cargo build` to update `Cargo.lock`, and
      both committed;
-   - the same `version` in `plugin/.claude-plugin/plugin.json`, or nobody who has the
-     Claude Code plugin gets what changed in it (a test refuses one that is behind). The Codex
+   - the same `version` in `plugin/.claude-plugin/plugin.json` and in
+     `plugin/.grok-plugin/plugin.json`, or nobody who has the plugin gets what changed in it
+     (a test refuses one that is behind, and one that isn't the other's). The Codex
      plugin has a version of its own, in `codex-plugin/.codex-plugin/plugin.json`, and a new
      one whenever its files change: Codex takes the plugin from `main` as it starts, not
      from a release, and keeps each version in a folder of its own;

@@ -2,7 +2,10 @@
 
 Every terminal gets `ODNU_SOCKET` and `ODNU_TERMINAL_ID`, so an agent
 running inside Odnu can drive Odnu, and the terminals it starts record it
-as their parent:
+as their parent. It gets `TERM_PROGRAM=odnu` too, and none of what says it runs in the
+terminal app, tmux, screen or zellij that Odnu was started from (`TMUX`, `STY`, `ZELLIJ`):
+it runs in Odnu's. A program that reports its status, such as Grok Build, asks the terminal
+it is in whether to:
 
 ```sh
 id=$(odnu run --bg --name worker -- claude | cut -f1)

@@ -36,6 +36,11 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   and each turn reads the one written there last.
 - **Copilot CLI** keeps a log of each session, `~/.copilot/session-state/<session>/events.jsonl`
   (under `$COPILOT_HOME` where that is set), which [Odnu's plugin](copilot.md) names.
+- **Grok Build** keeps a log of each session too,
+  `~/.grok/sessions/<folder>/<session>/updates.jsonl` (under `$GROK_HOME` where that is set),
+  `<folder>` being the folder it started in, percent-encoded. [Odnu's plugin](grok.md) names
+  it; in a terminal of Odnu's, Odnu finds it as it finds Codex's, below. A subagent keeps a
+  log of its own, which a turn doesn't read: its list has the subagent.
 - **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
   while the turn ran that took the turn's prompt. Codex writes
   `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the
