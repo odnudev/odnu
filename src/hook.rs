@@ -1,7 +1,8 @@
 //! `odnu hook AGENT`: what an agent's own hooks run, so that an agent in a window of its
 //! own (a terminal, an editor, an app) has its turns recorded as one in Odnu's terminals
 //! has (`agent.event`). The plugins for Claude Code and Grok Build (`plugin/`), Codex
-//! (`codex-plugin/`) and Copilot CLI (`copilot-plugin/`) run it.
+//! (`codex-plugin/`), Copilot CLI (`copilot-plugin/`) and Antigravity CLI
+//! (`antigravity-plugin/`) run it.
 //!
 //! It never gets in the agent's way. Whatever goes wrong, it exits with 0 and says
 //! nothing, and a prompt waits for it a few seconds at most.
@@ -29,9 +30,11 @@ const FILES_MAX: usize = 10;
 const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code, Codex, Copilot CLI and Grok Build set for a hook.
-const HOOKS_OWN: [&str; 22] = [
+/// How the variables begin that Claude Code, Codex, Copilot CLI, Grok Build and Antigravity
+/// CLI set for a hook.
+const HOOKS_OWN: [&str; 23] = [
     "AI_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -111,6 +114,17 @@ static GROK: Agent = Agent {
     hears: "once it next uses a tool",
 };
 
+/// Antigravity CLI has each of a plugin's skills as a slash command, `/odnu:undo`; its own
+/// `/undo` rewinds its conversation. Its model hears what a hook adds when it is next called.
+static ANTIGRAVITY: Agent = Agent {
+    app: "antigravity",
+    name: "antigravity",
+    program: "Antigravity CLI",
+    called: "Antigravity",
+    command: "/odnu:",
+    hears: "with your next message",
+};
+
 /// The hook's command: the event on standard input, the answer on standard output.
 pub async fn run(agent: &str, session: &str) {
     let mut text = String::new();
@@ -126,6 +140,7 @@ pub async fn run(agent: &str, session: &str) {
             "codex" => codex(&event, session).await,
             "copilot" => copilot(&event, session).await,
             "grok" => grok(&event, session).await,
+            "antigravity" => antigravity(&event, session).await,
             _ => None,
         }
     };
@@ -134,7 +149,7 @@ pub async fn run(agent: &str, session: &str) {
     let first = agent == "codex" && event["hook_event_name"] == "SessionStart";
     if let Some(answer) = answer.ok().flatten().or(first.then(|| json!({}))) {
         match agent {
-            "copilot" | "grok" => outln!("{}", ascii(&answer)),
+            "copilot" | "grok" | "antigravity" => outln!("{}", ascii(&answer)),
             _ => outln!("{answer}"),
         }
     }
@@ -142,7 +157,7 @@ pub async fn run(agent: &str, session: &str) {
 
 /// JSON with each character past ASCII written as an escape. On Windows, Copilot CLI's hooks
 /// run in PowerShell, which passes a program's output on in a code page of its own, and so
-/// may Grok Build's.
+/// may Grok Build's and Antigravity CLI's, which run in `cmd`.
 fn ascii(v: &Value) -> String {
     let mut out = String::new();
     for c in v.to_string().chars() {
@@ -657,6 +672,119 @@ fn taken(file: &Path) -> Option<String> {
     let news = std::fs::read_to_string(&mine).ok();
     let _ = std::fs::remove_file(&mine);
     news.filter(|n| !n.trim().is_empty())
+}
+
+/// One of Antigravity CLI's events, and what to tell it back, if anything. Its hooks have no
+/// event for a prompt: its model's first call for one (`PreInvocation`, number 0) is where a
+/// turn starts, and where Odnu's commands are answered in its model's place, as a step its
+/// window shows as a line. What its model is to hear of its turns goes in with that call.
+async fn antigravity(e: &Value, session: &str) -> Option<Value> {
+    // A subagent's events are part of the turn that started it.
+    let root = e["rootConversationId"].as_str();
+    if root.is_some_and(|root| e["conversationId"].as_str() != Some(root)) {
+        return None;
+    }
+    let event = e["hookEventName"].as_str()?;
+    let first = event == "PreInvocation" && e["invocationNum"] == 0;
+    if event == "PreInvocation" && !first {
+        return None;
+    }
+    let place = Place {
+        agent: &ANTIGRAVITY,
+        pid: agent_above()?,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &ANTIGRAVITY,
+        shown: Shown::Plain,
+    };
+    let log = e["transcriptPath"].as_str().map(PathBuf::from);
+    if first && let Some(asked) = antigravity_asks(e["lastUserInput"].as_str().unwrap_or("")) {
+        // Antigravity tells no hook of a turn stopped with Esc. One still open when a
+        // message can be sent was stopped, and is the one meant.
+        if let Some(client) = place.server(false).await {
+            let stopped = json!({
+                "app": ANTIGRAVITY.app, "name": ANTIGRAVITY.name, "pid": place.pid,
+                "terminal": place.terminal, "event": "idle", "cwd": e["cwd"], "log": log,
+            });
+            let _ = client.call("agent.event", stopped).await;
+        }
+        // The log says which turns are this session's, when it goes on in another process.
+        let mut e = e.clone();
+        e["transcript_path"] = json!(log);
+        if let Some(answer) = command(&place, &asked, &e, how).await {
+            return Some(json!({
+                "injectSteps": [{"userMessage": format!("Odnu: {answer}")}],
+                "terminationBehavior": "terminate",
+            }));
+        }
+    }
+    let said = antigravity_says(e, log.as_deref())?;
+    let starts = matches!(said.event, "start" | "prompt");
+    let client = place.server(starts).await?;
+    // A prompt's steps so far name it, in its conversation.
+    let conversation = e["conversationId"].as_str().unwrap_or("");
+    let turn = first.then(|| format!("{conversation}:{}", e["initialNumSteps"]));
+    let asked = json!({
+        "app": ANTIGRAVITY.app, "name": ANTIGRAVITY.name, "pid": place.pid,
+        "terminal": place.terminal, "event": said.event, "text": said.text, "kind": said.kind,
+        "own": said.own, "turn": turn, "cwd": e["cwd"], "log": log,
+    });
+    let answer = client.call("agent.event", asked).await.ok()?;
+    let news = news(&answer).filter(|_| said.event == "prompt")?;
+    Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": news}}]}))
+}
+
+/// What Antigravity CLI's prompt asks of Odnu: `/odnu:undo 2`. A plain `/undo` is its own.
+fn antigravity_asks(prompt: &str) -> Option<String> {
+    let asked = prompt.trim().strip_prefix(ANTIGRAVITY.command)?;
+    Some(asked.trim().to_string())
+}
+
+/// Antigravity CLI's events, as `agent.event` takes them. It goes on after a turn by itself
+/// too (a subagent it left working has finished, say): that prompt isn't one typed. A turn
+/// ends with `Stop`, which says why; one with work of its own still going isn't over yet,
+/// and one that a hook of Odnu's ended was a command, never a turn. One stopped with Esc
+/// ends with no event: the next message says it was.
+fn antigravity_says(e: &Value, log: Option<&Path>) -> Option<Said> {
+    let said = |event, text| Said {
+        event,
+        text,
+        ..Said::default()
+    };
+    Some(match e["hookEventName"].as_str()? {
+        "SessionStart" => said("start", None),
+        "PreInvocation" => {
+            let steps = e["initialNumSteps"].as_u64().unwrap_or(0);
+            match log.and_then(|log| agentlog::antigravity_own(log, steps)) {
+                Some(about) => Said {
+                    event: "prompt",
+                    text: Some(about),
+                    own: true,
+                    ..Said::default()
+                },
+                None => {
+                    let typed = e["lastUserInput"].as_str().unwrap_or("").trim();
+                    said("prompt", Some(typed.to_string()))
+                }
+            }
+        }
+        "Stop" if e["fullyIdle"] == false => return None,
+        "Stop" => match e["terminationReason"].as_str() {
+            Some("TERMINAL_CUSTOM_HOOK") => return None,
+            Some("USER_CANCELED") => said("idle", None),
+            Some("ERROR") => {
+                let why = e["error"].as_str().map(str::trim).filter(|w| !w.is_empty());
+                said("error", why.map(String::from))
+            }
+            _ => {
+                let last = log.and_then(agentlog::antigravity_said);
+                said("done", last.map(|last| agentlog::without_paths(&last)))
+            }
+        },
+        _ => return None,
+    })
 }
 
 /// What Codex's prompt asks of Odnu: `odnu undo`, `odnu undo 2`, or the same as one of the
@@ -1544,6 +1672,102 @@ mod tests {
         let said = grok_says(&asks, Some(&log)).unwrap();
         assert_eq!(said.text.as_deref(), Some("Tool permission requested"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn antigravity_event(event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hookEventName": event, "conversationId": "518a0102-3c73",
+            "rootConversationId": "518a0102-3c73", "cwd": "/tmp/app",
+            "workspacePaths": ["/tmp/app"], "lastUserInput": "Fix it",
+            "modelName": "gemini-4-neon-high",
+        });
+        for (k, v) in more.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    #[test]
+    fn antigravitys_events_say_where_its_turn_is() {
+        let says = |e: Value| antigravity_says(&e, None).map(|s| (s.event, s.text, s.own));
+        assert_eq!(
+            says(antigravity_event("SessionStart", json!({}))),
+            Some(("start", None, false))
+        );
+        let first = json!({"invocationNum": 0, "initialNumSteps": 1});
+        assert_eq!(
+            says(antigravity_event("PreInvocation", first)),
+            Some(("prompt", Some("Fix it".into()), false))
+        );
+        let stop = |more: Value| {
+            let mut e = antigravity_event("Stop", json!({"fullyIdle": true, "error": ""}));
+            for (k, v) in more.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            says(e)
+        };
+        assert_eq!(
+            stop(json!({"terminationReason": "NO_TOOL_CALL"})),
+            Some(("done", None, false))
+        );
+        assert_eq!(
+            stop(json!({"terminationReason": "USER_CANCELED"})),
+            Some(("idle", None, false))
+        );
+        assert_eq!(
+            stop(json!({"terminationReason": "ERROR", "error": " quota exhausted "})),
+            Some(("error", Some("quota exhausted".into()), false))
+        );
+        // Odnu's own answer to a command ended it: that was no turn.
+        assert_eq!(
+            stop(json!({"terminationReason": "TERMINAL_CUSTOM_HOOK"})),
+            None
+        );
+        // Something it started still works: the turn goes on.
+        let working = json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false});
+        assert_eq!(stop(working), None);
+        assert_eq!(says(antigravity_event("PreToolUse", json!({}))), None);
+    }
+
+    #[test]
+    fn what_antigravity_went_on_from_by_itself_is_no_prompt_typed() {
+        let dir = std::env::temp_dir().join(format!("odnu-hook-agy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("transcript_full.jsonl");
+        let lines = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                   "created_at": "2027-01-01T21:41:59Z",
+                   "content": "<USER_REQUEST>\nFix it\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                   "created_at": "2027-01-01T21:42:30Z",
+                   "content": "The subagent you started has finished."}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&log, text).unwrap();
+        let says = |steps: u64| {
+            let e = antigravity_event(
+                "PreInvocation",
+                json!({"invocationNum": 0, "initialNumSteps": steps}),
+            );
+            antigravity_says(&e, Some(&log)).map(|s| (s.event, s.text, s.own))
+        };
+        assert_eq!(says(1), Some(("prompt", Some("Fix it".into()), false)));
+        let own = "The subagent you started has finished.";
+        assert_eq!(says(2), Some(("prompt", Some(own.into()), true)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_antigravity_command_is_odnus_only_by_its_name() {
+        assert_eq!(
+            antigravity_asks(" /odnu:undo 2\n").as_deref(),
+            Some("undo 2")
+        );
+        assert_eq!(antigravity_asks("/odnu:turns").as_deref(), Some("turns"));
+        // Antigravity's own, which rewinds its conversation.
+        assert_eq!(antigravity_asks("/undo"), None);
+        assert_eq!(antigravity_asks("/turns"), None);
+        assert_eq!(antigravity_asks("Explain /odnu:undo to me"), None);
     }
 
     #[test]

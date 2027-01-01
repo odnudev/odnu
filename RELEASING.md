@@ -37,7 +37,9 @@ permanent, and a person checks the release before it reaches anyone's machine.
      (a test refuses one that is behind, and one that isn't the other's). The Codex
      plugin has a version of its own, in `codex-plugin/.codex-plugin/plugin.json`, and a new
      one whenever its files change: Codex takes the plugin from `main` as it starts, not
-     from a release, and keeps each version in a folder of its own;
+     from a release, and keeps each version in a folder of its own. So do the Copilot CLI
+     plugin (`copilot-plugin/plugin.json`) and the Antigravity CLI plugin
+     (`antigravity-plugin/plugin.json`), which are installed from `main` too;
    - the line counts in `docs/src/design.md` recounted (below), and the test counts
      in `docs/src/testing.md` set to the totals `cargo test` prints.
 

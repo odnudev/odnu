@@ -213,6 +213,48 @@ pub(crate) fn grok_asks(log: &Path) -> Option<String> {
     None
 }
 
+/// The end of a log, as whole lines: what is read of a log that may be long.
+fn tail_lines(log: &Path) -> Option<Vec<Value>> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    let lines = tail.split(|b| *b == b'\n');
+    Some(
+        lines
+            .filter_map(|l| serde_json::from_slice(l).ok())
+            .collect(),
+    )
+}
+
+/// What Antigravity CLI goes on from where a prompt of its own starts a turn, not one typed:
+/// the step before its model's first call, by its transcript, `steps` long by then. None for
+/// a prompt typed, or where the transcript doesn't say.
+pub(crate) fn antigravity_own(log: &Path, steps: u64) -> Option<String> {
+    let lines = tail_lines(log)?;
+    let step = lines
+        .iter()
+        .find(|v| v["step_index"].as_u64() == steps.checked_sub(1))?;
+    if step["type"] == "USER_INPUT" && step["source"] == "USER_EXPLICIT" {
+        return None;
+    }
+    let content = antigravity_request(step["content"].as_str().unwrap_or(""));
+    let first = content.lines().map(str::trim).find(|l| !l.is_empty());
+    let about = first.map(|l| shown(l.as_bytes(), 200));
+    Some(about.unwrap_or_else(|| "something it started ended".into()))
+}
+
+/// What Antigravity CLI's model said last, by its transcript.
+pub(crate) fn antigravity_said(log: &Path) -> Option<String> {
+    let lines = tail_lines(log)?;
+    lines.iter().rev().find_map(|v| {
+        let text = v["content"].as_str().map(str::trim)?;
+        (v["type"] == "PLANNER_RESPONSE" && !text.is_empty()).then(|| text.to_string())
+    })
+}
+
 /// Whether a command that an agent asked a permission for runs now, so that it was allowed:
 /// nothing else says so before the command ends. `asks` is what the agent asked, such as
 /// `Bash: npm publish`.
@@ -706,6 +748,9 @@ struct Call {
     at_ms: u64,
     /// Set for an old-style subagent entry in the session's own log.
     by: Option<String>,
+    /// How many prompts the log has before it: the turn it was made in, where the log's
+    /// times are too coarse to say.
+    prompt: usize,
 }
 
 /// One log file, read up to `offset`.
@@ -725,6 +770,11 @@ struct File {
     cwd: Option<String>,
     /// The latest calls of Codex's that are code.
     codes: VecDeque<Code>,
+    /// Antigravity CLI's calls waiting for the steps that say how they went, in order.
+    waiting: VecDeque<String>,
+    /// Its times are whole seconds (Antigravity CLI's), so a call may be up to a second
+    /// later than it says.
+    whole_seconds: bool,
 }
 
 /// A call of Codex's that is code, and makes the calls proper.
@@ -792,6 +842,14 @@ impl File {
     fn take(&mut self, line: &[u8]) {
         // Most entries hold no call, result or prompt; skip them without parsing.
         let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+        // Each of Antigravity CLI's steps matters, whatever it quotes.
+        if has(b"\"step_index\"")
+            && has(b"\"created_at\"")
+            && let Ok(v) = serde_json::from_slice::<Value>(line)
+            && v.get("step_index").is_some()
+        {
+            return self.antigravity_step(&v);
+        }
         if !has(b"\"tool_use\"") && !has(b"\"tool_result\"") {
             if OTHER_NEEDLES.iter().any(|n| has(n)) {
                 self.take_other(line);
@@ -823,6 +881,7 @@ impl File {
                         what: what_of(tool, &b["input"]),
                         at_ms,
                         by: e.sidechain.then(|| "a subagent".to_string()),
+                        prompt: self.prompts.len(),
                     });
                 }
             }
@@ -989,6 +1048,57 @@ impl File {
         self.results.insert(id.to_string(), error);
     }
 
+    /// One of the steps Antigravity CLI's transcript has: a prompt typed, a response of its
+    /// model's with the calls it made, or a step that says how one of them went. The steps
+    /// name no call: those after a response with calls say how each went, in order, each
+    /// written once it is over. Its times are whole seconds.
+    fn antigravity_step(&mut self, v: &Value) {
+        self.whole_seconds = true;
+        let at_ms = v["created_at"].as_str().and_then(parse_time).unwrap_or(0);
+        let step = v["step_index"].as_u64().unwrap_or(0);
+        match v["type"].as_str() {
+            // What a hook puts in comes as the system's: only what was typed is a prompt.
+            Some("USER_INPUT") => {
+                if v["source"] == "USER_EXPLICIT" {
+                    let text = antigravity_request(v["content"].as_str().unwrap_or(""));
+                    if !text.is_empty() {
+                        self.prompts.push((at_ms, text));
+                    }
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                let calls = v["tool_calls"].as_array().into_iter().flatten();
+                for (i, c) in calls.enumerate() {
+                    let Some(tool) = c["name"].as_str() else {
+                        continue;
+                    };
+                    let id = format!("{step}.{i}");
+                    self.call(id.clone(), &id, tool, what_of(tool, &c["args"]), at_ms);
+                    self.waiting.push_back(id);
+                }
+            }
+            _ if v["source"] == "MODEL" => {
+                let Some(id) = self.waiting.pop_front() else {
+                    return;
+                };
+                let out = antigravity_output(v["content"].as_str().unwrap_or(""));
+                let error = match (v["status"].as_str(), v["exit_code"].as_i64()) {
+                    (Some("DONE"), Some(code)) if code != 0 => {
+                        Some(with_output(&format!("exit code {code}"), &out))
+                    }
+                    (Some("DONE"), _) => None,
+                    _ => {
+                        let said = v["error"].as_str().map(str::trim);
+                        let said = said.filter(|e| !e.is_empty()).unwrap_or(&out);
+                        Some(shown(said.as_bytes(), ERROR_MAX))
+                    }
+                };
+                self.results.insert(id, error);
+            }
+            _ => {}
+        }
+    }
+
     fn call(&mut self, key: String, id: &str, tool: &str, what: String, at_ms: u64) {
         if self.seen.insert(key) {
             self.calls.push(Call {
@@ -997,6 +1107,7 @@ impl File {
                 what,
                 at_ms,
                 by: None,
+                prompt: self.prompts.len(),
             });
         }
     }
@@ -1458,11 +1569,14 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
         "run_shell_command" | "bash" | "powershell" | "run_terminal_command" => {
             s("command").trim().replace('\n', " ⏎ ")
         }
+        // Antigravity CLI's.
+        "run_command" => s("CommandLine").trim().replace('\n', " ⏎ "),
         // Copilot CLI's files.
         "view" | "create" | "edit" => s("path"),
-        // Gemini CLI's files, and Grok Build's (`read_file` names its file `target_file`).
-        "write_file" | "replace" | "read_file" | "write" | "search_replace" => {
-            ["file_path", "absolute_path", "path", "target_file"]
+        // Gemini CLI's files, Grok Build's (`read_file` names its file `target_file`), and
+        // Antigravity CLI's (`Path`).
+        "write_file" | "replace" | "read_file" | "write" | "search_replace" | "edit_file" => {
+            ["file_path", "absolute_path", "path", "target_file", "Path"]
                 .iter()
                 .find_map(|k| input[*k].as_str())
                 .unwrap_or("")
@@ -1488,8 +1602,13 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
             Some(url) => url.to_string(),
             None => s("prompt"),
         },
-        "google_web_search" | "web_search" => s("query"),
+        "google_web_search" | "web_search" | "search_web" => s("query"),
         "Agent" | "Task" | "task" | "spawn_subagent" => s("description"),
+        "invoke_subagent" => ["Role", "TypeName"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .unwrap_or("")
+            .to_string(),
         "Skill" | "skill" => ["skill", "name", "command"]
             .iter()
             .find_map(|k| input[*k].as_str())
@@ -1527,6 +1646,30 @@ fn result_text(content: &Value) -> String {
     shown(joined.as_bytes(), ERROR_MAX)
 }
 
+/// What was typed at Antigravity CLI: its prompt step holds it between `<USER_REQUEST>` and
+/// `</USER_REQUEST>`, with what the CLI adds after it.
+fn antigravity_request(content: &str) -> String {
+    let asked = content
+        .split_once("<USER_REQUEST>")
+        .and_then(|(_, rest)| rest.split_once("</USER_REQUEST>"))
+        .map_or(content, |(asked, _)| asked);
+    asked.trim().to_string()
+}
+
+/// What one of Antigravity CLI's calls printed, on one line: a command's output, after the
+/// times its step begins with.
+fn antigravity_output(content: &str) -> String {
+    let printed = match content.split_once("Command output:\n") {
+        Some((_, printed)) => printed.to_string(),
+        None => content
+            .lines()
+            .filter(|l| !l.starts_with("Created At:") && !l.starts_with("Completed At:"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    result_text(&Value::String(printed.trim().to_string()))
+}
+
 /// A subagent's task, from the `.meta.json` beside its log.
 fn subagent_task(log: &Path) -> Option<String> {
     let meta: Value =
@@ -1559,6 +1702,7 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
             | "edit"
             | "write"
             | "search_replace"
+            | "edit_file"
     );
     let Some(root) = root.filter(|_| file_tool) else {
         return what.to_string();
@@ -1604,6 +1748,7 @@ enum Kind {
     Codex,
     Gemini,
     Grok,
+    Antigravity,
 }
 
 /// Which of them a process runs: by the program's name, or when the program is an
@@ -1634,12 +1779,14 @@ fn kind_of(argv: &[String]) -> Option<Kind> {
         "codex" => Some(Kind::Codex),
         "gemini" => Some(Kind::Gemini),
         "grok" => Some(Kind::Grok),
+        // Antigravity CLI's installer names it `agy`; its archive, `antigravity`.
+        "agy" | "antigravity" => Some(Kind::Antigravity),
         _ => None,
     }
 }
 
-/// A Codex, Gemini CLI or Grok Build running in a terminal's process session: where it
-/// keeps its files, and the folder it works in.
+/// A Codex, Gemini CLI, Grok Build or Antigravity CLI running in a terminal's process
+/// session: where it keeps its files, and the folder it works in.
 #[derive(Debug, PartialEq)]
 struct Agent {
     kind: Kind,
@@ -1655,11 +1802,12 @@ fn agent(argv: &[String], env: &HashMap<String, String>, cwd: Option<String>) ->
         Kind::Codex => var("CODEX_HOME").or_else(|| Some(user()?.join(".codex")))?,
         Kind::Gemini => var("GEMINI_CLI_HOME").or_else(user)?.join(".gemini"),
         Kind::Grok => var("GROK_HOME").or_else(|| Some(user()?.join(".grok")))?,
+        Kind::Antigravity => user()?.join(".gemini").join("antigravity-cli"),
     };
     Some(Agent { kind, home, cwd })
 }
 
-/// The Codex, Gemini and Grok Build CLIs running in `leader`'s process session.
+/// The Codex, Gemini, Grok Build and Antigravity CLIs running in `leader`'s process session.
 fn session_agents(leader: u32) -> Vec<Agent> {
     let mut agents: Vec<Agent> = Vec::new();
     for pid in session_pids(leader) {
@@ -1790,6 +1938,7 @@ fn same_folder(a: &str, b: &str) -> bool {
 /// clocks and flushes are not exact.
 const FIND_SLACK_MS: u64 = 2000;
 const DAY_MS: u64 = 86_400_000;
+const SECOND_MS: u64 = 1000;
 
 /// Codex's rollouts written since `since_ms`, in the day folders they can be in up to
 /// `to_ms`: a day either side, since Codex names them by its own clock and zone.
@@ -1857,6 +2006,34 @@ fn grok_logs(home: &Path, cwd: Option<&str>, since_ms: u64) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Antigravity CLI's transcripts written since `since_ms`, one for each conversation:
+/// `<home>/brain/<id>/.system_generated/logs/transcript_full.jsonl`. None names the folder
+/// it was in: a turn's prompt says which is its own.
+fn antigravity_logs(home: &Path, since_ms: u64) -> Vec<PathBuf> {
+    let Ok(conversations) = std::fs::read_dir(home.join("brain")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = conversations
+        .flatten()
+        .map(|c| antigravity_transcript(&c.path()))
+        .filter(|log| {
+            let at = log.metadata().and_then(|m| m.modified()).ok();
+            let at = at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            at.is_some_and(|d| d.as_millis() as u64 >= since_ms)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Where Antigravity CLI keeps a conversation's transcript, by the conversation's folder.
+pub(crate) fn antigravity_transcript(conversation: &Path) -> PathBuf {
+    conversation
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl")
 }
 
 /// A name with `%2F` and the like turned back into what they stand for.
@@ -2001,6 +2178,7 @@ impl Logs {
                 Kind::Codex => codex_logs(&a.home, since, to_ms),
                 Kind::Gemini => gemini_logs(&a.home, a.cwd.as_deref(), since),
                 Kind::Grok => grok_logs(&a.home, a.cwd.as_deref(), since),
+                Kind::Antigravity => antigravity_logs(&a.home, since),
             };
             for path in paths {
                 if written.iter().any(|(p, _)| *p == path) {
@@ -2089,11 +2267,25 @@ impl Logs {
             }
             file.refresh(path);
             let by = subagent.then(|| file.task.clone().unwrap_or_else(|| "a subagent".into()));
-            for c in file
-                .calls
-                .iter()
-                .filter(|c| c.at_ms > from_ms && c.at_ms <= to_ms)
-            {
+            // A time in whole seconds is the start of the second the call was made in, and
+            // the second a turn ends in may be the next one's too. Such a log's prompts say
+            // which turn a call was made in: the one after the latest prompt by the turn's
+            // start.
+            let late = if file.whole_seconds { SECOND_MS - 1 } else { 0 };
+            let prompt = file
+                .whole_seconds
+                .then(|| {
+                    file.prompts
+                        .iter()
+                        .filter(|(at, _)| *at <= start_ms)
+                        .count()
+                })
+                .filter(|n| *n > 0);
+            let made_in = |c: &&Call| match prompt {
+                Some(n) => c.prompt == n && c.at_ms <= to_ms,
+                None => c.at_ms + late > from_ms && c.at_ms <= to_ms,
+            };
+            for c in file.calls.iter().filter(made_in) {
                 let result = file.results.get(&c.id);
                 out.push(RanInfo {
                     tool: c.tool.clone(),
@@ -2104,7 +2296,7 @@ impl Logs {
                     // A subagent's own entries are marked as sidechain too: its task
                     // names it better.
                     by: by.clone().or_else(|| c.by.clone()),
-                    gap: c.at_ms < start_ms,
+                    gap: prompt.is_none() && c.at_ms + late < start_ms,
                 });
             }
         }
@@ -3589,6 +3781,9 @@ mod tests {
                 &["/usr/lib/node_modules/.bin/grok", "--trust"],
                 Some(Kind::Grok),
             ),
+            // Antigravity CLI, as its installer names it and as its archive does.
+            (&["/home/me/.local/bin/agy"], Some(Kind::Antigravity)),
+            (&["antigravity", "--continue"], Some(Kind::Antigravity)),
             (&["/bin/codex-helper"], None),
             (&["node", "server.js"], None),
             (&[], None),
@@ -3621,6 +3816,8 @@ mod tests {
             agent(&argv(&["grok"]), &env, None).unwrap().home,
             Path::new("/gk")
         );
+        let a = agent(&argv(&["agy"]), &env, None).unwrap();
+        assert_eq!(a.home, Path::new("/home/me/.gemini/antigravity-cli"));
     }
 
     #[test]
@@ -3875,6 +4072,260 @@ mod tests {
         let outside = d.join("notes.txt");
         assert_eq!(named(&outside, "Edit"), outside.to_str().unwrap());
         assert_eq!(named(&there, "Bash"), there.to_str().unwrap());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One of Antigravity CLI's steps, at `ms` as it writes it: whole seconds.
+    fn step(ms: u64, index: u64, source: &str, kind: &str, more: Value) -> Value {
+        let second = (ms / 1000) % 60;
+        let mut v = json!({
+            "step_index": index, "source": source, "type": kind, "status": "DONE",
+            "created_at": format!("2026-11-29T19:48:{second:02}Z"),
+        });
+        for (k, x) in more.as_object().into_iter().flatten() {
+            v[k.as_str()] = x.clone();
+        }
+        v
+    }
+
+    fn typed(ms: u64, index: u64, prompt: &str) -> Value {
+        let content = format!(
+            "<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe time.\n</ADDITIONAL_METADATA>"
+        );
+        step(
+            ms,
+            index,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            json!({"content": content}),
+        )
+    }
+
+    fn calls(ms: u64, index: u64, calls: Value) -> Value {
+        step(
+            ms,
+            index,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            json!({"tool_calls": calls}),
+        )
+    }
+
+    fn ended(ms: u64, index: u64, more: Value) -> Value {
+        step(ms, index, "MODEL", "GENERIC", more)
+    }
+
+    #[test]
+    fn an_antigravity_transcript_gives_calls_results_and_prompts() {
+        let d = dir();
+        let log = d.join("transcript_full.jsonl");
+        let root = d.join("app");
+        let file = root.join("notes.txt");
+        let out = |printed: &str| {
+            format!(
+                "Created At: now\nCompleted At: now\nCommand exited with code 1.\n\nCommand output:\n{printed}\n"
+            )
+        };
+        append(
+            &log,
+            &[
+                typed(T0, 0, "Write the notes"),
+                calls(
+                    T0,
+                    1,
+                    json!([
+                        {"name": "run_command", "args": {"CommandLine": "cat old.txt", "WaitMsBeforeAsync": 5000}},
+                        {"name": "write_file", "args": {"Path": file, "Content": "hello\n"}},
+                    ]),
+                ),
+                // What a command printed can be anything, Claude Code's words included.
+                ended(
+                    T0,
+                    2,
+                    json!({"exit_code": 1, "content": out("\"tool_result\": no such file")}),
+                ),
+                ended(T0, 3, json!({"content": "Created file."})),
+                // What a hook put in comes as the system's, not as a prompt.
+                step(
+                    T0 + 1000,
+                    4,
+                    "SYSTEM_SDK",
+                    "USER_INPUT",
+                    json!({"content": "<USER_REQUEST>\nOdnu: Undone\n</USER_REQUEST>"}),
+                ),
+                typed(T0 + 1000, 5, "Edit them"),
+                calls(
+                    T0 + 1000,
+                    6,
+                    json!([{"name": "edit_file", "args": {"Path": "/elsewhere/notes.txt", "Target": "a", "Replacement": "b"}}]),
+                ),
+                step(
+                    T0 + 1000,
+                    7,
+                    "MODEL",
+                    "GENERIC",
+                    json!({"status": "ERROR", "error": "path is not absolute", "content": "Encountered error"}),
+                ),
+                step(
+                    T0 + 1000,
+                    8,
+                    "MODEL",
+                    "PLANNER_RESPONSE",
+                    json!({"content": "Done."}),
+                ),
+            ],
+        );
+        let mut f = File::default();
+        f.refresh(&log);
+        assert_eq!(
+            f.prompts,
+            vec![
+                (T0, "Write the notes".into()),
+                (T0 + 1000, "Edit them".into())
+            ]
+        );
+        let (ran, _) = Logs::default().ran(&log, T0, T0, T0 + 9000, Some(&root));
+        let shown: Vec<_> = ran
+            .iter()
+            .map(|r| (r.tool.as_str(), r.what.as_str(), r.ok, r.error.as_deref()))
+            .collect();
+        let failed = "exit code 1 · \"tool_result\": no such file";
+        assert_eq!(
+            shown,
+            [
+                ("run_command", "cat old.txt", Some(false), Some(failed)),
+                ("write_file", "notes.txt", Some(true), None),
+            ]
+        );
+        let (ran, _) = Logs::default().ran(&log, T0 + 500, T0 + 1200, T0 + 9000, Some(&root));
+        let shown: Vec<_> = ran
+            .iter()
+            .map(|r| (r.what.as_str(), r.error.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("/elsewhere/notes.txt", Some("path is not absolute"))]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A call logged in whole seconds goes with the turn whose prompt it follows: the
+    /// second a turn ended in is the next one's too, and so may be the second it began in.
+    #[test]
+    fn calls_logged_in_whole_seconds_go_with_the_prompt_before_them() {
+        let d = dir();
+        let log = d.join("transcript_full.jsonl");
+        let run = |ms, index, command: &str| {
+            calls(
+                ms,
+                index,
+                json!([{"name": "run_command", "args": {"CommandLine": command}}]),
+            )
+        };
+        append(
+            &log,
+            &[
+                typed(T0 + 1000, 0, "first"),
+                run(T0 + 1000, 1, "echo one"),
+                ended(T0 + 1000, 2, json!({"exit_code": 0, "content": ""})),
+                typed(T0 + 2000, 3, "second"),
+                run(T0 + 2000, 4, "echo two"),
+                ended(T0 + 2000, 5, json!({"exit_code": 0, "content": ""})),
+            ],
+        );
+        let whats = |from, start, to| {
+            let (ran, _) = Logs::default().ran(&log, from, start, to, None);
+            ran.iter()
+                .map(|r| (r.what.clone(), r.gap))
+                .collect::<Vec<_>>()
+        };
+        // The first turn began at .300 and ended at 1.800, the second began at 2.100.
+        assert_eq!(
+            whats(T0, T0 + 1300, T0 + 1800),
+            [("echo one".to_string(), false)]
+        );
+        assert_eq!(
+            whats(T0 + 1800, T0 + 2100, T0 + 2900),
+            [("echo two".to_string(), false)]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_antigravity_went_on_from_and_said_last_is_read_from_its_transcript() {
+        let d = dir();
+        let log = d.join("transcript_full.jsonl");
+        append(
+            &log,
+            &[
+                typed(T0, 0, "Write the notes"),
+                step(
+                    T0,
+                    1,
+                    "MODEL",
+                    "PLANNER_RESPONSE",
+                    json!({"content": "Written: notes.txt"}),
+                ),
+                step(
+                    T0,
+                    2,
+                    "SYSTEM_SDK",
+                    "SYSTEM_MESSAGE",
+                    json!({"content": "The reviewer you started has finished.\nIts findings:"}),
+                ),
+                step(
+                    T0,
+                    3,
+                    "MODEL",
+                    "PLANNER_RESPONSE",
+                    json!({"tool_calls": []}),
+                ),
+            ],
+        );
+        // A prompt typed, where the model's first call is made with one step logged.
+        assert_eq!(antigravity_own(&log, 1), None);
+        assert_eq!(
+            antigravity_own(&log, 3).as_deref(),
+            Some("The reviewer you started has finished.")
+        );
+        assert_eq!(antigravity_own(&log, 9), None);
+        assert_eq!(
+            antigravity_said(&log).as_deref(),
+            Some("Written: notes.txt")
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn antigravitys_transcripts_are_the_ones_written_since_the_turn_before() {
+        let d = dir();
+        let home = d.join("antigravity-cli");
+        for id in ["3a1f", "9c2e"] {
+            let log = antigravity_transcript(&home.join("brain").join(id));
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "").unwrap();
+        }
+        // A conversation with no transcript yet has nothing to give.
+        std::fs::create_dir_all(home.join("brain").join("7d4b")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let found = antigravity_logs(&home, now - 60_000);
+        let ids: Vec<_> = found
+            .iter()
+            .map(|l| {
+                l.ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(ids, ["3a1f", "9c2e"]);
+        assert!(antigravity_logs(&home, now + 60_000).is_empty());
+        assert!(antigravity_logs(&d.join("nowhere"), 0).is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

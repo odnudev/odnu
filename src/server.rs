@@ -5265,8 +5265,8 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, Copilot
-/// CLI's, Grok Build's, and Codex's patches, one call per file.
-const EDIT_TOOLS: [&str; 11] = [
+/// CLI's, Grok Build's, Antigravity CLI's, and Codex's patches, one call per file.
+const EDIT_TOOLS: [&str; 12] = [
     "Edit",
     "MultiEdit",
     "Write",
@@ -5278,6 +5278,7 @@ const EDIT_TOOLS: [&str; 11] = [
     "create",
     "write",
     "search_replace",
+    "edit_file",
 ];
 
 /// The files an agent's calls wrote while the turn was open: not calls made before

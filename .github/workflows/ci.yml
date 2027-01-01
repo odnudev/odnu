@@ -68,6 +68,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/grok" --no-audit --no-fund @xai-official/grok@1.0.122
           ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
             GROK="$RUNNER_TEMP/grok/node_modules/.bin/grok" python3 tests/grok/plugin.py
+      - name: The Antigravity CLI plugin, in the real Antigravity CLI
+        run: |
+          sh tests/antigravity/install.sh "$RUNNER_TEMP/agy"
+          ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
+            AGY="$RUNNER_TEMP/agy/agy" python3 tests/antigravity/plugin.py
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
       # Here and not in a job of its own: GitHub is short of Macs, and every job that needs
@@ -266,6 +271,24 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/grok" --no-audit --no-fund @xai-official/grok@1.0.122
           GROK="$RUNNER_TEMP/grok/node_modules/.bin/grok" python3 tests/grok/plugin.py
 
+  antigravity:
+    name: the Antigravity CLI plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: tmux, for Antigravity's window
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Odnu
+        run: cargo build --release --locked
+      - name: Tests
+        run: |
+          sh tests/antigravity/install.sh "$RUNNER_TEMP/agy"
+          AGY="$RUNNER_TEMP/agy/agy" python3 tests/antigravity/plugin.py
+
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
   site:
@@ -295,7 +318,7 @@ jobs:
       - name: shellcheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
-          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh copilot-plugin/scripts/*.sh
+          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh copilot-plugin/scripts/*.sh tests/antigravity/install.sh
       - name: A release named
         run: |
           ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh

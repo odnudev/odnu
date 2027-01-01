@@ -41,6 +41,11 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   `<folder>` being the folder it started in, percent-encoded. [Odnu's plugin](grok.md) names
   it; in a terminal of Odnu's, Odnu finds it as it finds Codex's, below. A subagent keeps a
   log of its own, which a turn doesn't read: its list has the subagent.
+- **Antigravity CLI** keeps a transcript of each conversation,
+  `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl`,
+  which [Odnu's plugin](antigravity.md) names; in a terminal of Odnu's, Odnu finds it as it
+  finds Codex's, below. Its times are whole seconds, so a call goes with the turn whose
+  prompt it follows there.
 - **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
   while the turn ran that took the turn's prompt. Codex writes
   `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the

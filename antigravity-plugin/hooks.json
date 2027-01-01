@@ -1,0 +1,7 @@
+{
+  "odnu": {
+    "SessionStart": [{"command": "odnu hook antigravity", "timeout": 10}],
+    "PreInvocation": [{"command": "odnu hook antigravity", "timeout": 10}],
+    "Stop": [{"command": "odnu hook antigravity", "timeout": 10}]
+  }
+}

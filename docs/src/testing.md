@@ -82,6 +82,11 @@ that the C runtime is inside `odnu.exe`. What they check:
     once, with the result of the next tool call. A turn stopped with Ctrl-C ends as it was.
     The hooks of an older plugin made for Claude Code, which Grok runs too, record Grok as
     itself. The plugin's manifest for Grok gives it those hooks, each the program alone.
+  - Antigravity CLI's plugin hooks, run in `sh` as Antigravity runs them, record a turn with
+    what it ran from Antigravity's transcript, leave a subagent's events to its turn, answer
+    `/odnu:undo` in the model's place and tell of the undo with the next prompt, once. A turn
+    stopped with Esc, of which no hook hears, is the one the next command ends and undoes, and
+    the commands are no turns of their own.
   - Codex's windows share one process, and each conversation has a terminal and turns of its
     own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
     the command or from the ones before. A turn goes on when Codex replaces that process in
@@ -100,7 +105,10 @@ that the C runtime is inside `odnu.exe`. What they check:
   install.ps1 puts it. The Copilot CLI plugin's hooks, run in PowerShell, record a turn and
   undo it, a prompt in other letters than English's coming and going back whole. None runs
   the `odnu` left in the folder it runs in. `odnu.exe hook grok`, as Grok Build runs it,
-  records a turn with what it ran from Grok's log, and undoes it. An agent's terminal and its turns
+  records a turn with what it ran from Grok's log, and undoes it. Antigravity CLI's hooks, run
+  in `cmd` in the plugin's folder, record a turn with what it ran from Antigravity's
+  transcript, a file it wrote shown by its place in the repository, and undo it, a prompt in
+  other letters than English's coming back whole. An agent's terminal and its turns
   outlive a restart of the server. A program in a terminal of Odnu's own shows what it
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
@@ -135,6 +143,15 @@ that the C runtime is inside `odnu.exe`. What they check:
   turn stopped with Ctrl-C is the one `/odnu:undo` takes back, and a permission Grok asks for
   needs you in Odnu. In a terminal of Odnu's own, Grok with no plugin has its turns recorded
   by what it reports, and what each ran read from its log.
+- **The Antigravity CLI plugin in the real Antigravity CLI** (`tests/antigravity/`), with a
+  stand-in for the Gemini API; CI runs these on Linux and on a Mac. Antigravity installs it
+  from its folder. A turn of `agy -p` and one in Antigravity's own window are recorded and
+  undone, the model never gets the message that undoes one, and hears of it with the next
+  prompt; the conversation going on in other processes keeps what each turn ran. What a turn
+  ran is read from Antigravity's transcript, a failed command with its exit code, and a turn
+  stopped with Esc is the one `/odnu:undo` takes back. In a terminal of Odnu's own,
+  Antigravity with no plugin has its turns recorded by what it reports, what each ran read
+  from its transcript, and a permission it asks for needs you.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:

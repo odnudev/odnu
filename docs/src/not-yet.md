@@ -57,8 +57,15 @@
   nor in the Grok Build desktop app, nor with Cursor's old command-line agent. Grok gives its
   model nothing a hook says with a prompt, so it hears of an undo only with the result of its
   next tool call, and a turn with no tool call doesn't hear of it at all. A question it asks
-  you doesn't show as something that needs you. A permission does. Other agents have no such
-  plugin yet: they run in Odnu or through `odnu wrap`.
+  you doesn't show as something that needs you. A permission does.
+- **Antigravity CLI's plugin:** tried with Antigravity CLI 1.6.7 on Linux against a stand-in
+  for the Gemini API, in its own window, with `agy -p` and in a terminal of Odnu's own, and on
+  a Mac by the tests; on Windows only its hooks, run in `cmd` as Antigravity runs them. Nobody
+  has used it with a real model yet, nor in the Antigravity app. No hook of Antigravity's
+  says that it asks for a permission, or that a turn was stopped with Esc: in its own window a
+  permission doesn't show as needing you, and a stopped turn ends with the next message. In a
+  terminal of Odnu's own, it tells the terminal both. Other agents have no such plugin yet:
+  they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

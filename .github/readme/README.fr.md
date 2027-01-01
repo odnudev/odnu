@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **S’intègre à votre façon de travailler.** Gardez tmux ou Herdr. Utilisez `odnu wrap -- claude` pour enregistrer les tours dans n’importe quel panneau sans changer son écran ([comment](https://odnu.dev/docs/wrap.html)). Utilisez les plugins Claude Code et Codex pour annuler tour par tour directement dans votre agent ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Lancez-le dans une [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quand vous avez besoin d’isolation.
 - **Votre dépôt reste le vôtre.** Odnu stocke les instantanés sous forme d’arbres Git sous sa propre ref. Vos branches, HEAD, l’index et l’état du répertoire de travail restent intacts.
 
-## Undo, dans Claude Code, Codex, Copilot CLI et Grok Build
+## Undo, dans Claude Code, Codex, Copilot CLI, Grok Build et Antigravity CLI
 
 ![Claude Code dans un terminal. Trois tours se terminent chacun par les fichiers modifiés et un bouton Undo, et un volet à côté de la conversation montre le diff du deuxième.](../../docs/src/claude-code.png)
 
@@ -80,6 +80,12 @@ Dans [Grok Build](https://odnu.dev/docs/grok.html), qui prend aussi le plugin de
 
 ```sh
 grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
+```
+
+Dans [Antigravity CLI](https://odnu.dev/docs/antigravity.html), `/odnu:undo` annule le dernier tour qui a modifié des fichiers, et `/odnu:turns` les liste :
+
+```sh
+agy plugin install https://github.com/odnudev/odnu/tree/main/antigravity-plugin
 ```
 
 ## Undo, dans une exécution réelle

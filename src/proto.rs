@@ -810,7 +810,8 @@ impl RanInfo {
     pub fn line(&self) -> String {
         let verb = match self.tool.as_str() {
             t if is_command(t) => "$",
-            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" | "search_replace" => "edit",
+            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" | "search_replace"
+            | "edit_file" => "edit",
             "Write" | "write_file" | "create" | "write" => "write",
             "apply_patch" => "patch",
             "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" => "read",
@@ -818,8 +819,8 @@ impl RanInfo {
             "Grep" | "grep_search" | "search_file_content" | "grep" => "grep",
             "Glob" | "glob" => "glob",
             "WebFetch" | "web_fetch" => "fetch",
-            "WebSearch" | "google_web_search" | "web_search" => "search",
-            "Agent" | "Task" | "task" | "spawn_subagent" => "agent",
+            "WebSearch" | "google_web_search" | "web_search" | "search_web" => "search",
+            "Agent" | "Task" | "task" | "spawn_subagent" | "invoke_subagent" => "agent",
             other => other,
         };
         let mut line = String::new();
@@ -842,8 +843,8 @@ impl RanInfo {
     }
 }
 
-/// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's and
-/// Grok Build's.
+/// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's,
+/// Grok Build's and Antigravity CLI's.
 fn is_command(tool: &str) -> bool {
     matches!(
         tool,
@@ -856,6 +857,7 @@ fn is_command(tool: &str) -> bool {
             | "bash"
             | "powershell"
             | "run_terminal_command"
+            | "run_command"
     )
 }
 
@@ -866,7 +868,9 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
         match r.tool.as_str() {
             t if is_command(t) => commands += 1,
             "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "write_file" | "replace"
-            | "apply_patch" | "edit" | "create" | "write" | "search_replace" => edits += 1,
+            | "apply_patch" | "edit" | "create" | "write" | "search_replace" | "edit_file" => {
+                edits += 1
+            }
             "Read"
             | "NotebookRead"
             | "Grep"
@@ -1340,6 +1344,38 @@ mod tests {
         ];
         assert_eq!(lines, wanted);
         assert_eq!(ran_summary(&ran), "1 command · 2 edits · 3 reads · 1 other");
+    }
+
+    #[test]
+    fn antigravity_clis_calls_are_named_and_counted_as_the_others_are() {
+        let call = |tool: &str, what: &str| RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            at_ms: 0,
+            ok: Some(true),
+            error: None,
+            by: None,
+            gap: false,
+        };
+        let ran = [
+            call("run_command", "cargo test"),
+            call("write_file", "notes.md"),
+            call("edit_file", "src/main.rs"),
+            call("read_file", "Cargo.toml"),
+            call("search_web", "tea"),
+            call("invoke_subagent", "reviewer"),
+        ];
+        let lines: Vec<String> = ran.iter().map(RanInfo::line).collect();
+        let wanted = [
+            "$ cargo test",
+            "write notes.md",
+            "edit src/main.rs",
+            "read Cargo.toml",
+            "search tea",
+            "agent reviewer",
+        ];
+        assert_eq!(lines, wanted);
+        assert_eq!(ran_summary(&ran), "1 command · 2 edits · 1 read · 2 others");
     }
 
     #[test]

@@ -14,7 +14,8 @@ own, or look at what another agent did.
 
 An agent that names no terminal means itself: Odnu finds the one it runs in, or its window
 if it has one of its own ([Claude Code](claude-code.md), [Codex](codex.md),
-[Copilot CLI](copilot.md), [Grok Build](grok.md)). All of Codex's
+[Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md)). All of
+Codex's
 windows share one process, so with more than one of them at work in the same folder the tools
 can't tell which one asks, and say that it has to name a terminal.
 

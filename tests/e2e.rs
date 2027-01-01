@@ -13939,6 +13939,206 @@ fn groks_turns_are_recorded_through_its_plugin_and_answered_in_its_window() {
     assert_eq!(turn["end_state"], "idle", "{turn}");
 }
 
+/// Antigravity CLI, as its plugin's hooks see it: a shell by its name, which runs each hook's
+/// command in `sh`, as Antigravity does on Linux and macOS, and the transcript of its
+/// conversation where it keeps one, a step a line, in whole seconds.
+struct Antigravity {
+    process: Own,
+    log: PathBuf,
+    conversation: String,
+    hooks: Value,
+    steps: u64,
+}
+
+impl Antigravity {
+    fn open(s: &Server, cwd: &Path) -> Antigravity {
+        let home = s.dir.join("agy-home");
+        let conversation = "518a0102-3c73-46aa-840d-634dd9db6dad".to_string();
+        let brain = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(&conversation);
+        let log = brain.join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let program = home.join("bin/agy");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .arg("-s")
+            .env("HOME", &home)
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hooks = std::fs::read_to_string(root.join("antigravity-plugin/hooks.json")).unwrap();
+        Antigravity {
+            process,
+            log,
+            conversation,
+            hooks: serde_json::from_str(&hooks).unwrap(),
+            steps: 0,
+        }
+    }
+
+    /// Its transcript goes on, a step as Antigravity CLI 1.6.7 writes one.
+    fn logs(&mut self, kind: &str, source: &str, more: Value) {
+        let at = iso(now_ms());
+        let mut step = json!({
+            "step_index": self.steps, "source": source, "type": kind, "status": "DONE",
+            "created_at": format!("{}Z", &at[..19]),
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            step[k.as_str()] = v.clone();
+        }
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        writeln!(log, "{step}").unwrap();
+        self.steps += 1;
+    }
+
+    /// A prompt typed, as its transcript has it, and its model's first call for it.
+    fn asked(&mut self, s: &Server, prompt: &str) -> Value {
+        let content = format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n");
+        self.logs("USER_INPUT", "USER_EXPLICIT", json!({ "content": content }));
+        let first =
+            json!({"invocationNum": 0, "initialNumSteps": self.steps, "lastUserInput": prompt});
+        self.hook(s, "PreInvocation", first)
+    }
+
+    /// A command its model calls, and how that went.
+    fn calls(&mut self, command: &str, code: i64) {
+        let call = json!([{"name": "run_command", "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000}}]);
+        self.logs("PLANNER_RESPONSE", "MODEL", json!({ "tool_calls": call }));
+        let out = format!("Command exited with code {code}.");
+        self.logs(
+            "GENERIC",
+            "MODEL",
+            json!({"exit_code": code, "content": out}),
+        );
+    }
+
+    /// One of its events through the plugin's hook, in `sh` as Antigravity runs it: what
+    /// that answers, or null.
+    fn hook(&mut self, s: &Server, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hookEventName": event, "conversationId": self.conversation,
+            "rootConversationId": self.conversation, "cwd": self.process.cwd,
+            "workspacePaths": [self.process.cwd], "transcriptPath": self.log,
+            "modelName": "gemini-4-neon-high",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let command = self.hooks["odnu"][event][0]["command"].as_str().unwrap();
+        let command = format!("sh -c '{command}' < '{}'", given.display());
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+}
+
+#[test]
+fn antigravitys_turns_are_recorded_through_its_plugin_and_answered_in_its_window() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("antigravity-plugin/hooks.json").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut agy = Antigravity::open(&s, &repo);
+    // It starts a session as its model is first called: no greeting goes with that.
+    assert_eq!(agy.hook(&s, "SessionStart", json!({})), Value::Null);
+    assert_eq!(agy.asked(&s, "write a greeting"), Value::Null);
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    agy.calls("echo 'good morning' > greeting.txt", 0);
+    agy.calls("make", 2);
+    let next = json!({"invocationNum": 1, "initialNumSteps": agy.steps});
+    assert_eq!(agy.hook(&s, "PreInvocation", next), Value::Null);
+    // A subagent's events are part of its turn.
+    let sub = json!({"conversationId": "7c1f", "invocationNum": 0, "lastUserInput": "look"});
+    assert_eq!(agy.hook(&s, "PreInvocation", sub), Value::Null);
+    agy.logs(
+        "PLANNER_RESPONSE",
+        "MODEL",
+        json!({"content": "It greets now."}),
+    );
+    let over = json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "error": ""});
+    assert_eq!(agy.hook(&s, "Stop", over), Value::Null);
+    let id = terminal_named(&s, "antigravity");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["app"], "antigravity", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    let ran: Vec<(&Value, &Value)> = turn["ran"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["what"], &r["ok"]))
+        .collect();
+    let wanted = [
+        (&json!("echo 'good morning' > greeting.txt"), &json!(true)),
+        (&json!("make"), &json!(false)),
+    ];
+    assert_eq!(ran, wanted, "{turn}");
+    // Odnu answers its commands in its model's place, as a line in its window.
+    let undone = agy.asked(&s, "/odnu:undo");
+    assert_eq!(undone["terminationBehavior"], "terminate", "{undone}");
+    let said = undone["injectSteps"][0]["userMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        said.starts_with("Odnu: Undone: turn 1, \"write a greeting\"."),
+        "{undone}"
+    );
+    assert!(said.contains("Antigravity hears of it with your next message."));
+    assert!(!repo.join("greeting.txt").exists());
+    let ended = json!({"terminationReason": "TERMINAL_CUSTOM_HOOK", "fullyIdle": true});
+    assert_eq!(agy.hook(&s, "Stop", ended), Value::Null);
+    // Its model hears of it with the next prompt's first call, once.
+    let told = agy.asked(&s, "go on");
+    let heard = told["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    let undid = "The user undid your turn 1 (\"write a greeting\", which changed greeting.txt)";
+    assert!(heard.contains(undid), "{told}");
+    assert!(told.get("terminationBehavior").is_none(), "{told}");
+    let next = json!({"invocationNum": 1, "initialNumSteps": agy.steps});
+    assert_eq!(agy.hook(&s, "PreInvocation", next), Value::Null);
+    std::fs::write(repo.join("farewell.txt"), "good night\n").unwrap();
+    agy.calls("echo 'good night' > farewell.txt && sleep 60", 0);
+    // Stopped with Esc, it tells no hook: the command after it ends it, and undoes it.
+    let undone = agy.asked(&s, "/odnu:undo");
+    let said = undone["injectSteps"][0]["userMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        said.starts_with("Odnu: Undone: turn 2, \"go on\"."),
+        "{undone}"
+    );
+    assert!(!repo.join("farewell.txt").exists());
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["end_state"], "idle", "{turn}");
+    // The commands were no turns of their own.
+    assert_eq!(s.turns(&[id.as_str()]).len(), 2);
+}
+
 #[test]
 fn grok_takes_claude_codes_plugin_and_is_itself_there() {
     if !plugin("event.sh").exists() {
