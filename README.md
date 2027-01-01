@@ -71,7 +71,7 @@ ten and undo the one.**
 - **Your repository stays yours.** Odnu stores snapshots as Git trees under its own ref.
   Your branches, HEAD, index and working-tree state remain untouched.
 
-## Undo, inside Claude Code, Codex and Copilot CLI
+## Undo, inside Claude Code, Codex, Copilot CLI and Grok Build
 
 ![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](docs/src/claude-code.png)
 
@@ -96,6 +96,13 @@ latest turn that changed files, or `/odnu:turns` to list them:
 
 ```sh
 copilot plugin marketplace add odnudev/odnu && copilot plugin install odnu@odnu
+```
+
+In [Grok Build](https://odnu.dev/docs/grok.html), which takes the plugin for Claude Code too,
+`/odnu:undo` works the same way, and `/turns` lists the turns:
+
+```sh
+grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 ```
 
 ## Undo, in a real run

@@ -54,7 +54,8 @@ check and undo its turns or to run other agents, has a skill for that:
   turn, and its MCP server answers. It runs on Windows too, where the hooks need Git Bash.
 - `python3 tests/codex/plugin.py` has the real Codex take the Codex plugin and work with it,
   with a stand-in for the model: no sign-in. `python3 tests/copilot/plugin.py` does the same
-  with the real Copilot CLI and the Copilot CLI plugin.
+  with the real Copilot CLI and the Copilot CLI plugin, and `python3 tests/grok/plugin.py`
+  with the real Grok Build and the plugin, which Grok takes as Claude Code's.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -79,6 +80,7 @@ claude plugin validate --strict plugin && claude plugin test plugin   # with Cla
 python3 tests/claude-code/plugin.py   # with Claude Code installed, after cargo build --release
 python3 tests/codex/plugin.py   # with Codex installed
 python3 tests/copilot/plugin.py   # with Copilot CLI installed
+python3 tests/grok/plugin.py   # with Grok Build installed
 ```
 
 When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
@@ -152,13 +154,13 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 |---|---|
 | `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
-| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's or Copilot CLI's |
+| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's or Grok Build's |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel; [vtsift](https://github.com/odnudev/vtsift) says where the parser stands |
 | `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
 | `src/sandbox.rs` | Agents in Docker Sandboxes: what `sbx` is asked for, the folders a sandbox shares, and Termaxa in there |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/server/outside.rs` | Agents in windows of their own: a terminal for each from what its hooks say (`agent.event`), followed by its process and its own files |
-| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex` and `odnu hook copilot`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
+| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex`, `odnu hook copilot` and `odnu hook grok`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
 | `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/hold_windows.rs` | Holders on Windows, where a console can't be handed over: the holder carries its program's terminal to the server, over a named pipe |
@@ -197,11 +199,12 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `RELEASING.md` | How a release is cut, checked and published |
 | `AGENTS.md` | For agents working on Odnu itself: how it's built, tested and checked |
 | `skills/odnu/` | The agent skill: how an agent checks and undoes its turns, and drives other agents, with `odnu` |
-| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server (`scripts/mcp`, and `scripts/mcp.cmd` that Claude Code finds by that name on Windows), with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/` |
+| `plugin/`, `.claude-plugin/` | Odnu's plugin for Claude Code: its hooks, their scripts, its commands and the MCP server (`scripts/mcp`, and `scripts/mcp.cmd` that Claude Code finds by that name on Windows), with a copy of the agent skill (a test keeps the two the same), and the marketplace file that lists it. `plugin/hooks/*.js` is the module Claude Code runs: the Undo at the end of a turn, the pane, and the commands' answers, with its tests in `plugin/tests/`. Grok Build takes the plugin too, from the marketplace file or from Claude Code's plugins, and reads its own manifest first: `plugin/.grok-plugin/plugin.json` gives it the hooks in `plugin/grok/hooks.json`, each `odnu hook grok` run with no shell, kept apart from `plugin/hooks/odnu.js` |
 | `codex-plugin/`, `.agents/plugins/` | Odnu's plugin for Codex: its hooks, two scripts and a `.cmd` for each that Codex runs on Windows, three entries for its menu, and the marketplace file that lists it (Codex reads that one before Claude Code's). Codex takes it from `main` and updates it as it starts, and asks each person to trust its hooks again when any file in it has changed. So change it only for a reason, with a new version in its `plugin.json`, and so that it works with the Odnu that is released: what can be in `src/hook.rs` goes there |
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
 | `copilot-plugin/`, `.github/plugin/` | Odnu's plugin for Copilot CLI: its hooks, by Claude Code's names, which run one script, or `odnu.exe` in PowerShell on Windows, and three skills that are commands in Copilot's menu; and the marketplace file that lists it, which Copilot CLI reads before Claude Code's. Copilot hands a skill on to its model as the skill's text, and the hook knows it by the line that names it (`/odnu:undo $ARGUMENTS`): keep that line |
 | `tests/copilot/` | The Copilot CLI plugin in the real Copilot CLI, with a stand-in for the model |
+| `tests/grok/` | The plugin in the real Grok Build, with a stand-in for the model, and Grok in a terminal of Odnu's own with no plugin |
 | `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
 | `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, agents in windows of their own through their hooks, and the phone's page with a stand-in Tailscale |
 | `tests/windows-install.ps1` | `install.ps1` in Windows PowerShell 5.1 and PowerShell 7, from a copy of a release served on the machine |

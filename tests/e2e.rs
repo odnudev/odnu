@@ -8110,6 +8110,32 @@ fn after_a_reboot_terminals_come_back_stopped_and_start_again_with_the_login_env
 }
 
 #[test]
+fn a_terminals_program_is_told_its_terminal_is_odnus_not_the_one_odnu_was_started_in() {
+    let s = Server::start("");
+    let said = "echo \"in=$TERM_PROGRAM ${TERM_PROGRAM_VERSION:+v} tmux=${TMUX-no}${TMUX_PANE-} screen=${STY-no} zellij=${ZELLIJ-no}${ZELLIJ_PANE_ID-} own=$OWN\"; sleep 30";
+    let out = s
+        .cmd()
+        .args(["run", "--bg", "--name", "says", "--", "sh", "-c", said])
+        .env("TERM_PROGRAM", "vscode")
+        .env("TERM_PROGRAM_VERSION", "1.99.0")
+        .env("TMUX", "/tmp/tmux-1000/default,12,0")
+        .env("TMUX_PANE", "%3")
+        .env("STY", "12.pts-0.box")
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_PANE_ID", "1")
+        .env("OWN", "kept")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let id = first_field(&String::from_utf8_lossy(&out.stdout));
+    let wanted = "in=odnu v tmux=no screen=no zellij=no own=kept";
+    s.eventually("what it was told", Duration::from_secs(5), || {
+        let screen = s.ok(&["read", &id]);
+        (!screen.contains(wanted)).then_some(screen)
+    });
+}
+
+#[test]
 fn with_restore_env_saved_a_terminal_started_after_a_reboot_gets_its_own_environment() {
     let (s, quiet, _) = reboot_with("restore_env = \"saved\"\n");
     s.ok(&["restart", &quiet]);
@@ -13670,4 +13696,320 @@ fn copilots_plugin_is_whole_and_listed_where_copilot_looks_first() {
         .env("ODNU_RUNTIME_DIR", s.dir.join("nowhere"));
     let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "/odnu:undo"});
     assert_eq!(fed(&mut c, &prompt.to_string()), "");
+}
+
+/// A folder as Grok Build names the one it keeps a project's sessions in: its path,
+/// percent-encoded.
+fn grok_folder(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let encoded = |b: u8| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+            (b as char).to_string()
+        }
+        b => format!("%{b:02X}"),
+    };
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|b| encoded(*b))
+        .collect()
+}
+
+/// Grok Build, as the plugin's hooks see it: a shell by its name, which runs each hook's
+/// program with its arguments and no shell between, as Grok does, and a log of its session
+/// where Grok keeps one.
+struct Grok {
+    process: Own,
+    log: PathBuf,
+    session: String,
+    hooks: Value,
+}
+
+impl Grok {
+    fn open(s: &Server, cwd: &Path) -> Grok {
+        let home = s.dir.join("grok-home");
+        let grok_home = home.join(".grok");
+        let session = "01a2ce8f-423a-7f30-ad8f-841d0384659a".to_string();
+        let folder = grok_home.join("sessions").join(grok_folder(cwd));
+        std::fs::create_dir_all(folder.join(&session)).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let program = home.join("bin/grok");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .arg("-s")
+            .env("GROK_HOME", &grok_home)
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hooks = std::fs::read_to_string(root.join("plugin/grok/hooks.json")).unwrap();
+        Grok {
+            process,
+            log: folder.join(&session).join("updates.jsonl"),
+            session,
+            hooks: serde_json::from_str(&hooks).unwrap(),
+        }
+    }
+
+    /// Its log goes on, an update as Grok Build 1.0.122 writes one.
+    fn logs(&self, update: Value) {
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        let at = now_ms();
+        let line = json!({
+            "timestamp": at / 1000, "timestamp_us": at * 1000, "method": "session/update",
+            "params": {"sessionId": self.session, "update": update},
+        });
+        writeln!(log, "{line}").unwrap();
+    }
+
+    /// A command it calls, and how that went.
+    fn calls(&self, id: &str, command: &str, ended: Option<i64>) {
+        self.logs(json!({
+            "sessionUpdate": "tool_call", "toolCallId": id, "title": "run_terminal_command",
+            "rawInput": {"command": command, "description": "Run it"},
+            "_meta": {"x.ai/tool": {"name": "run_terminal_command", "kind": "execute"}},
+        }));
+        if let Some(code) = ended {
+            self.logs(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+                "rawOutput": {"type": "Bash", "exit_code": code},
+            }));
+        }
+    }
+
+    /// One of its events, with Grok's own fields beside Claude Code's, through `command`:
+    /// what that answers, or null.
+    fn runs(&mut self, s: &Server, event: &str, more: Value, command: &str) -> Value {
+        let own: String = event
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| match (i, c.is_ascii_uppercase()) {
+                (0, _) | (_, false) => vec![c.to_ascii_lowercase()],
+                _ => vec!['_', c.to_ascii_lowercase()],
+            })
+            .collect();
+        let mut e = json!({
+            "hookEventName": own, "sessionId": self.session, "cwd": self.process.cwd,
+            "workspaceRoot": self.process.cwd, "timestamp": iso(now_ms()),
+            "permissionMode": "default", "hook_event_name": event,
+            "session_id": self.session, "permission_mode": "default",
+        });
+        // It names its log in each event but these.
+        if !matches!(event, "SessionStart" | "UserPromptSubmit") {
+            e["transcriptPath"] = json!(self.log);
+            e["transcript_path"] = json!(self.log);
+        }
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let command = format!("{command} < '{}'", given.display());
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+
+    /// One of its events through the plugin's hook.
+    fn hook(&mut self, s: &Server, event: &str, more: Value) -> Value {
+        let hook = self.hooks["hooks"][event][0]["hooks"][0].clone();
+        let args: Vec<&str> = hook["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let command = format!("{} {}", hook["command"].as_str().unwrap(), args.join(" "));
+        self.runs(s, event, more, &command)
+    }
+}
+
+/// The terminal of the agent by this name.
+fn terminal_named(s: &Server, name: &str) -> String {
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+    let t = all.iter().find(|t| t["name"] == name).unwrap();
+    t["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn groks_turns_are_recorded_through_its_plugin_and_answered_in_its_window() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut grok = Grok::open(&s, &repo);
+    let hello = grok.hook(&s, "SessionStart", json!({"source": "new"}));
+    let hello = hello["systemMessage"].as_str().unwrap_or("");
+    assert!(
+        hello.contains("/odnu:undo takes back the latest"),
+        "{hello}"
+    );
+    let first = json!({"prompt": "write a greeting", "promptId": "p1"});
+    assert_eq!(grok.hook(&s, "UserPromptSubmit", first), Value::Null);
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    grok.calls("c1", "echo 'good morning' > greeting.txt", Some(0));
+    assert_eq!(grok.hook(&s, "PostToolUse", json!({})), Value::Null);
+    // It asks before a command, says only that it asks, and its log says what for.
+    grok.calls("c2", "make", None);
+    let asks = json!({
+        "notificationType": "permission_prompt", "notification_type": "permission_prompt",
+        "message": "Tool permission requested", "level": "info",
+    });
+    assert_eq!(grok.hook(&s, "Notification", asks), Value::Null);
+    s.eventually("it asks", Duration::from_secs(5), || {
+        let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json"])).unwrap();
+        let t = all.iter().find(|t| t["name"] == "grok");
+        let asks = t.is_some_and(|t| {
+            t["summary"] == "blocked" && t["attention"]["msg"] == "run_terminal_command: make"
+        });
+        (!asks).then(|| format!("{all:?}"))
+    });
+    grok.logs(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "completed",
+        "rawOutput": {"type": "Bash", "exit_code": 2},
+    }));
+    let over = json!({"reason": "end_turn", "promptId": "p1", "last_assistant_message": "Done."});
+    assert_eq!(grok.hook(&s, "Stop", over), Value::Null);
+    let id = terminal_named(&s, "grok");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    let ran: Vec<(&Value, &Value)> = turn["ran"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["what"], &r["ok"]))
+        .collect();
+    let wanted = [
+        (&json!("echo 'good morning' > greeting.txt"), &json!(true)),
+        (&json!("make"), &json!(false)),
+    ];
+    assert_eq!(ran, wanted, "{turn}");
+    // Odnu answers its commands itself, by the names Grok lists them by.
+    let turns = grok.hook(&s, "UserPromptSubmit", json!({"prompt": "/turns"}));
+    assert_eq!(turns["decision"], "block", "{turns}");
+    let undo = json!({"prompt": "/odnu:undo"});
+    let undone = grok.hook(&s, "UserPromptSubmit", undo);
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let reason = undone["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Undone: turn 1, \"write a greeting\"."),
+        "{undone}"
+    );
+    assert!(reason.contains("Grok hears of it once it next uses a tool."));
+    assert!(!repo.join("greeting.txt").exists());
+    let held = json!({"reason": "hook_blocked"});
+    assert_eq!(grok.hook(&s, "StopCancelled", held), Value::Null);
+    // It takes in nothing a hook says with a prompt, so Odnu tells it with what a tool gave
+    // back, once.
+    let next = json!({"prompt": "go on", "promptId": "p2"});
+    assert_eq!(grok.hook(&s, "UserPromptSubmit", next), Value::Null);
+    grok.calls("c3", "ls", Some(0));
+    let told = grok.hook(&s, "PostToolUse", json!({}));
+    let said = told["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    let undid = "The user undid your turn 1 (\"write a greeting\", which changed greeting.txt)";
+    assert!(said.contains(undid), "{told}");
+    assert_eq!(told["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(grok.hook(&s, "PostToolUse", json!({})), Value::Null);
+    // A turn stopped with Ctrl-C ends as it was.
+    let stopped = json!({"reason": "user_interrupt", "promptId": "p2"});
+    assert_eq!(grok.hook(&s, "StopCancelled", stopped), Value::Null);
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["input"], "go on", "{turn}");
+    assert_eq!(turn["end_state"], "idle", "{turn}");
+}
+
+#[test]
+fn grok_takes_claude_codes_plugin_and_is_itself_there() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    // An older Odnu's plugin, installed for Claude Code, has no manifest for Grok: Grok runs
+    // the hooks it has for Claude Code, whose script runs `odnu hook claude-code`.
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut grok = Grok::open(&s, &repo);
+    let script = format!("sh '{}'", plugin("event.sh").display());
+    let first = json!({"prompt": "write a greeting", "promptId": "p1"});
+    assert_eq!(
+        grok.runs(&s, "UserPromptSubmit", first, &script),
+        Value::Null
+    );
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    grok.calls("c1", "echo 'good morning' > greeting.txt", Some(0));
+    let over = json!({"reason": "end_turn", "promptId": "p1"});
+    assert_eq!(grok.runs(&s, "Stop", over, &script), Value::Null);
+    let id = terminal_named(&s, "grok");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["app"], "grok", "{turn}");
+    assert_eq!(turn["ran"][0]["tool"], "run_terminal_command", "{turn}");
+    let undo = json!({"prompt": "/odnu:undo"});
+    let undone = grok.runs(&s, "UserPromptSubmit", undo, &script);
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("Grok hears of it"), "{undone}");
+}
+
+#[test]
+fn groks_manifest_in_the_plugin_gives_it_hooks_of_its_own() {
+    if !plugin("event.sh").exists() {
+        return; // the crate comes without the plugin
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let json = |path: &str| -> Value { serde_json::from_str(&read(path)).unwrap() };
+    // Grok reads the marketplace made for Claude Code, and in the plugin its own manifest
+    // before Claude Code's: one plugin for both, wherever it was installed.
+    let listed = json(".claude-plugin/marketplace.json")["plugins"][0].clone();
+    assert_eq!(listed["source"], "./plugin", "{listed}");
+    let grok = json("plugin/.grok-plugin/plugin.json");
+    let claude = json("plugin/.claude-plugin/plugin.json");
+    assert_eq!(grok["name"], claude["name"], "{grok}");
+    assert_eq!(grok["version"], claude["version"], "{grok}");
+    assert_eq!(grok["hooks"], "./grok/hooks.json", "{grok}");
+    let hooks = json("plugin/grok/hooks.json");
+    let events: Vec<&String> = hooks["hooks"].as_object().unwrap().keys().collect();
+    let wanted = [
+        "Notification",
+        "PostToolUse",
+        "SessionEnd",
+        "SessionStart",
+        "Stop",
+        "StopCancelled",
+        "StopFailure",
+        "UserPromptSubmit",
+    ];
+    assert_eq!(events, wanted);
+    for (event, groups) in hooks["hooks"].as_object().unwrap() {
+        let [group] = groups.as_array().unwrap().as_slice() else {
+            panic!("{event}: {groups}");
+        };
+        // The program itself, with no shell, on Windows too: nothing in the folder it works in
+        // or beside the file, where `hooks/odnu.js` is, takes its name.
+        let hook = &group["hooks"][0];
+        assert_eq!(hook["command"], "odnu", "{event}");
+        assert_eq!(hook["args"], json!(["hook", "grok"]), "{event}");
+        let matcher = (event == "Notification").then_some("permission_prompt");
+        assert_eq!(group["matcher"].as_str(), matcher, "{event}");
+    }
+    assert!(!root.join("plugin/grok/odnu").exists());
 }

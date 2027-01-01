@@ -76,6 +76,12 @@ that the C runtime is inside `odnu.exe`. What they check:
   - Copilot CLI's plugin hooks, run as Copilot runs them, record a turn with what it ran from
     Copilot's log, show a permission it asks for as needing you, answer `/odnu:undo`, and
     tell of the undo with the next prompt. Without Odnu they say nothing.
+  - Grok Build's plugin hooks, run as Grok runs them, with no shell, greet a first session,
+    record a turn with what it ran from Grok's log, show a permission it asks for as needing
+    you, with what for from that log, answer `/turns` and `/odnu:undo`, and tell of the undo
+    once, with the result of the next tool call. A turn stopped with Ctrl-C ends as it was.
+    The hooks of an older plugin made for Claude Code, which Grok runs too, record Grok as
+    itself. The plugin's manifest for Grok gives it those hooks, each the program alone.
   - Codex's windows share one process, and each conversation has a terminal and turns of its
     own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
     the command or from the ones before. A turn goes on when Codex replaces that process in
@@ -93,7 +99,8 @@ that the C runtime is inside `odnu.exe`. What they check:
   Claude Code plugin's MCP server starts from `mcp.cmd` with Odnu on `PATH`, or where
   install.ps1 puts it. The Copilot CLI plugin's hooks, run in PowerShell, record a turn and
   undo it, a prompt in other letters than English's coming and going back whole. None runs
-  the `odnu` left in the folder it runs in. An agent's terminal and its turns
+  the `odnu` left in the folder it runs in. `odnu.exe hook grok`, as Grok Build runs it,
+  records a turn with what it ran from Grok's log, and undoes it. An agent's terminal and its turns
   outlive a restart of the server. A program in a terminal of Odnu's own shows what it
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
@@ -120,6 +127,14 @@ that the C runtime is inside `odnu.exe`. What they check:
   never gets the message that undoes one, and hears of it with the next. What a turn ran is
   read from Copilot's log, a turn stopped with Ctrl-C is the one `/odnu:undo` takes back, and
   a permission Copilot asks for needs you in Odnu.
+- **The plugin in the real Grok Build** (`tests/grok/`), with a stand-in for the model; CI
+  runs these on Linux and on a Mac. Grok takes it from the marketplace file. A turn of
+  `grok -p` and one in Grok's own window are recorded and undone, the model never gets the
+  message that undoes one, and hears of it with its next tool call; the session going on in
+  another process keeps what its first turn ran. What a turn ran is read from Grok's log, a
+  turn stopped with Ctrl-C is the one `/odnu:undo` takes back, and a permission Grok asks for
+  needs you in Odnu. In a terminal of Odnu's own, Grok with no plugin has its turns recorded
+  by what it reports, and what each ran read from its log.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:
@@ -224,7 +239,9 @@ that the C runtime is inside `odnu.exe`. What they check:
   to the terminal it showed. After a reboot (holders killed), terminals come back
   stopped, without raising attention, and start again on `odnu restart`; one set
   to restart always starts by itself. They get the login environment, or their own
-  with `restore_env = "saved"`. A server started while the last one still holds the
+  with `restore_env = "saved"`. A program in a terminal of Odnu's is told that its terminal
+  is Odnu's, and nothing of the terminal app, tmux, screen or zellij that the terminal was
+  started from, the rest of its environment kept. A server started while the last one still holds the
   session waits for it, and one started while a server listens leaves at once. Unit
   tests cover a screen carried to the next server (scrollback, colours, cursor, modes,
   the alternate screen) and passing a terminal between processes.

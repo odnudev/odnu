@@ -1,7 +1,7 @@
 //! `odnu hook AGENT`: what an agent's own hooks run, so that an agent in a window of its
 //! own (a terminal, an editor, an app) has its turns recorded as one in Odnu's terminals
-//! has (`agent.event`). The plugins for Claude Code (`plugin/`), Codex (`codex-plugin/`) and
-//! Copilot CLI (`copilot-plugin/`) run it.
+//! has (`agent.event`). The plugins for Claude Code and Grok Build (`plugin/`), Codex
+//! (`codex-plugin/`) and Copilot CLI (`copilot-plugin/`) run it.
 //!
 //! It never gets in the agent's way. Whatever goes wrong, it exits with 0 and says
 //! nothing, and a prompt waits for it a few seconds at most.
@@ -29,8 +29,8 @@ const FILES_MAX: usize = 10;
 const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code, Codex and Copilot CLI set for a hook.
-const HOOKS_OWN: [&str; 18] = [
+/// How the variables begin that Claude Code, Codex, Copilot CLI and Grok Build set for a hook.
+const HOOKS_OWN: [&str; 22] = [
     "AI_AGENT",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_",
@@ -47,6 +47,10 @@ const HOOKS_OWN: [&str; 18] = [
     "COPILOT_HOOK_",
     "COPILOT_PLUGIN_",
     "COPILOT_PROJECT_DIR",
+    "GROK_HOOK_",
+    "GROK_PLUGIN_",
+    "GROK_SESSION_ID",
+    "GROK_WORKSPACE_ROOT",
     "LINES",
     "PLUGIN_",
 ];
@@ -62,6 +66,8 @@ struct Agent {
     called: &'static str,
     /// What goes before `undo`, `redo` and `turns` in its window.
     command: &'static str,
+    /// When it hears that one of its turns was undone or brought back.
+    hears: &'static str,
 }
 
 static CLAUDE: Agent = Agent {
@@ -70,6 +76,7 @@ static CLAUDE: Agent = Agent {
     program: "Claude Code",
     called: "Claude",
     command: "/odnu:",
+    hears: "with your next message",
 };
 
 /// Codex knows no slash commands but its own.
@@ -79,6 +86,7 @@ static CODEX: Agent = Agent {
     program: "Codex",
     called: "Codex",
     command: "odnu ",
+    hears: "with your next message",
 };
 
 /// Copilot CLI has each of a plugin's skills as a slash command, `/odnu:undo`.
@@ -88,6 +96,19 @@ static COPILOT: Agent = Agent {
     program: "Copilot CLI",
     called: "Copilot",
     command: "/odnu:",
+    hears: "with your next message",
+};
+
+/// Grok Build has each of a plugin's skills as a slash command too. Its own `/undo` takes
+/// that name, so it lists ours as `/odnu:undo`, and the others also as `/redo` and `/turns`.
+/// It gives its model what a hook says only with what a tool gave back.
+static GROK: Agent = Agent {
+    app: "grok",
+    name: "grok",
+    program: "Grok Build",
+    called: "Grok",
+    command: "/odnu:",
+    hears: "once it next uses a tool",
 };
 
 /// The hook's command: the event on standard input, the answer on standard output.
@@ -99,9 +120,12 @@ pub async fn run(agent: &str, session: &str) {
     };
     let answered = async {
         match agent {
+            // Grok Build takes plugins made for Claude Code too, this one's included.
+            "claude-code" if groks(&event) => grok(&event, session).await,
             "claude-code" if !codexs(&event) => claude_code(&event, session).await,
             "codex" => codex(&event, session).await,
             "copilot" => copilot(&event, session).await,
+            "grok" => grok(&event, session).await,
             _ => None,
         }
     };
@@ -110,14 +134,15 @@ pub async fn run(agent: &str, session: &str) {
     let first = agent == "codex" && event["hook_event_name"] == "SessionStart";
     if let Some(answer) = answer.ok().flatten().or(first.then(|| json!({}))) {
         match agent {
-            "copilot" => outln!("{}", ascii(&answer)),
+            "copilot" | "grok" => outln!("{}", ascii(&answer)),
             _ => outln!("{answer}"),
         }
     }
 }
 
 /// JSON with each character past ASCII written as an escape. On Windows, Copilot CLI's hooks
-/// run in PowerShell, which passes a program's output on in a code page of its own.
+/// run in PowerShell, which passes a program's output on in a code page of its own, and so
+/// may Grok Build's.
 fn ascii(v: &Value) -> String {
     let mut out = String::new();
     for c in v.to_string().chars() {
@@ -148,6 +173,12 @@ fn codexs(e: &Value) -> bool {
     let log = Path::new(e["transcript_path"].as_str().unwrap_or(""));
     let log = log.file_name().and_then(|n| n.to_str()).unwrap_or("");
     e["turn_id"].is_string() || log.starts_with("rollout-")
+}
+
+/// Whether an event is one of Grok Build's: it names each in its own words beside Claude
+/// Code's, and tells its hooks which.
+fn groks(e: &Value) -> bool {
+    e["hookEventName"].is_string() || std::env::var_os("GROK_HOOK_EVENT").is_some()
 }
 
 /// What an event of an agent's says, in Odnu's words.
@@ -413,11 +444,7 @@ fn copilot_log(e: &Value, config: Option<&Path>) -> Option<PathBuf> {
     if let Some(named) = e["transcript_path"].as_str() {
         return Some(PathBuf::from(named));
     }
-    let id = e["session_id"].as_str()?;
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
-    if id.is_empty() || id.len() > 64 || !id.chars().all(plain) {
-        return None;
-    }
+    let id = e["session_id"].as_str().filter(|id| plain_id(id))?;
     let session = config?.join("session-state").join(id);
     session.is_dir().then(|| session.join("events.jsonl"))
 }
@@ -427,6 +454,209 @@ fn copilot_config() -> Option<PathBuf> {
     let own = std::env::var_os("COPILOT_HOME").filter(|h| !h.is_empty());
     own.map(PathBuf::from)
         .or_else(|| Some(home()?.join(".copilot")))
+}
+
+/// One of Grok Build's events, and what to tell it back, if anything. Its hooks take Claude
+/// Code's names and fields, with its own beside them. Of what a hook answers, Grok shows why
+/// it held a prompt back and what a first event says, and gives its model
+/// `additionalContext` with what a tool gave back, never with a prompt: what the prompt
+/// would have told it waits for its next call.
+async fn grok(e: &Value, session: &str) -> Option<Value> {
+    // A subagent's events are part of the turn that started it.
+    if e["agent_type"].is_string() || e["subagentType"].is_string() {
+        return None;
+    }
+    let event = e["hook_event_name"].as_str()?;
+    let waits = grok_news_file(e);
+    if event == "PostToolUse" {
+        let news = waits.as_deref().and_then(taken)?;
+        return Some(json!({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": news,
+        }}));
+    }
+    let place = Place {
+        agent: &GROK,
+        pid: agent_above()?,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &GROK,
+        shown: Shown::Plain,
+    };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
+    let log = grok_log(e, grok_home().as_deref());
+    if event == "UserPromptSubmit"
+        && let Some(asked) = grok_asks(e["prompt"].as_str().unwrap_or(""))
+    {
+        // The log says which turns are this session's, when it goes on in another process.
+        let mut e = e.clone();
+        e["transcript_path"] = json!(log);
+        if let Some(reason) = command(&place, &asked, &e, how).await {
+            return Some(json!({"decision": "block", "reason": reason}));
+        }
+    }
+    if event == "SessionEnd"
+        && let Some(waits) = &waits
+    {
+        let _ = std::fs::remove_file(waits);
+    }
+    let said = grok_says(e, log.as_deref())?;
+    let starts = matches!(said.event, "start" | "prompt");
+    let client = place.server(starts).await?;
+    let asked = json!({
+        "app": GROK.app, "name": GROK.name, "pid": place.pid, "terminal": place.terminal,
+        "event": said.event, "text": said.text, "kind": said.kind, "own": said.own,
+        "turn": e["promptId"], "cwd": e["cwd"], "log": log,
+    });
+    match client.call("agent.event", asked).await {
+        Ok(answer) if said.event == "start" => {
+            answer["terminal"].as_str().and_then(|_| hello(cwd, &GROK))
+        }
+        Ok(answer) => {
+            if let (Some(news), Some(waits)) = (news(&answer), waits) {
+                keep(&waits, &news);
+            }
+            None
+        }
+        Err(err) => {
+            let old = err
+                .downcast_ref::<RpcError>()
+                .is_some_and(|x| x.code == code::NO_METHOD);
+            (old && said.event == "start").then(old_server)
+        }
+    }
+}
+
+/// What Grok Build's prompt asks of Odnu: `/odnu:undo 2`, or `/redo` or `/turns` as Grok
+/// lists them. A plain `/undo` is Grok's own and never comes here.
+fn grok_asks(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    if let Some(asked) = prompt.strip_prefix(GROK.command) {
+        return Some(asked.trim().to_string());
+    }
+    let asked = prompt.strip_prefix('/')?;
+    let word = asked.split_whitespace().next()?;
+    matches!(word, "redo" | "turns").then(|| asked.to_string())
+}
+
+/// Grok Build's events, as `agent.event` takes them. A turn that ends without finishing
+/// (stopped, refused, or held back by a hook) ends with `StopCancelled`, one that failed with
+/// `StopFailure`. Its permission notification says only that it asks: its log says what for.
+/// A `Stop` comes again as a session ends, beside `SessionEnd`.
+fn grok_says(e: &Value, log: Option<&Path>) -> Option<Said> {
+    let text = |k: &str| {
+        e[k].as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    let said = |event, text| Said {
+        event,
+        text,
+        ..Said::default()
+    };
+    Some(match e["hook_event_name"].as_str()? {
+        "SessionStart" => said("start", None),
+        "UserPromptSubmit" => {
+            let prompt = text("prompt").unwrap_or_default();
+            match grok_own(&prompt) {
+                Some(about) => Said {
+                    event: "prompt",
+                    text: Some(about),
+                    own: true,
+                    ..Said::default()
+                },
+                None => said("prompt", Some(prompt)),
+            }
+        }
+        "Notification" if e["notification_type"] == "permission_prompt" => Said {
+            kind: Some("permission"),
+            ..said(
+                "blocked",
+                log.and_then(agentlog::grok_asks).or(text("message")),
+            )
+        },
+        "Stop" if matches!(e["reason"].as_str(), Some("shutdown" | "channel_closed")) => {
+            return None;
+        }
+        "Stop" => {
+            let last = text("last_assistant_message");
+            said("done", last.map(|last| agentlog::without_paths(&last)))
+        }
+        "StopCancelled" => said("idle", None),
+        "StopFailure" => said(
+            "error",
+            text("last_assistant_message")
+                .or(text("errorDetails"))
+                .or(text("error")),
+        ),
+        "SessionEnd" => said("exit", None),
+        _ => return None,
+    })
+}
+
+/// What a prompt that Grok Build gives itself is about, such as a subagent that finished
+/// while it waited: the first line of the reminder it sends.
+fn grok_own(prompt: &str) -> Option<String> {
+    let rest = prompt.trim_start().strip_prefix("<system-reminder>")?;
+    let first = rest.lines().map(str::trim).find(|l| !l.is_empty());
+    let about = first.map(|l| l.trim_end_matches(':').to_string());
+    Some(about.unwrap_or_else(|| "something it started ended".into()))
+}
+
+/// Grok Build's log of a session, `<home>/sessions/<folder>/<id>/updates.jsonl`. Its prompt
+/// doesn't name it, and when its first comes the file may not be written yet: the session's
+/// folder is there.
+fn grok_log(e: &Value, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(named) = e["transcript_path"].as_str() {
+        return Some(PathBuf::from(named));
+    }
+    let id = e["session_id"].as_str().filter(|id| plain_id(id))?;
+    let folders = std::fs::read_dir(home?.join("sessions")).ok()?;
+    let session = folders
+        .flatten()
+        .map(|f| f.path().join(id))
+        .find(|s| s.is_dir())?;
+    Some(session.join("updates.jsonl"))
+}
+
+/// Where Grok Build keeps its files: `$GROK_HOME`, or `~/.grok`.
+fn grok_home() -> Option<PathBuf> {
+    let own = std::env::var_os("GROK_HOME").filter(|h| !h.is_empty());
+    own.map(PathBuf::from)
+        .or_else(|| Some(home()?.join(".grok")))
+}
+
+/// Where what Grok Build is to hear of its turns waits for its next call, by its session.
+fn grok_news_file(e: &Value) -> Option<PathBuf> {
+    let id = e["session_id"].as_str().filter(|id| plain_id(id))?;
+    Some(paths::state_dir().join("grok").join(format!("{id}.news")))
+}
+
+/// An id that is a file's name as it is: letters, digits and `-`.
+fn plain_id(id: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    !id.is_empty() && id.len() <= 64 && id.chars().all(plain)
+}
+
+/// News kept until it can be told, after what is already waiting.
+fn keep(file: &Path, news: &str) {
+    let before = std::fs::read_to_string(file).unwrap_or_default();
+    let all = match before.trim().is_empty() {
+        true => news.to_string(),
+        false => format!("{}\n{news}", before.trim_end()),
+    };
+    let _ = paths::write_private(file, all.as_bytes());
+}
+
+/// What waits in a file, taken from it: by one hook only, of those that run at once.
+fn taken(file: &Path) -> Option<String> {
+    let mine = file.with_extension(format!("taken-{}", std::process::id()));
+    std::fs::rename(file, &mine).ok()?;
+    let news = std::fs::read_to_string(&mine).ok();
+    let _ = std::fs::remove_file(&mine);
+    news.filter(|n| !n.trim().is_empty())
 }
 
 /// What Codex's prompt asks of Odnu: `odnu undo`, `odnu undo 2`, or the same as one of the
@@ -1021,7 +1251,7 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
             list("left")
         ));
     }
-    let hears = format!("{} hears of it with your next message.", how.agent.called);
+    let hears = format!("{} hears of it {}.", how.agent.called, how.agent.hears);
     out.push(match action {
         "undo" => format!("{} {} brings it back. {hears}", how.command("redo"), t.turn),
         _ => hears,
@@ -1180,6 +1410,202 @@ mod tests {
         assert_eq!(found(json!({"session_id": "../session-state"})), None);
         assert_eq!(copilot_log(&json!({"session_id": id}), None), None);
         std::fs::remove_dir_all(&config).unwrap();
+    }
+
+    /// An event as Grok Build 1.0.122 sends its hooks one: its own names beside Claude Code's.
+    fn grok_event(own: &str, claudes: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hookEventName": own, "sessionId": "01a2ce8f-423a", "cwd": "/tmp/app",
+            "workspaceRoot": "/tmp/app", "timestamp": "2027-01-01T00:03:44.85+00:00",
+            "permissionMode": "default", "hook_event_name": claudes,
+            "session_id": "01a2ce8f-423a", "permission_mode": "default",
+        });
+        for (k, v) in more.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    #[test]
+    fn groks_events_say_where_its_turn_is_and_when_it_asks() {
+        let says = |e: Value| grok_says(&e, None).map(|s| (s.event, s.text, s.kind, s.own));
+        let prompt = grok_event(
+            "user_prompt_submit",
+            "UserPromptSubmit",
+            json!({"prompt": " Fix it\n", "promptId": "00afd5f3"}),
+        );
+        assert_eq!(
+            says(prompt),
+            Some(("prompt", Some("Fix it".into()), None, false))
+        );
+        // A subagent finished while it waited, and it takes that up by itself.
+        let woke = "<system-reminder>\nWhile you were idle, 1 background subagent completed:\n- [general-purpose] \"Look around\"\n</system-reminder>";
+        let woke = grok_event(
+            "user_prompt_submit",
+            "UserPromptSubmit",
+            json!({"prompt": woke}),
+        );
+        let about = "While you were idle, 1 background subagent completed";
+        assert_eq!(says(woke), Some(("prompt", Some(about.into()), None, true)));
+        let asks = grok_event(
+            "notification",
+            "Notification",
+            json!({
+                "notificationType": "permission_prompt", "message": "Tool permission requested",
+                "level": "info", "notification_type": "permission_prompt",
+            }),
+        );
+        let wanted = Some("Tool permission requested".to_string());
+        assert_eq!(
+            says(asks),
+            Some(("blocked", wanted, Some("permission"), false))
+        );
+        let done = grok_event(
+            "stop",
+            "Stop",
+            json!({"reason": "end_turn", "last_assistant_message": "Done."}),
+        );
+        assert_eq!(
+            says(done),
+            Some(("done", Some("Done.".into()), None, false))
+        );
+        // The one that comes again as the session ends, beside `SessionEnd`.
+        for reason in ["shutdown", "channel_closed"] {
+            let again = grok_event("stop", "Stop", json!({"reason": reason}));
+            assert_eq!(says(again), None, "{reason}");
+        }
+        let failed = grok_event(
+            "stop_failure",
+            "StopFailure",
+            json!({"error": "rate_limit", "errorDetails": "429: slow down"}),
+        );
+        assert_eq!(says(failed).unwrap().1.as_deref(), Some("429: slow down"));
+        for (own, event, want) in [
+            ("session_start", "SessionStart", Some("start")),
+            ("stop_cancelled", "StopCancelled", Some("idle")),
+            ("session_end", "SessionEnd", Some("exit")),
+            ("pre_tool_use", "PreToolUse", None),
+            ("subagent_stop", "SubagentStop", None),
+        ] {
+            let got = says(grok_event(own, event, json!({}))).map(|s| s.0);
+            assert_eq!(got, want, "{event}");
+        }
+        let idle = grok_event(
+            "notification",
+            "Notification",
+            json!({"notification_type": "idle_prompt"}),
+        );
+        assert_eq!(says(idle), None);
+    }
+
+    #[test]
+    fn what_grok_asks_to_run_is_read_from_its_log() {
+        let dir = std::env::temp_dir().join(format!("odnu-grok-asks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("updates.jsonl");
+        let update = |u: Value| json!({"method": "session/update", "params": {"update": u}});
+        let call = |id: &str, command: &str| {
+            update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": id, "title": "run_terminal_command",
+                "rawInput": {"command": command, "description": "Run it"},
+                "_meta": {"x.ai/tool": {"name": "run_terminal_command", "kind": "execute"}},
+            }))
+        };
+        let lines = [
+            call("c1", "echo one > a.txt"),
+            update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1",
+                "status": "completed", "rawOutput": {"type": "Bash", "exit_code": 0}}),
+            ),
+            call("c2", "npm publish"),
+            // What the call is about to do, written before it is allowed.
+            update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2",
+                "kind": "execute", "title": "Execute `npm publish`"}),
+            ),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&log, text).unwrap();
+        let asks = grok_event(
+            "notification",
+            "Notification",
+            json!({"notification_type": "permission_prompt", "message": "Tool permission requested"}),
+        );
+        let said = grok_says(&asks, Some(&log)).unwrap();
+        let wanted = "run_terminal_command: npm publish";
+        assert_eq!(said.text.as_deref(), Some(wanted));
+        // Once it went, nothing waits: the notification's own words stand.
+        let went = update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2",
+            "status": "completed", "rawOutput": {"type": "Bash", "exit_code": 0}}),
+        );
+        let all = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, format!("{all}{went}\n")).unwrap();
+        let said = grok_says(&asks, Some(&log)).unwrap();
+        assert_eq!(said.text.as_deref(), Some("Tool permission requested"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_grok_command_is_found_by_the_names_grok_lists_it_by() {
+        assert_eq!(grok_asks(" /odnu:undo 2\n").as_deref(), Some("undo 2"));
+        assert_eq!(grok_asks("/odnu:turns").as_deref(), Some("turns"));
+        assert_eq!(grok_asks("/turns").as_deref(), Some("turns"));
+        assert_eq!(
+            grok_asks("/redo 3 --force").as_deref(),
+            Some("redo 3 --force")
+        );
+        // Grok's own, which rewinds its conversation.
+        assert_eq!(grok_asks("/undo"), None);
+        assert_eq!(grok_asks("/turnstile"), None);
+        assert_eq!(grok_asks("Explain /odnu:undo to me"), None);
+        assert_eq!(grok_asks("Fix the build"), None);
+    }
+
+    #[test]
+    fn groks_events_are_known_by_its_names_or_its_variables() {
+        let own = grok_event("stop", "Stop", json!({}));
+        assert!(groks(&own));
+        let claudes = json!({"hook_event_name": "Stop", "session_id": "s1"});
+        assert!(!groks(&claudes));
+    }
+
+    #[test]
+    fn groks_log_is_found_by_its_session_where_its_prompt_doesnt_name_it() {
+        let home = std::env::temp_dir().join(format!("odnu-grok-{}", std::process::id()));
+        let id = "01a2ce8f-423a-7f30-ad8f-841d0384659a";
+        let log = home
+            .join("sessions")
+            .join("%2Ftmp%2Fapp")
+            .join(id)
+            .join("updates.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(home.join("sessions/%2Ftmp%2Fother")).unwrap();
+        let found = |e: Value| grok_log(&e, Some(&home));
+        assert_eq!(found(json!({"session_id": id})), Some(log.clone()));
+        let named = json!({"session_id": id, "transcript_path": "/elsewhere/updates.jsonl"});
+        assert_eq!(
+            found(named),
+            Some(PathBuf::from("/elsewhere/updates.jsonl"))
+        );
+        assert_eq!(found(json!({"session_id": "01a2ce8f-0000"})), None);
+        assert_eq!(found(json!({"session_id": "../sessions"})), None);
+        assert_eq!(grok_log(&json!({"session_id": id}), None), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn news_for_grok_waits_in_a_file_and_is_taken_once() {
+        let dir = std::env::temp_dir().join(format!("odnu-grok-news-{}", std::process::id()));
+        let file = dir.join("grok").join("s1.news");
+        assert_eq!(taken(&file), None);
+        keep(&file, "The user undid your turn 1.");
+        keep(&file, "The user brought back your turn 1.");
+        let both = "The user undid your turn 1.\nThe user brought back your turn 1.";
+        assert_eq!(taken(&file).as_deref(), Some(both));
+        assert_eq!(taken(&file), None);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

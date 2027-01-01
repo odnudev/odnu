@@ -40,6 +40,10 @@ It is made for Claude Code, and tested with it in a terminal and in T3 Code; the
 extensions and the desktop app's Code tab run the same hooks. In chat and Cowork there is
 nothing for it to record.
 
+Grok Build's terminal app takes this plugin too, from here or from Claude Code's plugins, and
+a manifest of its own (`.grok-plugin/plugin.json`) gives it hooks of its own
+(`grok/hooks.json`): <https://odnu.dev/docs/grok.html>.
+
 ## Try it
 
 **Take back one turn of several.** Send these, one after the other:

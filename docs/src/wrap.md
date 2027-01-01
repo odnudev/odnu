@@ -9,8 +9,8 @@ queue as Odnu's own terminals:
 odnu wrap -- claude
 ```
 
-For [Claude Code](claude-code.md), [Codex](codex.md) and [Copilot CLI](copilot.md) there's
-also a plugin: their turns
+For [Claude Code](claude-code.md), [Codex](codex.md), [Copilot CLI](copilot.md) and
+[Grok Build](grok.md) there's also a plugin: their turns
 are recorded in any window, without starting them through `odnu wrap`. What `odnu wrap` adds
 is the agent's screen and keyboard: you can watch it and type to it from Odnu and from your
 phone.

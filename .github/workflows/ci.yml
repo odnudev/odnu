@@ -63,6 +63,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/copilot" --no-audit --no-fund @github/copilot@1.0.129
           ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
             COPILOT="$RUNNER_TEMP/copilot/node_modules/.bin/copilot" python3 tests/copilot/plugin.py
+      - name: The plugin in the real Grok Build
+        run: |
+          npm install --prefix "$RUNNER_TEMP/grok" --no-audit --no-fund @xai-official/grok@1.0.122
+          ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
+            GROK="$RUNNER_TEMP/grok/node_modules/.bin/grok" python3 tests/grok/plugin.py
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
       # Here and not in a job of its own: GitHub is short of Macs, and every job that needs
@@ -242,6 +247,24 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/copilot" --no-audit --no-fund @github/copilot@1.0.129
           COPILOT="$RUNNER_TEMP/copilot/node_modules/.bin/copilot" python3 tests/copilot/plugin.py
+
+  grok:
+    name: the plugin in Grok Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: tmux, for Grok's window
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Odnu
+        run: cargo build --release --locked
+      - name: Tests
+        run: |
+          npm install --prefix "$RUNNER_TEMP/grok" --no-audit --no-fund @xai-official/grok@1.0.122
+          GROK="$RUNNER_TEMP/grok/node_modules/.bin/grok" python3 tests/grok/plugin.py
 
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.

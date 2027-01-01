@@ -13,6 +13,7 @@
 - [Claude Code, in any window](claude-code.md)
 - [Codex, in any window](codex.md)
 - [Copilot CLI, in any window](copilot.md)
+- [Grok Build, in any window](grok.md)
 - [Alongside Herdr, tmux, or any terminal](wrap.md)
 - [Agents in Docker Sandboxes](sandboxes.md)
 - [Termaxa, if you want it](termaxa.md)

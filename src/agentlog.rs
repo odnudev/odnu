@@ -35,6 +35,13 @@
 //! (`context.cwd`), `user.message` the prompt, and a call is a `tool.execution_start` with its
 //! `toolCallId`, `toolName` and `arguments`, then a `tool.execution_complete` that says how it
 //! went (`success`, and a command's `shellExecution.exitCode`).
+//! Grok Build (1.0.122) keeps a log per session too, `<home>/sessions/<folder>/<id>/
+//! updates.jsonl`, `<home>` being `$GROK_HOME` or `~/.grok` and `<folder>` the folder it
+//! started in, percent-encoded. Its hooks name it. Each line is one of the updates it streams
+//! (`params.update`), with the time in `timestamp_us`: `user_message_chunk` is the prompt, a
+//! call is a `tool_call` with its `toolCallId`, the tool's name in `_meta` and its
+//! `rawInput`, and a `tool_call_update` with a `status` of `completed` or `failed` says how it
+//! went, a command's exit code in `rawOutput.exit_code`. A subagent has a session of its own.
 //!
 //! None of this is a documented interface. If it changes, turns lose the list of what
 //! they ran, and nothing else.
@@ -176,6 +183,36 @@ pub fn codex_latest(log: &Path) -> Option<Latest> {
     })
 }
 
+/// What Grok Build waits to be allowed to do, by its log: its latest call, which hasn't
+/// ended. The hook that tells of a permission only says that it asks.
+pub(crate) fn grok_asks(log: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    let mut ended = HashSet::new();
+    let lines = tail.split(|b| *b == b'\n').rev();
+    for v in lines.filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
+        let u = &v["params"]["update"];
+        let id = u["toolCallId"].as_str().unwrap_or("");
+        match u["sessionUpdate"].as_str() {
+            Some("tool_call_update") if u["status"].is_string() => {
+                ended.insert(id.to_string());
+            }
+            Some("tool_call") if !ended.contains(id) => {
+                let named = u["_meta"]["x.ai/tool"]["name"].as_str();
+                let tool = named.or(u["title"].as_str())?;
+                return Some(asked_of(tool, &u["rawInput"]));
+            }
+            Some("tool_call") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether a command that an agent asked a permission for runs now, so that it was allowed:
 /// nothing else says so before the command ends. `asks` is what the agent asked, such as
 /// `Bash: npm publish`.
@@ -192,11 +229,30 @@ pub fn allowed(pid: u32, asks: &str) -> bool {
         Some(start) => !start.is_empty() && packed(c).starts_with(start),
         None => !whole.is_empty() && packed(c) == whole,
     };
-    all_pids()
-        .into_iter()
-        .filter(|p| parent(*p) == Some(pid))
-        .filter_map(proc_argv)
-        .any(|argv| argv.last().is_some_and(|c| is_it(c)) || is_it(&argv.join(" ")))
+    // Grok Build hands its shell the command on a channel of its own: what that shell runs
+    // is part of the command.
+    let part_of = |c: &str| {
+        let c = packed(c);
+        let asked = start.as_ref().unwrap_or(&whole);
+        !c.is_empty() && asked.contains(&c)
+    };
+    let kids = |p: u32| {
+        all_pids()
+            .into_iter()
+            .filter(move |c| parent(*c) == Some(p))
+    };
+    kids(pid).any(|kid| {
+        let Some(argv) = proc_argv(kid) else {
+            return false;
+        };
+        let grok = argv.iter().any(|a| a.contains("__grok_user_cmd"));
+        argv.last().is_some_and(|c| is_it(c))
+            || is_it(&argv.join(" "))
+            || grok
+                && kids(kid)
+                    .filter_map(proc_argv)
+                    .any(|a| part_of(&a.join(" ")))
+    })
 }
 
 /// The id of the conversation a log is of: Claude Code and Codex name the file by it.
@@ -304,18 +360,35 @@ pub(crate) fn caught_up(log: &Path, at: &str) -> bool {
 pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
     #[derive(Deserialize)]
     struct Line {
-        #[serde(rename = "type")]
+        #[serde(rename = "type", default)]
         kind: String,
         #[serde(default)]
-        timestamp: Option<String>,
+        timestamp: Option<Value>,
         #[serde(default)]
         payload: Payload,
+        /// Grok Build's: the update, and its time in microseconds.
+        #[serde(default)]
+        params: Params,
+        #[serde(default)]
+        timestamp_us: Option<u64>,
     }
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct Payload {
         #[serde(rename = "type")]
         kind: String,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Params {
+        update: Update,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Update {
+        #[serde(rename = "sessionUpdate")]
+        kind: String,
+        status: Option<String>,
     }
     // Codex's: a command that ended, once it was allowed to run or refused.
     const CODEXS: [&str; 3] = [
@@ -339,13 +412,21 @@ pub fn went_on(log: &Path, from: u64, since_ms: u64) -> bool {
                 // Copilot CLI's: a call that began or ended, or what it said.
                 "tool.execution_start" | "tool.execution_complete" | "assistant.message" => true,
                 "event_msg" | "response_item" => CODEXS.contains(&l.payload.kind.as_str()),
+                // Grok Build's: a call, how one went, or what it said. What a call is about
+                // to do is written before it is allowed.
+                "" => match l.params.update.kind.as_str() {
+                    "tool_call" | "agent_message_chunk" => true,
+                    "tool_call_update" => l.params.update.status.is_some(),
+                    _ => false,
+                },
                 _ => false,
             };
-            went && l
-                .timestamp
-                .as_deref()
-                .and_then(parse_time)
-                .is_some_and(|at| at > since_ms)
+            let at = match (&l.timestamp, l.timestamp_us) {
+                (_, Some(us)) => Some(us / 1000),
+                (Some(Value::String(at)), None) => parse_time(at),
+                _ => None,
+            };
+            went && at.is_some_and(|at| at > since_ms)
         })
 }
 
@@ -762,8 +843,8 @@ impl File {
     }
 }
 
-/// What a Codex, Gemini CLI or Copilot CLI line holds that matters here.
-const OTHER_NEEDLES: [&[u8]; 11] = [
+/// What a Codex, Gemini CLI, Copilot CLI or Grok Build line holds that matters here.
+const OTHER_NEEDLES: [&[u8]; 13] = [
     b"\"function_call",
     b"\"custom_tool_call",
     b"\"local_shell_call\"",
@@ -775,14 +856,20 @@ const OTHER_NEEDLES: [&[u8]; 11] = [
     b"\"type\":\"session.start\"",
     b"\"type\":\"user.message\"",
     b"\"type\":\"tool.execution_",
+    b"\"sessionUpdate\":\"tool_call",
+    b"\"sessionUpdate\":\"user_message_chunk\"",
 ];
 
 impl File {
-    /// A line of a Codex rollout, a Gemini CLI chat or a Copilot CLI log.
+    /// A line of a Codex rollout, a Gemini CLI chat, a Copilot CLI log or a Grok Build log.
     fn take_other(&mut self, line: &[u8]) {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        if let Some(update) = v["params"].get("update") {
+            let at_us = v["timestamp_us"].as_u64().unwrap_or(0);
+            return self.grok_update(update, at_us / 1000);
+        }
         let at_ms = v["timestamp"].as_str().and_then(parse_time).unwrap_or(0);
         match v["type"].as_str() {
             Some("session_meta") => {
@@ -853,6 +940,51 @@ impl File {
             }
             (_, Some(code)) if code != 0 => Some(with_output(&format!("exit code {code}"), &out)),
             _ => None,
+        };
+        self.results.insert(id.to_string(), error);
+    }
+
+    /// One of the updates Grok Build logs: a prompt, a call, or how a call went.
+    fn grok_update(&mut self, u: &Value, at_ms: u64) {
+        match u["sessionUpdate"].as_str() {
+            Some("user_message_chunk") => {
+                let text = u["content"]["text"].as_str().unwrap_or("").trim();
+                if !text.is_empty() {
+                    self.prompts.push((at_ms, text.to_string()));
+                }
+            }
+            Some("tool_call") => {
+                let Some(id) = u["toolCallId"].as_str() else {
+                    return;
+                };
+                let named = u["_meta"]["x.ai/tool"]["name"].as_str();
+                let tool = named.or(u["title"].as_str()).unwrap_or("?");
+                let what = what_of(tool, &u["rawInput"]);
+                self.call(id.to_string(), id, tool, what, at_ms);
+            }
+            Some("tool_call_update") => self.grok_done(u),
+            _ => {}
+        }
+    }
+
+    /// How one of Grok Build's calls went, once it has: it `failed`, with why, or it
+    /// `completed`, which a command did however it ended, its exit code saying that.
+    fn grok_done(&mut self, u: &Value) {
+        let Some(id) = u["toolCallId"].as_str() else {
+            return;
+        };
+        let parts = u["content"].as_array().into_iter().flatten();
+        let text: Vec<&str> = parts
+            .filter_map(|p| p["content"]["text"].as_str())
+            .collect();
+        let text = result_text(&Value::String(text.join("\n")));
+        let error = match u["status"].as_str() {
+            Some("failed") => Some(text),
+            Some("completed") => match u["rawOutput"]["exit_code"].as_i64() {
+                Some(code) if code != 0 => Some(with_output(&format!("exit code {code}"), &text)),
+                _ => None,
+            },
+            _ => return,
         };
         self.results.insert(id.to_string(), error);
     }
@@ -1322,16 +1454,21 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
             };
             command.trim().replace('\n', " ⏎ ")
         }
-        // Gemini CLI, and Copilot CLI's shells.
-        "run_shell_command" | "bash" | "powershell" => s("command").trim().replace('\n', " ⏎ "),
+        // Gemini CLI, Copilot CLI's shells and Grok Build's.
+        "run_shell_command" | "bash" | "powershell" | "run_terminal_command" => {
+            s("command").trim().replace('\n', " ⏎ ")
+        }
         // Copilot CLI's files.
         "view" | "create" | "edit" => s("path"),
-        "write_file" | "replace" | "read_file" => ["file_path", "absolute_path", "path"]
-            .iter()
-            .find_map(|k| input[*k].as_str())
-            .unwrap_or("")
-            .to_string(),
-        "list_directory" => ["dir_path", "path"]
+        // Gemini CLI's files, and Grok Build's (`read_file` names its file `target_file`).
+        "write_file" | "replace" | "read_file" | "write" | "search_replace" => {
+            ["file_path", "absolute_path", "path", "target_file"]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .unwrap_or("")
+                .to_string()
+        }
+        "list_directory" | "list_dir" => ["dir_path", "path", "target_directory"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .unwrap_or("")
@@ -1351,8 +1488,8 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
             Some(url) => url.to_string(),
             None => s("prompt"),
         },
-        "google_web_search" => s("query"),
-        "Agent" | "Task" | "task" => s("description"),
+        "google_web_search" | "web_search" => s("query"),
+        "Agent" | "Task" | "task" | "spawn_subagent" => s("description"),
         "Skill" | "skill" => ["skill", "name", "command"]
             .iter()
             .find_map(|k| input[*k].as_str())
@@ -1417,6 +1554,8 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
             | "view"
             | "create"
             | "edit"
+            | "write"
+            | "search_replace"
     );
     if let Some(rest) = root
         .filter(|_| file_tool)
@@ -1428,11 +1567,12 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
     what.to_string()
 }
 
-/// The agent CLIs that keep a log Odnu can read but name it nowhere.
+/// The agent CLIs that keep a log Odnu can read but name it nowhere a terminal could look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Codex,
     Gemini,
+    Grok,
 }
 
 /// Which of them a process runs: by the program's name, or when the program is an
@@ -1462,12 +1602,13 @@ fn kind_of(argv: &[String]) -> Option<Kind> {
     match name.as_str() {
         "codex" => Some(Kind::Codex),
         "gemini" => Some(Kind::Gemini),
+        "grok" => Some(Kind::Grok),
         _ => None,
     }
 }
 
-/// A Codex or Gemini CLI running in a terminal's process session: where it keeps its
-/// files, and the folder it works in.
+/// A Codex, Gemini CLI or Grok Build running in a terminal's process session: where it
+/// keeps its files, and the folder it works in.
 #[derive(Debug, PartialEq)]
 struct Agent {
     kind: Kind,
@@ -1482,11 +1623,12 @@ fn agent(argv: &[String], env: &HashMap<String, String>, cwd: Option<String>) ->
     let home = match kind {
         Kind::Codex => var("CODEX_HOME").or_else(|| Some(user()?.join(".codex")))?,
         Kind::Gemini => var("GEMINI_CLI_HOME").or_else(user)?.join(".gemini"),
+        Kind::Grok => var("GROK_HOME").or_else(|| Some(user()?.join(".grok")))?,
     };
     Some(Agent { kind, home, cwd })
 }
 
-/// The Codex and Gemini CLIs running in `leader`'s process session.
+/// The Codex, Gemini and Grok Build CLIs running in `leader`'s process session.
 fn session_agents(leader: u32) -> Vec<Agent> {
     let mut agents: Vec<Agent> = Vec::new();
     for pid in session_pids(leader) {
@@ -1656,6 +1798,59 @@ fn gemini_logs(home: &Path, cwd: Option<&str>, since_ms: u64) -> Vec<PathBuf> {
     out
 }
 
+/// Grok Build's session logs written since `since_ms`, in the folder it was started in or
+/// one above it, when the folder is known. Its folders are named by the path, percent-encoded.
+fn grok_logs(home: &Path, cwd: Option<&str>, since_ms: u64) -> Vec<PathBuf> {
+    let Ok(folders) = std::fs::read_dir(home.join("sessions")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in folders.flatten() {
+        let name = f.file_name();
+        let folder = percent_decoded(&name.to_string_lossy());
+        if cwd.is_some_and(|cwd| !Path::new(cwd).starts_with(&folder) && !same_folder(&folder, cwd))
+        {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(f.path()) else {
+            continue;
+        };
+        for s in sessions.flatten() {
+            let log = s.path().join("updates.jsonl");
+            let at = log.metadata().and_then(|m| m.modified()).ok();
+            let at = at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            if at.is_some_and(|d| d.as_millis() as u64 >= since_ms) {
+                out.push(log);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A name with `%2F` and the like turned back into what they stand for.
+fn percent_decoded(name: &str) -> String {
+    let b = name.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The `.jsonl` files in `dir` named `<prefix>…` and changed since `since_ms`.
 fn written_since(dir: &Path, prefix: &str, since_ms: u64) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1774,6 +1969,7 @@ impl Logs {
             let paths = match a.kind {
                 Kind::Codex => codex_logs(&a.home, since, to_ms),
                 Kind::Gemini => gemini_logs(&a.home, a.cwd.as_deref(), since),
+                Kind::Grok => grok_logs(&a.home, a.cwd.as_deref(), since),
             };
             for path in paths {
                 if written.iter().any(|(p, _)| *p == path) {
@@ -2142,6 +2338,11 @@ mod tests {
             .spawn()
             .unwrap();
         let mut alone = std::process::Command::new("sleep").arg("31").spawn();
+        // As Grok Build runs a command: its shell reads it elsewhere, and runs what it says.
+        let mut grok = std::process::Command::new("sh")
+            .args(["-c", ": __grok_user_cmd; sleep 32; :"])
+            .spawn()
+            .unwrap();
         let me = std::process::id();
         // What was started may not have its own name yet.
         let runs = |asks: &str| {
@@ -2154,17 +2355,20 @@ mod tests {
         assert!(runs("Bash: read x; : \"a b\""));
         assert!(runs("Bash: read x;…"), "one that was cut");
         assert!(runs("Bash: sleep 31"), "without its shell");
+        let asked = "run_terminal_command: echo '<p>Soon</p>' > soon.html && sleep 32";
+        assert!(runs(asked), "Grok's");
         for not in [
             "Bash: sleep 3",
             "Bash: ",
             "Bash",
             "Bash: …",
             "mcp__x: sleep",
+            "run_terminal_command: npm publish",
         ] {
             assert!(!allowed(me, not), "{not}");
         }
         assert!(!allowed(shell.id(), "Bash: sleep 31"), "another's");
-        for child in [Some(&mut shell), alone.as_mut().ok()]
+        for child in [Some(&mut shell), alone.as_mut().ok(), Some(&mut grok)]
             .into_iter()
             .flatten()
         {
@@ -2675,6 +2879,218 @@ mod tests {
         );
     }
 
+    /// A line of Grok Build's log, as 1.0.122 writes it: an update of its session.
+    fn grok(ms: u64, update: Value) -> Value {
+        json!({
+            "timestamp": ms / 1000, "timestamp_us": ms * 1000, "method": "session/update",
+            "params": {"sessionId": "01a2ce93", "update": update},
+        })
+    }
+
+    #[test]
+    fn a_grok_log_gives_calls_results_and_prompts() {
+        let d = dir();
+        let root = d.join("repo");
+        let log = d.join("updates.jsonl");
+        let called = |ms, id: &str, tool: &str, input: Value| {
+            let meta = json!({"x.ai/tool": {"version": 1, "name": tool, "kind": "execute"}});
+            let call = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": tool,
+                "rawInput": input, "_meta": meta});
+            grok(T0 + ms, call)
+        };
+        let went = |ms, id: &str, status: &str, text: &str, out: Value| {
+            let content = [json!({"type": "content", "content": {"type": "text", "text": text}})];
+            let update = json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                "status": status, "content": content, "rawOutput": out});
+            grok(T0 + ms, update)
+        };
+        let said = |ms, kind: &str, text: &str| {
+            let said = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+            grok(T0 + ms, said)
+        };
+        let file = root.join("notes.md").display().to_string();
+        append(
+            &log,
+            &[
+                grok(
+                    T0 + 900,
+                    json!({"sessionUpdate": "hook_execution", "event_name": "session_start"}),
+                ),
+                said(1000, "user_message_chunk", "Use the file tools"),
+                called(
+                    1100,
+                    "c1",
+                    "write",
+                    json!({"file_path": file, "content": "one\n"}),
+                ),
+                went(
+                    1150,
+                    "c1",
+                    "completed",
+                    "",
+                    json!({"type": "SearchReplace"}),
+                ),
+                called(
+                    1200,
+                    "c2",
+                    "search_replace",
+                    json!({"file_path": "notes.md", "old_string": "one", "new_string": "two"}),
+                ),
+                // What the call is about to do, before it does it: no status yet.
+                grok(
+                    T0 + 1201,
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2", "kind": "edit", "title": "Edit `notes.md`"}),
+                ),
+                went(
+                    1250,
+                    "c2",
+                    "completed",
+                    "",
+                    json!({"type": "SearchReplace"}),
+                ),
+                called(
+                    1300,
+                    "c3",
+                    "read_file",
+                    json!({"target_file": "missing.md"}),
+                ),
+                went(
+                    1350,
+                    "c3",
+                    "failed",
+                    "Error: /repo/missing.md does not exist.",
+                    json!({"type": "ReadFile"}),
+                ),
+                called(
+                    1400,
+                    "c4",
+                    "run_terminal_command",
+                    json!({"command": "cat old-gone.txt", "description": "Read it"}),
+                ),
+                went(
+                    1450,
+                    "c4",
+                    "completed",
+                    "cat: old-gone.txt: No such file or directory\n",
+                    json!({"type": "Bash", "exit_code": 1}),
+                ),
+                called(
+                    1500,
+                    "c5",
+                    "run_terminal_command",
+                    json!({"command": "echo open > sign.txt"}),
+                ),
+                went(
+                    1550,
+                    "c5",
+                    "completed",
+                    "",
+                    json!({"type": "Bash", "exit_code": 0}),
+                ),
+                called(1600, "c6", "list_dir", json!({"target_directory": "."})),
+                called(
+                    1700,
+                    "c7",
+                    "spawn_subagent",
+                    json!({"description": "Look around", "prompt": "Add a footer"}),
+                ),
+                said(1800, "agent_message_chunk", "Done."),
+                said(2000, "user_message_chunk", "and the footer"),
+            ],
+        );
+        let mut logs = Logs::default();
+        let (calls, _) = logs.ran(&log, T0, T0, T0 + 10_000, Some(&root));
+        assert_eq!(
+            shown_calls(&calls),
+            [
+                "write notes.md",
+                "search_replace notes.md",
+                "✗ read_file missing.md",
+                "✗ run_terminal_command cat old-gone.txt",
+                "run_terminal_command echo open > sign.txt",
+                "list_dir .",
+                "spawn_subagent Look around",
+            ]
+        );
+        assert_eq!(
+            calls[2].error.as_deref(),
+            Some("Error: /repo/missing.md does not exist.")
+        );
+        assert_eq!(
+            calls[3].error.as_deref(),
+            Some("exit code 1 · cat: old-gone.txt: No such file or directory")
+        );
+        assert_eq!(calls[4].ok, Some(true));
+        // Not ended when the turn did.
+        assert_eq!(calls[5].ok, None);
+        let file = &logs.files[&log];
+        let prompts = [
+            (T0 + 1000, "Use the file tools"),
+            (T0 + 2000, "and the footer"),
+        ];
+        let prompts = prompts.map(|(at, p)| (at, p.to_string()));
+        assert_eq!(file.prompts, prompts);
+        assert!(went_on(&log, 0, T0 + 1200));
+        // A prompt isn't the agent going on, nor what a call would do while it may not yet.
+        assert!(!went_on(&log, 0, T0 + 1800));
+        let asks = d.join("asks.jsonl");
+        let about =
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c8", "kind": "execute"});
+        append(&asks, &[grok(T0 + 3000, about)]);
+        assert!(!went_on(&asks, 0, T0 + 2500));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn groks_logs_are_the_ones_in_its_folder_written_since_the_turn_before() {
+        let d = dir();
+        let home = d.join("grok");
+        let here = d.join("app");
+        let folder = |path: &Path| {
+            let name: String = path
+                .display()
+                .to_string()
+                .bytes()
+                .map(|b| match b {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' => {
+                        (b as char).to_string()
+                    }
+                    b => format!("%{b:02X}"),
+                })
+                .collect();
+            home.join("sessions").join(name)
+        };
+        let ours = folder(&here).join("01a2ce93-d11c").join("updates.jsonl");
+        let below = folder(&here.join("src"))
+            .join("01a2ce93-d209")
+            .join("updates.jsonl");
+        let elsewhere = folder(&d.join("other"))
+            .join("01a2ce93-d247")
+            .join("updates.jsonl");
+        for log in [&ours, &below, &elsewhere] {
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(log, "").unwrap();
+        }
+        assert_eq!(
+            percent_decoded(&folder(&here).file_name().unwrap().to_string_lossy()),
+            here.display().to_string()
+        );
+        assert_eq!(percent_decoded("a%2"), "a%2");
+        let cwd = here.join("src").display().to_string();
+        // Grok keeps a session by the folder it started in: this one, or one above it.
+        assert_eq!(
+            grok_logs(&home, Some(&cwd), 0),
+            [ours.clone(), below.clone()]
+        );
+        let mut all = grok_logs(&home, None, 0);
+        all.sort();
+        let mut wanted = vec![ours, below, elsewhere];
+        wanted.sort();
+        assert_eq!(all, wanted);
+        assert_eq!(grok_logs(&home, None, u64::MAX), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A line of Copilot CLI's log, as 1.0.129 writes it.
     fn copilot(ms: u64, kind: &str, data: Value) -> Value {
         json!({"type": kind, "data": data, "id": "e1", "timestamp": at(ms), "parentId": null})
@@ -3136,6 +3552,12 @@ mod tests {
             ),
             // A file named after one, opened by something else, is not the agent.
             (&["vim", "gemini"], None),
+            // Grok Build, from its installer or its npm package's link to the program.
+            (&["/home/me/.grok/bin/grok"], Some(Kind::Grok)),
+            (
+                &["/usr/lib/node_modules/.bin/grok", "--trust"],
+                Some(Kind::Grok),
+            ),
             (&["/bin/codex-helper"], None),
             (&["node", "server.js"], None),
             (&[], None),
@@ -3160,6 +3582,13 @@ mod tests {
         assert_eq!(
             agent(&argv(&["gemini"]), &env, None).unwrap().home,
             Path::new("/g/.gemini")
+        );
+        let a = agent(&argv(&["grok"]), &env, None).unwrap();
+        assert_eq!(a.home, Path::new("/home/me/.grok"));
+        env.insert("GROK_HOME".into(), "/gk".into());
+        assert_eq!(
+            agent(&argv(&["grok"]), &env, None).unwrap().home,
+            Path::new("/gk")
         );
     }
 

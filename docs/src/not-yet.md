@@ -50,8 +50,15 @@
   Copilot app. Copilot shows nothing a hook says but why it held a prompt back, so no line at
   the end of a turn says how to undo it. It tells no hook that a turn was stopped with Ctrl-C,
   or that an error ended it: your next message does. A question it asks you doesn't show as
-  something that needs you. A permission does. Other agents have no such plugin yet: they run
-  in Odnu or through `odnu wrap`.
+  something that needs you. A permission does.
+- **Grok Build's plugin:** tried with Grok Build 1.0.122 on Linux against a stand-in model, in
+  its own window, with `grok -p` and in a terminal of Odnu's own, and on a Mac by the tests;
+  on Windows only its hooks, run as Grok runs them. Nobody has used it with a real model yet,
+  nor in the Grok Build desktop app, nor with Cursor's old command-line agent. Grok gives its
+  model nothing a hook says with a prompt, so it hears of an undo only with the result of its
+  next tool call, and a turn with no tool call doesn't hear of it at all. A question it asks
+  you doesn't show as something that needs you. A permission does. Other agents have no such
+  plugin yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

@@ -35,8 +35,8 @@ work, which commands it ran and which files it wrote.
 Only what you set up:
 
 - **Your agents** talk to the companies that make them, as they do without Odnu. After an
-  undo, the plugin for [Claude Code](claude-code.md), [Codex](codex.md) or
-  [Copilot CLI](copilot.md) tells the agent
+  undo, the plugin for [Claude Code](claude-code.md), [Codex](codex.md),
+  [Copilot CLI](copilot.md) or [Grok Build](grok.md) tells the agent
   which turn is gone. What an agent looks up with [Odnu's tools](mcp.md), such as a turn's
   diff, becomes part of its conversation.
 - **A [review command](second-opinion.md) or a [reviewer agent](reviewer-agent.md)** is
