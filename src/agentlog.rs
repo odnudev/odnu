@@ -1537,7 +1537,10 @@ fn subagent_task(log: &Path) -> Option<String> {
     Some(format!("agent: {}", shown(task.as_bytes(), 80)))
 }
 
-/// A file path relative to the repository, when it is inside it.
+/// A file path relative to the repository, when it is inside it. A path that names the
+/// repository another way than `root` does, through a link or by Windows's short names
+/// (`C:\Users\RUNNER~1`, where `root` has the long ones), is compared as the file system
+/// resolves it.
 fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
     let file_tool = matches!(
         tool,
@@ -1557,14 +1560,42 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
             | "write"
             | "search_replace"
     );
-    if let Some(rest) = root
-        .filter(|_| file_tool)
-        .and_then(|r| Path::new(what).strip_prefix(r).ok())
-        .filter(|rest| !rest.as_os_str().is_empty())
+    let Some(root) = root.filter(|_| file_tool) else {
+        return what.to_string();
+    };
+    let inside = |path: &Path, root: &Path| {
+        path.strip_prefix(root)
+            .ok()
+            .filter(|rest| !rest.as_os_str().is_empty())
+            .map(|rest| rest.display().to_string())
+    };
+    let path = Path::new(what);
+    if let Some(rest) = inside(path, root) {
+        return rest;
+    }
+    if path.is_absolute()
+        && let (Some(path), Ok(root)) = (resolved(path), std::fs::canonicalize(root))
+        && let Some(rest) = inside(&path, &root)
     {
-        return rest.display().to_string();
+        return rest;
     }
     what.to_string()
+}
+
+/// A path as the file system resolves it, links and short names included. A file that is
+/// gone (a turn deleted it, or it was undone) is resolved through the nearest folder above
+/// it that is still there.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(mut found) = std::fs::canonicalize(at) {
+            found.extend(rest.iter().rev());
+            return Some(found);
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
 }
 
 /// The agent CLIs that keep a log Odnu can read but name it nowhere a terminal could look.
@@ -3818,5 +3849,32 @@ mod tests {
             vec![(1000, "fix it".into()), (1000, "look at\nthis".into())]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file an agent names through a link to the repository is still inside it, as is
+    /// one that is gone since. Windows's short names do the same as the link: an agent
+    /// started in `C:\Users\RUNNER~1\…` names files there, and the repository is
+    /// `C:/Users/runneradmin/…` to git.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_through_a_link_to_the_repository_is_shown_inside_it() {
+        let d = dir();
+        let repo = d.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src").join("main.rs"), "").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let named = |p: &Path, tool: &str| shorter(p.to_str().unwrap(), tool, Some(&repo));
+        let there = link.join("src").join("main.rs");
+        assert_eq!(named(&there, "Edit"), "src/main.rs");
+        assert_eq!(
+            named(&link.join("src").join("gone.rs"), "Write"),
+            "src/gone.rs"
+        );
+        // A file outside it, or a call that isn't a file tool's, stays as it was named.
+        let outside = d.join("notes.txt");
+        assert_eq!(named(&outside, "Edit"), outside.to_str().unwrap());
+        assert_eq!(named(&there, "Bash"), there.to_str().unwrap());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
