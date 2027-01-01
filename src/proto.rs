@@ -810,16 +810,16 @@ impl RanInfo {
     pub fn line(&self) -> String {
         let verb = match self.tool.as_str() {
             t if is_command(t) => "$",
-            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" => "edit",
-            "Write" | "write_file" => "write",
+            "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" => "edit",
+            "Write" | "write_file" | "create" => "write",
             "apply_patch" => "patch",
-            "Read" | "NotebookRead" | "read_file" | "read_many_files" => "read",
+            "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" => "read",
             "list_directory" => "ls",
-            "Grep" | "grep_search" | "search_file_content" => "grep",
+            "Grep" | "grep_search" | "search_file_content" | "grep" => "grep",
             "Glob" | "glob" => "glob",
             "WebFetch" | "web_fetch" => "fetch",
             "WebSearch" | "google_web_search" | "web_search" => "search",
-            "Agent" | "Task" => "agent",
+            "Agent" | "Task" | "task" => "agent",
             other => other,
         };
         let mut line = String::new();
@@ -842,11 +842,18 @@ impl RanInfo {
     }
 }
 
-/// A tool that runs a shell command: Claude Code's, Codex's and Gemini CLI's.
+/// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's and Copilot CLI's.
 fn is_command(tool: &str) -> bool {
     matches!(
         tool,
-        "Bash" | "exec_command" | "shell" | "shell_command" | "local_shell" | "run_shell_command"
+        "Bash"
+            | "exec_command"
+            | "shell"
+            | "shell_command"
+            | "local_shell"
+            | "run_shell_command"
+            | "bash"
+            | "powershell"
     )
 }
 
@@ -857,7 +864,7 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
         match r.tool.as_str() {
             t if is_command(t) => commands += 1,
             "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "write_file" | "replace"
-            | "apply_patch" => edits += 1,
+            | "apply_patch" | "edit" | "create" => edits += 1,
             "Read"
             | "NotebookRead"
             | "Grep"
@@ -867,7 +874,9 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
             | "list_directory"
             | "glob"
             | "grep_search"
-            | "search_file_content" => reads += 1,
+            | "search_file_content"
+            | "view"
+            | "grep" => reads += 1,
             _ => other += 1,
         }
         if r.ok == Some(false) {
@@ -1264,6 +1273,38 @@ pub fn key_bytes(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copilot_clis_calls_are_named_and_counted_as_the_others_are() {
+        let call = |tool: &str, what: &str| RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            at_ms: 0,
+            ok: Some(true),
+            error: None,
+            by: None,
+            gap: false,
+        };
+        let ran = [
+            call("bash", "cargo test"),
+            call("create", "notes.md"),
+            call("edit", "src/main.rs"),
+            call("view", "Cargo.toml"),
+            call("grep", "TODO"),
+            call("task", "Review the diff"),
+        ];
+        let lines: Vec<String> = ran.iter().map(RanInfo::line).collect();
+        let wanted = [
+            "$ cargo test",
+            "write notes.md",
+            "edit src/main.rs",
+            "read Cargo.toml",
+            "grep TODO",
+            "agent Review the diff",
+        ];
+        assert_eq!(lines, wanted);
+        assert_eq!(ran_summary(&ran), "1 command · 2 edits · 2 reads · 1 other");
+    }
+
     #[test]
     fn a_turn_shows_its_latest_verdict_and_a_plain_note_does_not_hide_it() {
         let note = |verdict: Option<&str>, text: &str| NoteInfo {

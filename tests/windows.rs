@@ -471,6 +471,59 @@ fn codexs_turns_are_recorded_through_hooks_that_cmd_runs() {
     );
 }
 
+/// On Windows, Copilot CLI runs the `powershell` command of each of the plugin's hooks in
+/// PowerShell, the event on its standard input. That has PowerShell find `odnu.exe` on PATH,
+/// never in the folder it works in, and what it prints must reach Copilot as it was meant: a
+/// prompt in other letters than English's comes and goes back whole.
+#[test]
+fn copilots_turns_are_recorded_through_hooks_that_powershell_runs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let plugin = repo_path("copilot-plugin");
+    let hooks: Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(&plugin).join("hooks").join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let mark = decoy(&s.dir);
+    let hook = |event: &str, more: Value| {
+        let mut e = json!({
+            "hook_event_name": event, "session_id": "0dbb310f-13a5-4f77-b243-0a3a16d7c237",
+            "timestamp": "2026-12-31T23:03:19.689Z", "cwd": repo,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let line = hooks["hooks"][event][0]["powershell"].as_str().unwrap();
+        let mut cmd = s.cmd_of("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", line])
+            .env("PATH", path_with_odnu());
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    hook("SessionStart", json!({"source": "new"}));
+    let asked = "write a greeting: \u{e9}t\u{e9} \u{2615}";
+    hook("UserPromptSubmit", json!({ "prompt": asked }));
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    hook(
+        "Stop",
+        json!({"stop_reason": "end_turn", "stop_hook_active": false}),
+    );
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "copilot", "{turn}");
+    assert_eq!(turn["input"], asked, "{turn}");
+    let undone = hook("UserPromptSubmit", json!({"prompt": "/odnu:undo"}));
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let reason = undone["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(&format!("Undone: turn 1, \"{asked}\".")),
+        "{undone}"
+    );
+    assert!(!repo.join("greeting.txt").exists());
+    assert!(
+        !mark.exists(),
+        "the hooks ran the odnu in the folder they ran in"
+    );
+}
+
 /// The Claude Code plugin's MCP server: Claude Code can't run the shell script that
 /// `.mcp.json` names, and finds `mcp.cmd` beside it by that name, as it does for any
 /// command, and runs it with `cmd`. It finds Odnu on PATH, or where install.ps1 puts it.

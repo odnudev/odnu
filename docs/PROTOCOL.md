@@ -275,7 +275,8 @@ feeds the server a terminal for it (feature `wrap`):
 An agent that runs in a window Odnu has no part in (a terminal, an editor, an app) can
 have its hooks say what happens in it (feature `agent.event`). It gets a terminal like any
 other's, with its status, its turns and what needs you. `odnu hook claude-code` does this
-for Claude Code and `odnu hook codex` for Codex, and Odnu's plugins for them run those.
+for Claude Code, `odnu hook codex` for Codex and `odnu hook copilot` for Copilot CLI, and
+Odnu's plugins for them run those.
 
 | method | params | result |
 |---|---|---|

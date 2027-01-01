@@ -58,6 +58,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund @openai/codex@0.180.0
           ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
             CODEX="$RUNNER_TEMP/codex/node_modules/.bin/codex" python3 tests/codex/plugin.py
+      - name: The Copilot CLI plugin, in the real Copilot CLI
+        run: |
+          npm install --prefix "$RUNNER_TEMP/copilot" --no-audit --no-fund @github/copilot@1.0.129
+          ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
+            COPILOT="$RUNNER_TEMP/copilot/node_modules/.bin/copilot" python3 tests/copilot/plugin.py
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
       # Here and not in a job of its own: GitHub is short of Macs, and every job that needs
@@ -219,6 +224,25 @@ jobs:
             CODEX="$RUNNER_TEMP/$version/node_modules/.bin/codex" python3 tests/codex/plugin.py
           done
 
+  # The Copilot CLI plugin in the real Copilot CLI, with a stand-in for the model: no sign-in.
+  copilot:
+    name: the Copilot CLI plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: tmux, for Copilot's window
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Odnu
+        run: cargo build --release --locked
+      - name: Tests
+        run: |
+          npm install --prefix "$RUNNER_TEMP/copilot" --no-audit --no-fund @github/copilot@1.0.129
+          COPILOT="$RUNNER_TEMP/copilot/node_modules/.bin/copilot" python3 tests/copilot/plugin.py
+
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.
   site:
@@ -248,7 +272,7 @@ jobs:
       - name: shellcheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
-          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh
+          shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh copilot-plugin/scripts/*.sh
       - name: A release named
         run: |
           ODNU_VERSION=v0.21.0 ODNU_INSTALL_DIR="$RUNNER_TEMP/named" sh install.sh

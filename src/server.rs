@@ -5249,9 +5249,9 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
     Some((from, tr.started_ms, tr.ended_ms.unwrap_or_else(now_ms)))
 }
 
-/// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, and
-/// Codex's patches, one call per file.
-const EDIT_TOOLS: [&str; 7] = [
+/// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, Copilot
+/// CLI's, and Codex's patches, one call per file.
+const EDIT_TOOLS: [&str; 9] = [
     "Edit",
     "MultiEdit",
     "Write",
@@ -5259,6 +5259,8 @@ const EDIT_TOOLS: [&str; 7] = [
     "write_file",
     "replace",
     "apply_patch",
+    "edit",
+    "create",
 ];
 
 /// The files an agent's calls wrote while the turn was open: not calls made before
