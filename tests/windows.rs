@@ -1107,3 +1107,62 @@ fn antigravitys_turns_are_recorded_through_hooks_that_cmd_runs() {
     );
     assert!(!file.exists());
 }
+
+/// On Windows, Odnu's plugin for OpenCode runs `odnu.exe hook opencode` itself, with no
+/// shell, the event on standard input, OpenCode's own process named in it, and what the
+/// plugin keeps of the session's calls in a file that it names. A prompt in other letters
+/// than English's must come back as it was typed.
+#[test]
+fn opencodes_turns_are_recorded_through_the_hook_its_plugin_runs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let log = s.dir.join("opencode").join("odnu").join("ses_win.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let keeps = |line: Value| {
+        let mut text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.push_str(&format!("{line}\n"));
+        std::fs::write(&log, text).unwrap();
+    };
+    let hook = |event: &str, more: Value| {
+        let mut e = json!({
+            "hookEventName": event, "pid": std::process::id(), "cwd": repo,
+            "sessionID": "ses_win", "transcriptPath": log,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut cmd = s.cmd_of(&bin());
+        cmd.args(["hook", "opencode"]).current_dir(&repo);
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    hook("SessionStart", json!({}));
+    let asked = "write a greeting: \u{e9}t\u{e9} \u{2615}";
+    keeps(json!({"opencode": "prompt", "at": now(), "text": asked}));
+    let prompt = json!({"prompt": asked, "own": false, "messageID": "msg_1"});
+    assert_eq!(hook("UserPromptSubmit", prompt), Value::Null);
+    let file = repo.join("greeting.txt");
+    std::fs::write(&file, "good morning\n").unwrap();
+    let input = json!({"filePath": file, "content": "good morning\n"});
+    keeps(json!({"opencode": "call", "at": now(), "id": "c1", "tool": "write", "input": input}));
+    let wrote = json!({"opencode": "result", "at": now(), "id": "c1", "tool": "write",
+                       "status": "completed", "output": "Wrote file successfully."});
+    keeps(wrote);
+    assert_eq!(hook("Stop", json!({"text": "Done."})), Value::Null);
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "opencode", "{turn}");
+    assert_eq!(turn["input"], asked, "{turn}");
+    assert_eq!(turn["ran"][0]["what"], "greeting.txt", "{turn}");
+    let undone = hook("Command", json!({"asked": "undo"}));
+    let said = undone["text"].as_str().unwrap_or("");
+    assert!(
+        said.starts_with(&format!("Undone: turn 1, \"{asked}\".")),
+        "{undone}"
+    );
+    assert!(!file.exists());
+}

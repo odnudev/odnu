@@ -64,8 +64,15 @@
   has used it with a real model yet, nor in the Antigravity app. No hook of Antigravity's
   says that it asks for a permission, or that a turn was stopped with Esc: in its own window a
   permission doesn't show as needing you, and a stopped turn ends with the next message. In a
-  terminal of Odnu's own, it tells the terminal both. Other agents have no such plugin yet:
-  they run in Odnu or through `odnu wrap`.
+  terminal of Odnu's own, it tells the terminal both.
+- **OpenCode's plugin:** tried with OpenCode 1.19.6 on Linux against a stand-in for the
+  model, in its own window and with `opencode run`, and on a Mac by the tests; on Windows only
+  `odnu hook opencode`, as the plugin runs it. Nobody has used it with a real model yet, nor
+  with `opencode attach`, `serve` or `web`, nor in OpenCode's desktop app. Its commands take no
+  number in OpenCode's menu, so `/odnu:turns` picks a turn. OpenCode tells a terminal of
+  Odnu's own nothing, and Odnu doesn't take its turns from the plugin there yet: they are
+  recorded there only when inferred, with `odnu run --infer-turns`. Other agents have no such
+  plugin yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,
   the agents included, can drive every terminal. [SECURITY.md](https://github.com/odnudev/odnu/blob/main/SECURITY.md) says what

@@ -7,7 +7,8 @@ that very binary as `odnu-linux-x86_64`. On a Mac runner (Apple silicon) it runs
 clippy and every test again and publishes `odnu-macos-arm64`, the binary the tests
 ran, and `odnu-macos-x86_64`, built there but not run. On a Windows runner it runs
 clippy and Windows's tests and publishes `odnu-windows-x86_64.exe`, the binary they
-ran, with the C runtime built in. The checksums of all four go in `SHA256SUMS`.
+ran, with the C runtime built in. It packs OpenCode's plugin too, as `opencode-odnu.tgz`.
+The checksums of all five go in `SHA256SUMS`.
 Publishing to crates.io and to the Homebrew tap stays manual: a crates.io version is
 permanent, and a person checks the release before it reaches anyone's machine.
 
@@ -39,7 +40,9 @@ permanent, and a person checks the release before it reaches anyone's machine.
      one whenever its files change: Codex takes the plugin from `main` as it starts, not
      from a release, and keeps each version in a folder of its own. So do the Copilot CLI
      plugin (`copilot-plugin/plugin.json`) and the Antigravity CLI plugin
-     (`antigravity-plugin/plugin.json`), which are installed from `main` too;
+     (`antigravity-plugin/plugin.json`), which are installed from `main` too. OpenCode's
+     plugin comes with each release instead, so `opencode-plugin/package.json` has Odnu's
+     version (a test refuses one that hasn't);
    - the line counts in `docs/src/design.md` recounted (below), and the test counts
      in `docs/src/testing.md` set to the totals `cargo test` prints.
 
@@ -57,7 +60,7 @@ permanent, and a person checks the release before it reaches anyone's machine.
    ```bash
    gh release download v0.14.0 -R odnudev/odnu -D /tmp/odnu-v0.14.0
    cd /tmp/odnu-v0.14.0 && sha256sum -c SHA256SUMS
-   for f in odnu-linux-x86_64 odnu-macos-arm64 odnu-macos-x86_64 odnu-windows-x86_64.exe; do
+   for f in odnu-linux-x86_64 odnu-macos-arm64 odnu-macos-x86_64 odnu-windows-x86_64.exe opencode-odnu.tgz; do
      gh release verify-asset v0.14.0 "$f" -R odnudev/odnu
    done
    chmod +x odnu-linux-x86_64 && ./odnu-linux-x86_64 --version

@@ -87,6 +87,12 @@ that the C runtime is inside `odnu.exe`. What they check:
     `/odnu:undo` in the model's place and tell of the undo with the next prompt, once. A turn
     stopped with Esc, of which no hook hears, is the one the next command ends and undoes, and
     the commands are no turns of their own.
+  - OpenCode's plugin, as it calls `odnu hook opencode`, greets once, records a turn with what
+    it ran from the file the plugin keeps, and answers its commands, the turns to pick from
+    among them. A permission OpenCode asks for needs you until it is answered, and a turn
+    stopped with Esc ends as it was. An undo is told of with the next prompt, once, and a
+    command sent as a message is answered and no turn of its own. The same session in
+    another process goes on in the same terminal once the first has closed.
   - Codex's windows share one process, and each conversation has a terminal and turns of its
     own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
     the command or from the ones before. A turn goes on when Codex replaces that process in
@@ -108,7 +114,8 @@ that the C runtime is inside `odnu.exe`. What they check:
   records a turn with what it ran from Grok's log, and undoes it. Antigravity CLI's hooks, run
   in `cmd` in the plugin's folder, record a turn with what it ran from Antigravity's
   transcript, a file it wrote shown by its place in the repository, and undo it, a prompt in
-  other letters than English's coming back whole. An agent's terminal and its turns
+  other letters than English's coming back whole. `odnu.exe hook opencode`, as OpenCode's
+  plugin runs it, does the same with what the plugin keeps. An agent's terminal and its turns
   outlive a restart of the server. A program in a terminal of Odnu's own shows what it
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
@@ -152,6 +159,14 @@ that the C runtime is inside `odnu.exe`. What they check:
   stopped with Esc is the one `/odnu:undo` takes back. In a terminal of Odnu's own,
   Antigravity with no plugin has its turns recorded by what it reports, what each ran read
   from its transcript, and a permission it asks for needs you.
+- **The OpenCode plugin in the real OpenCode** (`tests/opencode/`), with a stand-in for the
+  model; CI runs these on Linux and on a Mac. OpenCode installs it with `opencode plugin`. A
+  turn of `opencode run` and one in OpenCode's own window are recorded and undone, and
+  OpenCode hears of an undo with the next prompt, the session going on in other processes.
+  What a turn ran is read from what the plugin keeps, a failed command with its exit code, and
+  a subagent works in the turn that started it. In OpenCode's window the commands are answered
+  there and take no turn, one sent as a message with a word after it too; a turn stopped with
+  Esc is the one `/odnu:undo` takes back, and a permission OpenCode asks for needs you in Odnu.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:

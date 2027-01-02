@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **आपके काम करने के तरीके में फिट।** tmux या Herdr बनाए रखें। `odnu wrap -- claude` से किसी भी पेन में उसकी स्क्रीन बदले बिना टर्न रिकॉर्ड करें ([कैसे](https://odnu.dev/docs/wrap.html))। Claude Code और Codex के प्लगइन से टर्न-स्तर का Undo सीधे अपने एजेंट में पाएँ ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html))। अलगाव चाहिए, तो [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) में चलाएँ।
 - **आपकी रिपॉज़िटरी आपकी ही रहती है।** Odnu स्नैपशॉट को अपने ref के नीचे Git tree के रूप में रखता है। आपकी branches, HEAD, index और working tree की स्थिति जस की तस रहती है।
 
-## Undo, सीधे Claude Code, Codex, Copilot CLI, Grok Build और Antigravity CLI में
+## Undo, सीधे Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI और OpenCode में
 
 ![टर्मिनल में Claude Code। तीन टर्न, हर एक के अंत में उसकी बदली हुई फ़ाइलें और एक Undo बटन, और बातचीत के बगल के पैनल में दूसरे टर्न का diff।](../../docs/src/claude-code.png)
 
@@ -86,6 +86,12 @@ grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 
 ```sh
 agy plugin install https://github.com/odnudev/odnu/tree/main/antigravity-plugin
+```
+
+[OpenCode](https://odnu.dev/docs/opencode.html) में मेन्यू से `/odnu:undo` चुनने पर फ़ाइलें बदलने वाला आख़िरी टर्न वापस हो जाता है, और `/odnu:turns` से कोई भी टर्न चुन सकते हैं:
+
+```sh
+opencode plugin https://github.com/odnudev/odnu/releases/latest/download/opencode-odnu.tgz --global
 ```
 
 ## Undo, एक असली रन में

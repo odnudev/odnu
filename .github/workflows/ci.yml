@@ -73,6 +73,11 @@ jobs:
           sh tests/antigravity/install.sh "$RUNNER_TEMP/agy"
           ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
             AGY="$RUNNER_TEMP/agy/agy" python3 tests/antigravity/plugin.py
+      - name: The OpenCode plugin, in the real OpenCode
+        run: |
+          npm install --prefix "$RUNNER_TEMP/opencode" --no-audit --no-fund opencode-ai@1.19.6
+          ODNU="$PWD/target/aarch64-apple-darwin/release/odnu" \
+            OPENCODE="$RUNNER_TEMP/opencode/node_modules/.bin/opencode" python3 tests/opencode/plugin.py
       - name: The Intel build
         run: cargo build --release --locked --target x86_64-apple-darwin
       # Here and not in a job of its own: GitHub is short of Macs, and every job that needs
@@ -288,6 +293,24 @@ jobs:
         run: |
           sh tests/antigravity/install.sh "$RUNNER_TEMP/agy"
           AGY="$RUNNER_TEMP/agy/agy" python3 tests/antigravity/plugin.py
+
+  opencode:
+    name: the OpenCode plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: tmux, for OpenCode's window
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Odnu
+        run: cargo build --release --locked
+      - name: Tests
+        run: |
+          npm install --prefix "$RUNNER_TEMP/opencode" --no-audit --no-fund opencode-ai@1.19.6
+          OPENCODE="$RUNNER_TEMP/opencode/node_modules/.bin/opencode" python3 tests/opencode/plugin.py
 
   # odnu.dev as the Site workflow builds it, the docs included, with every link inside it
   # checked.

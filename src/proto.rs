@@ -814,12 +814,14 @@ impl RanInfo {
             | "edit_file" => "edit",
             "Write" | "write_file" | "create" | "write" => "write",
             "apply_patch" => "patch",
-            "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" => "read",
-            "list_directory" | "list_dir" => "ls",
+            "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" | "read" => "read",
+            "list_directory" | "list_dir" | "list" => "ls",
             "Grep" | "grep_search" | "search_file_content" | "grep" => "grep",
             "Glob" | "glob" => "glob",
-            "WebFetch" | "web_fetch" => "fetch",
-            "WebSearch" | "google_web_search" | "web_search" | "search_web" => "search",
+            "WebFetch" | "web_fetch" | "webfetch" => "fetch",
+            "WebSearch" | "google_web_search" | "web_search" | "search_web" | "websearch" => {
+                "search"
+            }
             "Agent" | "Task" | "task" | "spawn_subagent" | "invoke_subagent" => "agent",
             other => other,
         };
@@ -844,7 +846,7 @@ impl RanInfo {
 }
 
 /// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's,
-/// Grok Build's and Antigravity CLI's.
+/// Grok Build's, Antigravity CLI's and OpenCode's.
 fn is_command(tool: &str) -> bool {
     matches!(
         tool,
@@ -883,7 +885,9 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
             | "search_file_content"
             | "view"
             | "grep"
-            | "list_dir" => reads += 1,
+            | "list_dir"
+            | "read"
+            | "list" => reads += 1,
             _ => other += 1,
         }
         if r.ok == Some(false) {
@@ -1344,6 +1348,49 @@ mod tests {
         ];
         assert_eq!(lines, wanted);
         assert_eq!(ran_summary(&ran), "1 command · 2 edits · 3 reads · 1 other");
+    }
+
+    #[test]
+    fn opencodes_calls_are_named_and_counted_as_the_others_are() {
+        let call = |tool: &str, what: &str| RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            at_ms: 0,
+            ok: Some(true),
+            error: None,
+            by: None,
+            gap: false,
+        };
+        let ran = [
+            call("bash", "cargo test"),
+            call("write", "notes.md"),
+            call("edit", "src/main.rs"),
+            call("read", "Cargo.toml"),
+            call("list", "src"),
+            call("grep", "fn main"),
+            call("webfetch", "https://odnu.dev"),
+            call("websearch", "tea"),
+            call("task", "Look around"),
+            call("todowrite", ""),
+        ];
+        let lines: Vec<String> = ran.iter().map(RanInfo::line).collect();
+        let wanted = [
+            "$ cargo test",
+            "write notes.md",
+            "edit src/main.rs",
+            "read Cargo.toml",
+            "ls src",
+            "grep fn main",
+            "fetch https://odnu.dev",
+            "search tea",
+            "agent Look around",
+            "todowrite",
+        ];
+        assert_eq!(lines, wanted);
+        assert_eq!(
+            ran_summary(&ran),
+            "1 command · 2 edits · 3 reads · 4 others"
+        );
     }
 
     #[test]

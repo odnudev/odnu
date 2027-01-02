@@ -4,10 +4,10 @@
 odnu                          # the TUI; starts the server if needed
 ```
 
-Claude Code, Codex, Copilot CLI, Grok Build or Antigravity CLI in a window you already have
-open can stay there: a plugin ([Claude Code](claude-code.md), [Codex](codex.md),
-[Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md)) records
-its turns, and has a way to undo each that changed files.
+Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI or OpenCode in a window you
+already have open can stay there: a plugin ([Claude Code](claude-code.md), [Codex](codex.md),
+[Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md),
+[OpenCode](opencode.md)) records its turns, and has a way to undo each that changed files.
 
 In the TUI, press **Ctrl-b** then:
 

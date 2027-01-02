@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **今のやり方のままで。** tmux や Herdr はそのままで構いません。`odnu wrap -- claude` を使えば、どのペインでも画面を変えずにターンを記録できます（[使い方](https://odnu.dev/docs/wrap.html)）。Claude Code と Codex のプラグインを使えば、ターン単位の Undo をエージェントの中で直接使えます（[Claude Code](https://odnu.dev/docs/claude-code.html)、[Codex](https://odnu.dev/docs/codex.html)）。分離が必要なときは [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) で動かせます。
 - **リポジトリはあなたのもの。** Odnu はスナップショットを、専用の ref の下に Git の tree として保存します。ブランチ、HEAD、インデックス、作業ツリーの状態には一切手を触れません。
 
-## Claude Code、Codex、Copilot CLI、Grok Build、Antigravity CLI の中で Undo
+## Claude Code、Codex、Copilot CLI、Grok Build、Antigravity CLI、OpenCode の中で Undo
 
 ![ターミナルで動く Claude Code。3 つのターンのそれぞれの終わりに、変更したファイルと Undo ボタンが付き、会話の横のペインに 2 つ目のターンの diff が表示されている。](../../docs/src/claude-code.png)
 
@@ -86,6 +86,12 @@ grok plugin marketplace add odnudev/odnu && grok plugin install odnu --trust
 
 ```sh
 agy plugin install https://github.com/odnudev/odnu/tree/main/antigravity-plugin
+```
+
+[OpenCode](https://odnu.dev/docs/opencode.html) では、メニューで `/odnu:undo` を選ぶとファイルを変更した最後のターンを元に戻し、`/odnu:turns` でターンを選べます：
+
+```sh
+opencode plugin https://github.com/odnudev/odnu/releases/latest/download/opencode-odnu.tgz --global
 ```
 
 ## 実際の実行で Undo

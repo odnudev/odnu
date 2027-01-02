@@ -842,6 +842,13 @@ impl File {
     fn take(&mut self, line: &[u8]) {
         // Most entries hold no call, result or prompt; skip them without parsing.
         let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+        // What Odnu's plugin for OpenCode keeps: each line matters.
+        if has(b"\"opencode\":\"")
+            && let Ok(v) = serde_json::from_slice::<Value>(line)
+            && let Some(what) = v["opencode"].as_str()
+        {
+            return self.opencode_line(what, &v);
+        }
         // Each of Antigravity CLI's steps matters, whatever it quotes.
         if has(b"\"step_index\"")
             && has(b"\"created_at\"")
@@ -1094,6 +1101,51 @@ impl File {
                     }
                 };
                 self.results.insert(id, error);
+            }
+            _ => {}
+        }
+    }
+
+    /// One line of what Odnu's plugin for OpenCode keeps of a session, OpenCode's own being
+    /// in a database: a prompt typed, a call with its input, or how a call went. OpenCode's
+    /// shell says a command's exit code, and none for one that was stopped before it ended.
+    fn opencode_line(&mut self, what: &str, v: &Value) {
+        let at_ms = v["at"].as_u64().unwrap_or(0);
+        match what {
+            "prompt" => {
+                let text = v["text"].as_str().unwrap_or("").trim();
+                if !text.is_empty() {
+                    self.prompts.push((at_ms, text.to_string()));
+                }
+            }
+            "call" => {
+                let (Some(id), Some(tool)) = (v["id"].as_str(), v["tool"].as_str()) else {
+                    return;
+                };
+                match patch_files(&v["input"]) {
+                    Some(files) => self.patched(id, files, at_ms),
+                    None => self.call(id.to_string(), id, tool, what_of(tool, &v["input"]), at_ms),
+                }
+            }
+            "result" => {
+                let Some(id) = v["id"].as_str() else {
+                    return;
+                };
+                let out = opencode_output(v["output"].as_str().unwrap_or(""));
+                let error = match (v["status"].as_str(), v["exit"].as_i64()) {
+                    (Some("error"), _) => {
+                        let said = v["error"].as_str().map(str::trim);
+                        let said = said.filter(|e| !e.is_empty()).unwrap_or(&out);
+                        Some(shown(said.as_bytes(), ERROR_MAX))
+                    }
+                    (Some("completed"), Some(code)) if code != 0 => {
+                        Some(with_output(&format!("exit code {code}"), &out))
+                    }
+                    (Some("completed"), None) if v["tool"] == "bash" => return,
+                    (Some("completed"), _) => None,
+                    _ => return,
+                };
+                self.results.insert(id.to_string(), error);
             }
             _ => {}
         }
@@ -1482,7 +1534,7 @@ pub(crate) fn without_paths(said: &str) -> String {
 /// The files a Codex patch writes, when a call carries one: as `apply_patch`'s input,
 /// or in a command that runs `apply_patch`.
 fn patch_files(input: &Value) -> Option<Vec<String>> {
-    let text = ["input", "cmd", "command", "patch"]
+    let text = ["input", "cmd", "command", "patch", "patchText"]
         .iter()
         .find_map(|k| match &input[*k] {
             Value::String(s) => Some(s.clone()),
@@ -1571,18 +1623,27 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
         }
         // Antigravity CLI's.
         "run_command" => s("CommandLine").trim().replace('\n', " ⏎ "),
-        // Copilot CLI's files.
-        "view" | "create" | "edit" => s("path"),
+        // Copilot CLI's files, and OpenCode's (`filePath`).
+        "view" | "create" | "edit" | "read" => ["path", "filePath"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .unwrap_or("")
+            .to_string(),
         // Gemini CLI's files, Grok Build's (`read_file` names its file `target_file`), and
         // Antigravity CLI's (`Path`).
-        "write_file" | "replace" | "read_file" | "write" | "search_replace" | "edit_file" => {
-            ["file_path", "absolute_path", "path", "target_file", "Path"]
-                .iter()
-                .find_map(|k| input[*k].as_str())
-                .unwrap_or("")
-                .to_string()
-        }
-        "list_directory" | "list_dir" => ["dir_path", "path", "target_directory"]
+        "write_file" | "replace" | "read_file" | "write" | "search_replace" | "edit_file" => [
+            "file_path",
+            "absolute_path",
+            "path",
+            "target_file",
+            "Path",
+            "filePath",
+        ]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .unwrap_or("")
+        .to_string(),
+        "list_directory" | "list_dir" | "list" => ["dir_path", "path", "target_directory"]
             .iter()
             .find_map(|k| input[*k].as_str())
             .unwrap_or("")
@@ -1597,12 +1658,12 @@ pub(crate) fn what_of(tool: &str, input: &Value) -> String {
                 None => s("pattern"),
             }
         }
-        // Gemini CLI's asks a question of a page, Copilot CLI's names it.
-        "web_fetch" => match input["url"].as_str() {
+        // Gemini CLI's asks a question of a page, Copilot CLI's and OpenCode's name it.
+        "web_fetch" | "webfetch" => match input["url"].as_str() {
             Some(url) => url.to_string(),
             None => s("prompt"),
         },
-        "google_web_search" | "web_search" | "search_web" => s("query"),
+        "google_web_search" | "web_search" | "search_web" | "websearch" => s("query"),
         "Agent" | "Task" | "task" | "spawn_subagent" => s("description"),
         "invoke_subagent" => ["Role", "TypeName"]
             .iter()
@@ -1670,6 +1731,27 @@ fn antigravity_output(content: &str) -> String {
     result_text(&Value::String(printed.trim().to_string()))
 }
 
+/// What one of OpenCode's calls gave back, on one line: without what its shell adds to a
+/// command's output (`<shell_metadata>` and the lines in it) or says when there was none.
+fn opencode_output(content: &str) -> String {
+    let mut printed = String::new();
+    let mut rest = content;
+    while let Some((before, after)) = rest.split_once("<shell_metadata>") {
+        printed.push_str(before);
+        rest = after
+            .split_once("</shell_metadata>")
+            .map_or("", |(_, tail)| tail);
+    }
+    printed.push_str(rest);
+    let printed = printed.trim();
+    let printed = if printed == "(no output)" {
+        ""
+    } else {
+        printed
+    };
+    result_text(&Value::String(printed.to_string()))
+}
+
 /// A subagent's task, from the `.meta.json` beside its log.
 fn subagent_task(log: &Path) -> Option<String> {
     let meta: Value =
@@ -1703,6 +1785,7 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
             | "write"
             | "search_replace"
             | "edit_file"
+            | "read"
     );
     let Some(root) = root.filter(|_| file_tool) else {
         return what.to_string();
@@ -4205,6 +4288,128 @@ mod tests {
         assert_eq!(
             shown,
             [("/elsewhere/notes.txt", Some("path is not absolute"))]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What Odnu's plugin for OpenCode keeps of a session: the prompts typed, each call once
+    /// it has its input, and how it went once it is over.
+    #[test]
+    fn what_the_opencode_plugin_keeps_gives_calls_results_and_prompts() {
+        let d = dir();
+        let log = d.join("ses_1.jsonl");
+        let root = d.join("app");
+        let file = root.join("notes.txt");
+        let call = |at: u64, id: &str, tool: &str, input: Value| json!({"opencode": "call", "at": at, "id": id, "tool": tool, "input": input});
+        let result = |at: u64, id: &str, tool: &str, more: Value| {
+            let mut v = json!({"opencode": "result", "at": at, "id": id, "tool": tool});
+            for (k, x) in more.as_object().into_iter().flatten() {
+                v[k.as_str()] = x.clone();
+            }
+            v
+        };
+        let patch = "*** Begin Patch\n*** Update File: a.css\n*** Add File: b.md\n*** End Patch";
+        append(
+            &log,
+            &[
+                json!({"opencode": "prompt", "at": T0, "text": "Write the notes"}),
+                call(T0 + 10, "c1", "bash", json!({"command": "cat old.txt"})),
+                // What its shell adds to what a command printed isn't what it printed.
+                result(
+                    T0 + 20,
+                    "c1",
+                    "bash",
+                    json!({"status": "completed", "exit": 1, "output": "cat: old.txt: No such file\n\n<shell_metadata>\nexit code 1\n</shell_metadata>"}),
+                ),
+                call(
+                    T0 + 30,
+                    "c2",
+                    "write",
+                    json!({"filePath": file, "content": "hello\n"}),
+                ),
+                result(
+                    T0 + 40,
+                    "c2",
+                    "write",
+                    json!({"status": "completed", "exit": null, "output": "Wrote file successfully."}),
+                ),
+                call(
+                    T0 + 50,
+                    "c3",
+                    "read",
+                    json!({"filePath": "/elsewhere/x.txt"}),
+                ),
+                result(
+                    T0 + 60,
+                    "c3",
+                    "read",
+                    json!({"status": "error", "error": "File not found: /elsewhere/x.txt"}),
+                ),
+                call(T0 + 70, "c4", "apply_patch", json!({"patchText": patch})),
+                result(
+                    T0 + 80,
+                    "c4",
+                    "apply_patch",
+                    json!({"status": "completed", "output": "Done"}),
+                ),
+                call(
+                    T0 + 90,
+                    "c5",
+                    "task",
+                    json!({"description": "Look around", "prompt": "…"}),
+                ),
+                result(
+                    T0 + 95,
+                    "c5",
+                    "task",
+                    json!({"status": "completed", "output": "Nothing"}),
+                ),
+                // Stopped before it ended, a command has no exit code: nobody knows how it went.
+                call(T0 + 100, "c6", "bash", json!({"command": "sleep 60"})),
+                result(
+                    T0 + 110,
+                    "c6",
+                    "bash",
+                    json!({"status": "completed", "exit": null, "output": "(no output)\n\n<shell_metadata>\nUser aborted the command\n</shell_metadata>"}),
+                ),
+                json!({"opencode": "prompt", "at": T0 + 1000, "text": "Check them"}),
+            ],
+        );
+        let mut f = File::default();
+        f.refresh(&log);
+        assert_eq!(
+            f.prompts,
+            vec![
+                (T0, "Write the notes".into()),
+                (T0 + 1000, "Check them".into())
+            ]
+        );
+        let (ran, _) = Logs::default().ran(&log, T0, T0, T0 + 900, Some(&root));
+        let shown: Vec<_> = ran
+            .iter()
+            .map(|r| (r.tool.as_str(), r.what.as_str(), r.ok, r.error.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "bash",
+                    "cat old.txt",
+                    Some(false),
+                    Some("exit code 1 · cat: old.txt: No such file")
+                ),
+                ("write", "notes.txt", Some(true), None),
+                (
+                    "read",
+                    "/elsewhere/x.txt",
+                    Some(false),
+                    Some("File not found: /elsewhere/x.txt")
+                ),
+                ("apply_patch", "a.css", Some(true), None),
+                ("apply_patch", "b.md", Some(true), None),
+                ("task", "Look around", Some(true), None),
+                ("bash", "sleep 60", None, None),
+            ]
         );
         std::fs::remove_dir_all(&d).unwrap();
     }

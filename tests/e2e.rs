@@ -14169,6 +14169,247 @@ fn grok_takes_claude_codes_plugin_and_is_itself_there() {
     assert!(reason.contains("Grok hears of it"), "{undone}");
 }
 
+/// OpenCode, as Odnu's plugin in it sees it: a shell by its name, which runs
+/// `odnu hook opencode` as the plugin does, with its own process named in the event, and what
+/// the plugin keeps of the session's calls, a line each.
+struct OpenCode {
+    process: Own,
+    log: PathBuf,
+    messages: u32,
+    calls: u32,
+}
+
+impl OpenCode {
+    fn open(s: &Server, cwd: &Path) -> OpenCode {
+        let home = s.dir.join("opencode-home");
+        let log = home.join(".local/share/opencode/odnu/ses_e2e.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let program = home.join("bin/opencode");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .arg("-s")
+            .env("HOME", &home)
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        OpenCode {
+            process,
+            log,
+            messages: 0,
+            calls: 0,
+        }
+    }
+
+    /// What the plugin keeps of the session goes on.
+    fn keeps(&self, line: Value) {
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        writeln!(log, "{line}").unwrap();
+    }
+
+    /// A prompt typed: the plugin keeps it, and tells Odnu.
+    fn asked(&mut self, s: &Server, prompt: &str) -> Value {
+        self.keeps(json!({"opencode": "prompt", "at": now_ms(), "text": prompt}));
+        self.messages += 1;
+        let more =
+            json!({"prompt": prompt, "own": false, "messageID": format!("msg_{}", self.messages)});
+        self.tell(s, "UserPromptSubmit", more)
+    }
+
+    /// A command its model calls, and how that went.
+    fn calls(&mut self, command: &str, exit: i64) {
+        self.calls += 1;
+        let id = format!("call_{}", self.calls);
+        let input = json!({ "command": command });
+        self.keeps(
+            json!({"opencode": "call", "at": now_ms(), "id": id, "tool": "bash", "input": input}),
+        );
+        self.keeps(
+            json!({"opencode": "result", "at": now_ms(), "id": id, "tool": "bash",
+                          "status": "completed", "exit": exit, "output": ""}),
+        );
+    }
+
+    /// One of its events through `odnu hook opencode`, as the plugin runs it, with no shell
+    /// of its own: what that answers, or null.
+    fn tell(&mut self, s: &Server, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hookEventName": event, "pid": self.process.process.id(),
+            "cwd": self.process.cwd, "sessionID": "ses_e2e", "transcriptPath": self.log,
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let command = format!("odnu hook opencode < '{}'", given.display());
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+}
+
+#[test]
+fn opencodes_turns_are_recorded_through_its_plugin_and_its_commands_answered() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !root.join("opencode-plugin/package.json").exists() {
+        return; // the crate comes without the plugin
+    }
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut oc = OpenCode::open(&s, &repo);
+    // Once on each computer, what Odnu does here. Its window is taken in with its first
+    // prompt, which names the session.
+    let hello = oc.tell(&s, "Hello", json!({}));
+    let said = hello["hello"].as_str().unwrap_or("");
+    assert!(said.starts_with("Odnu records your turns here"), "{hello}");
+    assert_eq!(oc.tell(&s, "Hello", json!({})), Value::Null);
+    assert_eq!(oc.asked(&s, "write a greeting"), Value::Null);
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    oc.calls("echo 'good morning' > greeting.txt", 0);
+    oc.calls("make", 2);
+    let over = json!({"text": "It greets now."});
+    assert_eq!(oc.tell(&s, "Stop", over), Value::Null);
+    let id = terminal_named(&s, "opencode");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["app"], "opencode", "{turn}");
+    assert_eq!(turn["end_msg"], "It greets now.", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    let ran: Vec<(&Value, &Value)> = turn["ran"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["what"], &r["ok"]))
+        .collect();
+    let wanted = [
+        (&json!("echo 'good morning' > greeting.txt"), &json!(true)),
+        (&json!("make"), &json!(false)),
+    ];
+    assert_eq!(ran, wanted, "{turn}");
+    // Picked in its menu, its commands come with no number: the list offers the turns.
+    let listed = oc.tell(&s, "Command", json!({"asked": "turns"}));
+    let offered = json!([{"turn": 1, "input": "\"write a greeting\"", "undone": false,
+                          "changed": "greeting.txt, +1 -0"}]);
+    assert_eq!(listed["turns"], offered, "{listed}");
+    let undone = oc.tell(&s, "Command", json!({"asked": "undo 1"}));
+    let said = undone["text"].as_str().unwrap_or("");
+    assert!(
+        said.starts_with("Undone: turn 1, \"write a greeting\"."),
+        "{undone}"
+    );
+    assert!(
+        said.contains("/odnu:redo brings it back. OpenCode hears of it with your next message.")
+    );
+    assert!(!repo.join("greeting.txt").exists());
+    // Its model hears of it with the next prompt, once.
+    let told = oc.asked(&s, "go on");
+    let heard = told["news"].as_str().unwrap_or("");
+    let undid = "The user undid your turn 1 (\"write a greeting\", which changed greeting.txt)";
+    assert!(heard.contains(undid), "{told}");
+    // A permission it asks for needs you, and the turn goes on once it is answered.
+    let asked = json!({"permission": "bash", "patterns": ["rm -rf build"], "metadata": {"command": "rm -rf build"}});
+    assert_eq!(oc.tell(&s, "PermissionRequest", asked), Value::Null);
+    s.eventually("blocked", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["summary"] != "blocked" || t["attention"]["msg"] != "bash: rm -rf build")
+            .then(|| t.to_string())
+    });
+    assert_eq!(
+        oc.tell(&s, "Answered", json!({"reply": "once"})),
+        Value::Null
+    );
+    s.eventually("working", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["summary"] != "working").then(|| t.to_string())
+    });
+    std::fs::write(repo.join("farewell.txt"), "good night\n").unwrap();
+    // Stopped with Esc, it ends as interrupted.
+    assert_eq!(oc.tell(&s, "Interrupted", json!({})), Value::Null);
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["end_state"], "idle", "{turn}");
+    // A command typed with its number is sent on to the model: Odnu answers it first, and
+    // tells the model so. It is no turn of its own.
+    let typed = oc.tell(
+        &s,
+        "UserPromptSubmit",
+        json!({"prompt": "/odnu:redo 1", "messageID": "msg_x"}),
+    );
+    let answered = typed["answered"].as_str().unwrap_or("");
+    assert!(
+        answered.starts_with("Brought back: turn 1, \"write a greeting\"."),
+        "{typed}"
+    );
+    let news = typed["news"].as_str().unwrap_or("");
+    assert!(
+        news.starts_with("The user typed `/odnu:redo 1`, one of Odnu's commands"),
+        "{typed}"
+    );
+    assert!(repo.join("greeting.txt").exists());
+    assert_eq!(s.turns(&[id.as_str()]).len(), 2);
+    let redone = oc.tell(&s, "Command", json!({"asked": "redo"}));
+    assert_eq!(
+        redone["text"],
+        "No turn here is undone, so there is nothing to bring back."
+    );
+    // Its window closes, and the session goes on in another: in the same terminal here.
+    assert_eq!(oc.tell(&s, "SessionEnd", json!({})), Value::Null);
+    s.eventually("the window closed", Duration::from_secs(10), || {
+        let listed = s.ok(&["ls"]);
+        listed.contains("opencode").then_some(listed)
+    });
+    let mut again = OpenCode::open(&s, &repo);
+    again.messages = 10;
+    // Its model hears there of what the other window's command brought back.
+    let told = again.asked(&s, "go on again");
+    let heard = told["news"].as_str().unwrap_or("");
+    assert!(
+        heard.contains("The user brought back your turn 1"),
+        "{told}"
+    );
+    assert_eq!(again.tell(&s, "Stop", json!({})), Value::Null);
+    let turn = s.settled_turn(&id, 3);
+    assert_eq!(turn["input"], "go on again", "{turn}");
+}
+
+#[test]
+fn the_opencode_plugins_version_is_odnus() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Ok(text) = std::fs::read_to_string(root.join("opencode-plugin/package.json")) else {
+        return; // the crate comes without the plugin
+    };
+    // It comes with each release of Odnu's, which the plugin's own version names.
+    let package: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(package["version"], env!("CARGO_PKG_VERSION"), "{package}");
+    assert_eq!(package["exports"]["./server"], "./server.js", "{package}");
+    assert_eq!(package["exports"]["./tui"], "./tui.js", "{package}");
+    for file in package["files"].as_array().unwrap() {
+        assert!(
+            root.join("opencode-plugin")
+                .join(file.as_str().unwrap())
+                .exists(),
+            "{file}"
+        );
+    }
+}
+
 #[test]
 fn groks_manifest_in_the_plugin_gives_it_hooks_of_its_own() {
     if !plugin("event.sh").exists() {

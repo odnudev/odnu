@@ -51,6 +51,13 @@ jobs:
           mkdir dist
           cp "$bin" dist/odnu-linux-x86_64
           (cd dist && sha256sum odnu-linux-x86_64)
+      # OpenCode takes its plugin from the latest release. Its version is Odnu's: a test
+      # above refuses one that isn't.
+      - name: Stage the OpenCode plugin
+        run: |
+          npm pack --pack-destination dist ./opencode-plugin
+          mv dist/opencode-odnu-*.tgz dist/opencode-odnu.tgz
+          (cd dist && sha256sum opencode-odnu.tgz)
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux
@@ -144,8 +151,8 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: One checksum file for every binary
-        run: cd dist && sha256sum odnu-* > SHA256SUMS && cat SHA256SUMS
+      - name: One checksum file for every binary, and for OpenCode's plugin
+        run: cd dist && sha256sum odnu-* opencode-odnu.tgz > SHA256SUMS && cat SHA256SUMS
       # Drafted with every asset first, then published: an immutable release takes no
       # assets once it's published, and publishing is when GitHub attests them.
       - name: Draft, then publish
@@ -155,6 +162,6 @@ jobs:
         run: |
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/odnu-* dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/odnu-* dist/opencode-odnu.tgz dist/SHA256SUMS \
             --draft --verify-tag --generate-notes --title "Odnu ${GITHUB_REF_NAME#v}" $pre
           gh release edit "$GITHUB_REF_NAME" --draft=false
