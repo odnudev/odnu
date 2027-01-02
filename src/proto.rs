@@ -812,13 +812,13 @@ impl RanInfo {
             t if is_command(t) => "$",
             "Edit" | "MultiEdit" | "NotebookEdit" | "replace" | "edit" | "search_replace"
             | "edit_file" => "edit",
-            "Write" | "write_file" | "create" | "write" => "write",
-            "apply_patch" => "patch",
+            "Write" | "write_file" | "create" | "write" | "Create" => "write",
+            "apply_patch" | "ApplyPatch" => "patch",
             "Read" | "NotebookRead" | "read_file" | "read_many_files" | "view" | "read" => "read",
-            "list_directory" | "list_dir" | "list" => "ls",
+            "list_directory" | "list_dir" | "list" | "LS" => "ls",
             "Grep" | "grep_search" | "search_file_content" | "grep" => "grep",
             "Glob" | "glob" => "glob",
-            "WebFetch" | "web_fetch" | "webfetch" => "fetch",
+            "WebFetch" | "web_fetch" | "webfetch" | "FetchUrl" => "fetch",
             "WebSearch" | "google_web_search" | "web_search" | "search_web" | "websearch" => {
                 "search"
             }
@@ -846,11 +846,12 @@ impl RanInfo {
 }
 
 /// A tool that runs a shell command: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's,
-/// Grok Build's, Antigravity CLI's and OpenCode's.
+/// Grok Build's, Antigravity CLI's, OpenCode's and Droid's.
 fn is_command(tool: &str) -> bool {
     matches!(
         tool,
         "Bash"
+            | "Execute"
             | "exec_command"
             | "shell"
             | "shell_command"
@@ -870,9 +871,8 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
         match r.tool.as_str() {
             t if is_command(t) => commands += 1,
             "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "write_file" | "replace"
-            | "apply_patch" | "edit" | "create" | "write" | "search_replace" | "edit_file" => {
-                edits += 1
-            }
+            | "apply_patch" | "edit" | "create" | "write" | "search_replace" | "edit_file"
+            | "Create" | "ApplyPatch" => edits += 1,
             "Read"
             | "NotebookRead"
             | "Grep"
@@ -887,7 +887,8 @@ pub fn ran_summary(ran: &[RanInfo]) -> String {
             | "grep"
             | "list_dir"
             | "read"
-            | "list" => reads += 1,
+            | "list"
+            | "LS" => reads += 1,
             _ => other += 1,
         }
         if r.ok == Some(false) {
@@ -1390,6 +1391,51 @@ mod tests {
         assert_eq!(
             ran_summary(&ran),
             "1 command · 2 edits · 3 reads · 4 others"
+        );
+    }
+
+    #[test]
+    fn droids_calls_are_named_and_counted_as_the_others_are() {
+        let call = |tool: &str, what: &str| RanInfo {
+            tool: tool.into(),
+            what: what.into(),
+            at_ms: 0,
+            ok: Some(true),
+            error: None,
+            by: None,
+            gap: false,
+        };
+        let ran = [
+            call("Execute", "cargo test"),
+            call("Create", "notes.md"),
+            call("Edit", "src/main.rs"),
+            call("ApplyPatch", "src/lib.rs"),
+            call("Read", "Cargo.toml"),
+            call("LS", "src"),
+            call("Glob", "*.rs in src"),
+            call("FetchUrl", "https://odnu.dev"),
+            call("WebSearch", "tea"),
+            call("Task", "Look around"),
+            call("ToolSearch", ""),
+        ];
+        let lines: Vec<String> = ran.iter().map(RanInfo::line).collect();
+        let wanted = [
+            "$ cargo test",
+            "write notes.md",
+            "edit src/main.rs",
+            "patch src/lib.rs",
+            "read Cargo.toml",
+            "ls src",
+            "glob *.rs in src",
+            "fetch https://odnu.dev",
+            "search tea",
+            "agent Look around",
+            "ToolSearch",
+        ];
+        assert_eq!(lines, wanted);
+        assert_eq!(
+            ran_summary(&ran),
+            "1 command · 3 edits · 3 reads · 4 others"
         );
     }
 

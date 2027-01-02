@@ -16,6 +16,7 @@
 - [Grok Build, in any window](grok.md)
 - [Antigravity CLI, in any window](antigravity.md)
 - [OpenCode, in any window](opencode.md)
+- [Droid, in any window](droid.md)
 - [Alongside Herdr, tmux, or any terminal](wrap.md)
 - [Agents in Docker Sandboxes](sandboxes.md)
 - [Termaxa, if you want it](termaxa.md)

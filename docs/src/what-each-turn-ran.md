@@ -50,6 +50,10 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   what each turn asked and called, `~/.local/share/opencode/odnu/<session>.jsonl`, and names
   it. A patch there keeps only the lines that name its files, and a text over 2,000
   characters is cut.
+- **Droid** keeps a log of each session, `~/.factory/sessions/<folder>/<session>.jsonl`,
+  `<folder>` naming the folder it started in, in much the format Claude Code's has.
+  [Odnu's plugin](droid.md) names it. A subagent works in a session of its own, which a turn
+  doesn't read: its list has the subagent.
 - **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
   while the turn ran that took the turn's prompt. Codex writes
   `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the

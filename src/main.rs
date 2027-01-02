@@ -445,7 +445,7 @@ pub enum Cmd {
     Connect,
     /// What an agent's own hooks run, so that its turns are recorded in whatever window
     /// it is in. Odnu's plugins set this up (AGENT: claude-code, codex, copilot, grok,
-    /// antigravity or opencode).
+    /// antigravity, opencode or droid).
     Hook { agent: String },
     /// Odnu's turns as tools, for an agent that speaks the Model Context Protocol (MCP),
     /// on standard input and output.

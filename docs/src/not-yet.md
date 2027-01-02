@@ -71,7 +71,15 @@
   with `opencode attach`, `serve` or `web`, nor in OpenCode's desktop app. Its commands take no
   number in OpenCode's menu, so `/odnu:turns` picks a turn. OpenCode tells a terminal of
   Odnu's own nothing, and Odnu doesn't take its turns from the plugin there yet: they are
-  recorded there only when inferred, with `odnu run --infer-turns`. Other agents have no such
+  recorded there only when inferred, with `odnu run --infer-turns`.
+- **Droid's plugin:** tried with Droid 1.44.1's `droid exec` on Linux against a stand-in for
+  the model, and on a Mac by the tests; on Windows only `odnu hook droid`, as Droid runs it.
+  Droid's own window asks for a Factory account, so nobody has tried the plugin there: what
+  it does with a permission Droid asks for, or a turn stopped with Esc, is tested only with
+  Droid's hooks as Factory documents them. Nobody has used it with a real model yet. A
+  subagent works in the background: what it changes once the turn that started it has ended
+  is in no turn, and neither is the turn Droid starts with its report. In a terminal of
+  Odnu's own, Odnu doesn't take Droid's turns from the plugin yet. Other agents have no such
   plugin yet: they run in Odnu or through `odnu wrap`.
 - **Security:** Odnu's sockets refuse other users, and an OSC past 64 KiB is cut and
   ignored, but nothing stands between your own processes: anything running as you,

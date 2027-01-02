@@ -1108,6 +1108,94 @@ fn antigravitys_turns_are_recorded_through_hooks_that_cmd_runs() {
     assert!(!file.exists());
 }
 
+/// A time as Droid's log has it, `2027-01-02T09:15:05.550Z`.
+fn iso(ms: u64) -> String {
+    let (days, of_day) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, sec) = (of_day / 3_600_000, of_day / 60_000 % 60, of_day / 1000 % 60);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}.{:03}Z",
+        of_day % 1000
+    )
+}
+
+/// On Windows, Droid runs `odnu.exe hook droid` itself, from its plugin's hooks, with no
+/// shell: the event on standard input, with the session log Droid keeps named in it. A prompt
+/// in other letters than English's must come back as it was typed.
+#[test]
+fn droids_turns_are_recorded_through_the_hook_its_plugin_runs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let log = s.dir.join("factory").join("sessions").join("s-win.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let keeps = |role: &str, content: Value| {
+        let entry = json!({"type": "message", "timestamp": iso(now()),
+                           "message": {"role": role, "content": content}});
+        let mut text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.push_str(&format!("{entry}\n"));
+        std::fs::write(&log, text).unwrap();
+    };
+    let hook = |event: &str, more: Value| {
+        let mut e = json!({
+            "hook_event_name": event, "session_id": "s-win", "transcript_path": log,
+            "cwd": repo, "permission_mode": "auto-low",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let mut cmd = s.cmd_of(&bin());
+        cmd.args(["hook", "droid"]).current_dir(&repo);
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    hook("SessionStart", json!({"source": "startup"}));
+    let asked = "write a greeting: \u{e9}t\u{e9} \u{2615}";
+    keeps("user", json!([{"type": "text", "text": asked}]));
+    let prompt = json!({"prompt": asked, "message_id": "m1"});
+    assert_eq!(hook("UserPromptSubmit", prompt), Value::Null);
+    let file = repo.join("greeting.txt");
+    std::fs::write(&file, "good morning\n").unwrap();
+    let input = json!({"file_path": file, "content": "good morning\n"});
+    keeps(
+        "assistant",
+        json!([{"type": "tool_use", "id": "c1", "name": "Create", "input": input}]),
+    );
+    keeps(
+        "user",
+        json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false, "content": "{}"}]),
+    );
+    keeps("assistant", json!([{"type": "text", "text": "Done."}]));
+    assert_eq!(hook("Stop", json!({})), Value::Null);
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "droid", "{turn}");
+    assert_eq!(turn["input"], asked, "{turn}");
+    assert_eq!(turn["ran"][0]["what"], "greeting.txt", "{turn}");
+    let undone = hook(
+        "UserPromptSubmit",
+        json!({"prompt": "/odnu-undo", "message_id": "m2"}),
+    );
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let said = undone["reason"].as_str().unwrap_or("");
+    assert!(
+        said.starts_with(&format!("Undone: turn 1, \"{asked}\".")),
+        "{undone}"
+    );
+    assert!(!file.exists());
+}
+
 /// On Windows, Odnu's plugin for OpenCode runs `odnu.exe hook opencode` itself, with no
 /// shell, the event on standard input, OpenCode's own process named in it, and what the
 /// plugin keeps of the session's calls in a file that it names. A prompt in other letters

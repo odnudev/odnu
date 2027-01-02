@@ -255,6 +255,52 @@ pub(crate) fn antigravity_said(log: &Path) -> Option<String> {
     })
 }
 
+/// What Droid's model said last, by its session log: the words of its latest message.
+pub(crate) fn droid_said(log: &Path) -> Option<String> {
+    let lines = tail_lines(log)?;
+    lines.iter().rev().find_map(|v| {
+        let m = &v["message"];
+        if v["type"] != "message" || m["role"] != "assistant" {
+            return None;
+        }
+        let words: Vec<&str> = m["content"]
+            .as_array()?
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        let said = words.join("\n");
+        let said = said.trim();
+        (!said.is_empty()).then(|| said.to_string())
+    })
+}
+
+/// What Droid waits to be allowed to do, by its session log: its latest call, which has no
+/// result yet. The hook that tells of a permission only says that it asks.
+pub(crate) fn droid_asks(log: &Path) -> Option<String> {
+    let lines = tail_lines(log)?;
+    let mut ended = HashSet::new();
+    for v in lines.iter().rev().filter(|v| v["type"] == "message") {
+        let Some(blocks) = v["message"]["content"].as_array() else {
+            continue;
+        };
+        for b in blocks.iter().rev() {
+            match b["type"].as_str() {
+                Some("tool_result") => {
+                    ended.insert(b["tool_use_id"].as_str().unwrap_or(""));
+                }
+                Some("tool_use") if !ended.contains(b["id"].as_str().unwrap_or("")) => {
+                    let tool = b["name"].as_str()?;
+                    return Some(asked_of(tool, &b["input"]));
+                }
+                Some("tool_use") => return None,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Whether a command that an agent asked a permission for runs now, so that it was allowed:
 /// nothing else says so before the command ends. `asks` is what the agent asked, such as
 /// `Bash: npm publish`.
@@ -802,6 +848,9 @@ struct Entry {
 struct Message {
     #[serde(default)]
     content: Value,
+    /// Who said it, where the entry's type doesn't say: Droid's are all `message`.
+    #[serde(default)]
+    role: Option<String>,
 }
 
 impl File {
@@ -866,10 +915,19 @@ impl File {
         let Ok(e) = serde_json::from_slice::<Entry>(line) else {
             return;
         };
-        let Some(Value::Array(blocks)) = e.message.map(|m| m.content) else {
+        let Some(Message {
+            content: Value::Array(blocks),
+            role,
+        }) = e.message
+        else {
             return;
         };
-        match e.kind.as_str() {
+        // Droid's log is Claude Code's but for this: each entry is a `message`, whoever said it.
+        let kind = match e.kind.as_str() {
+            "message" => role.as_deref().unwrap_or(""),
+            kind => kind,
+        };
+        match kind {
             "assistant" => {
                 let at_ms = e.timestamp.as_deref().and_then(parse_time).unwrap_or(0);
                 for b in &blocks {
@@ -879,6 +937,13 @@ impl File {
                     let (Some(id), Some(tool)) = (b["id"].as_str(), b["name"].as_str()) else {
                         continue;
                     };
+                    // Droid's patch names the files it changes, each a call of its own.
+                    if tool == "ApplyPatch"
+                        && let Some(files) = patch_files(&b["input"])
+                    {
+                        self.patched(id, files, at_ms);
+                        continue;
+                    }
                     if !self.seen.insert(id.to_string()) {
                         continue;
                     }
@@ -900,7 +965,9 @@ impl File {
                     let Some(id) = b["tool_use_id"].as_str() else {
                         continue;
                     };
-                    let error = (b["is_error"] == true).then(|| result_text(&b["content"]));
+                    let error = (b["is_error"] == true).then(|| {
+                        droid_failed(&b["content"]).unwrap_or_else(|| result_text(&b["content"]))
+                    });
                     self.results.insert(id.to_string(), error);
                 }
             }
@@ -909,8 +976,8 @@ impl File {
     }
 }
 
-/// What a Codex, Gemini CLI, Copilot CLI or Grok Build line holds that matters here.
-const OTHER_NEEDLES: [&[u8]; 13] = [
+/// What a Codex, Gemini CLI, Copilot CLI, Grok Build or Droid line holds that matters here.
+const OTHER_NEEDLES: [&[u8]; 14] = [
     b"\"function_call",
     b"\"custom_tool_call",
     b"\"local_shell_call\"",
@@ -924,6 +991,8 @@ const OTHER_NEEDLES: [&[u8]; 13] = [
     b"\"type\":\"tool.execution_",
     b"\"sessionUpdate\":\"tool_call",
     b"\"sessionUpdate\":\"user_message_chunk\"",
+    // Droid's prompts.
+    b"\"type\":\"message\"",
 ];
 
 impl File {
@@ -963,6 +1032,27 @@ impl File {
                 self.call(id.to_string(), id, tool, what, at_ms);
             }
             Some("tool.execution_complete") => self.copilot_done(&v["data"]),
+            // Droid's prompt is a `message` of the user's that only the model doesn't see
+            // the like of: what Droid tells its model, and what it tells you, is marked so.
+            Some("message") => {
+                let m = &v["message"];
+                let Some(blocks) = m["content"].as_array() else {
+                    return;
+                };
+                let typed = m["role"] == "user"
+                    && m.get("visibility").is_none()
+                    && m["systemNotice"] != true
+                    && blocks.iter().all(|b| b["type"] == "text");
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = text.trim();
+                if typed && !text.is_empty() {
+                    self.prompts.push((at_ms, text.to_string()));
+                }
+            }
             // Claude Code's prompts are `user` entries too, with a `message`.
             Some("user") if v.get("message").is_none() => self.gemini_user(&v["content"], at_ms),
             Some("user") if v["isMeta"] != true && v["isSidechain"] != true => {
@@ -1490,6 +1580,21 @@ fn exit_error(out: &str) -> Option<String> {
 
 /// How a command ended, then what it printed, if anything, within the length an error
 /// keeps.
+/// A command of Droid's that failed, as the other agents' are shown: `exit code 1 · …`. Droid
+/// says `Error: Command failed (exit code: 1)` before what the command printed, and
+/// `[Process exited with code 1]` after it.
+fn droid_failed(content: &Value) -> Option<String> {
+    let rest = content
+        .as_str()?
+        .strip_prefix("Error: Command failed (exit code: ")?;
+    let (code, printed) = rest.split_once(')')?;
+    let printed = printed
+        .rsplit_once("[Process exited with code")
+        .map_or(printed, |(printed, _)| printed);
+    let printed = result_text(&Value::String(printed.trim().to_string()));
+    Some(with_output(&format!("exit code {}", code.trim()), &printed))
+}
+
 fn with_output(head: &str, out: &str) -> String {
     match out.is_empty() {
         true => head.to_string(),
@@ -1585,15 +1690,39 @@ pub(crate) fn asked_of(tool: &str, input: &Value) -> String {
 pub(crate) fn what_of(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let text = match tool {
-        // A multi-line command (a heredoc, say) stays readable on one line.
-        "Bash" => s("command").trim().replace('\n', " ⏎ "),
-        "Edit" | "MultiEdit" | "Write" | "Read" => s("file_path"),
+        // A multi-line command (a heredoc, say) stays readable on one line. Droid's is
+        // `Execute`.
+        "Bash" | "Execute" => s("command").trim().replace('\n', " ⏎ "),
+        // Droid's `Create` writes a file, as Claude Code's `Write` does.
+        "Edit" | "MultiEdit" | "Write" | "Read" | "Create" => s("file_path"),
+        // Claude Code's once, and Droid's, which names the folder otherwise.
+        "LS" => ["directory_path", "path"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .unwrap_or("")
+            .to_string(),
         "NotebookEdit" | "NotebookRead" => s("notebook_path"),
-        "Grep" | "Glob" => match input["path"].as_str().filter(|p| !p.is_empty()) {
-            Some(path) => format!("{} in {path}", s("pattern")),
-            None => s("pattern"),
-        },
-        "WebFetch" => s("url"),
+        "Grep" | "Glob" => {
+            // Droid's `Glob` takes patterns, in a folder.
+            let pattern = match &input["patterns"] {
+                Value::Array(p) => p
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => s("pattern"),
+            };
+            let place = ["path", "folder"]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .filter(|p| !p.is_empty());
+            match place {
+                Some(path) => format!("{pattern} in {path}"),
+                None => pattern,
+            }
+        }
+        // Droid's is `FetchUrl`.
+        "WebFetch" | "FetchUrl" => s("url"),
         "WebSearch" => s("query"),
         // Codex: a command as one string, or as the words to run.
         "exec_command" | "shell" | "shell_command" | "local_shell" => {
@@ -1772,6 +1901,8 @@ fn shorter(what: &str, tool: &str, root: Option<&Path>) -> String {
         "Edit"
             | "MultiEdit"
             | "Write"
+            | "Create"
+            | "LS"
             | "Read"
             | "NotebookEdit"
             | "NotebookRead"
@@ -4411,6 +4542,158 @@ mod tests {
                 ("bash", "sleep 60", None, None),
             ]
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Droid's session log, as Droid 1.44.1 wrote it: Claude Code's calls and results, in
+    /// entries that are all `message`, with what only its model or only you see marked so.
+    #[test]
+    fn droids_log_gives_its_calls_results_prompts_and_last_words() {
+        let d = dir();
+        let log = d.join("2d782da8.jsonl");
+        let root = d.join("app");
+        let message = |ms: u64, role: &str, content: Value| json!({"type": "message", "id": format!("m{ms}"), "timestamp": at(ms), "message": {"role": role, "content": content}});
+        let mut notice = message(0, "user", json!([{"type": "text", "text": "Custom model"}]));
+        notice["message"]["visibility"] = json!("user_only");
+        notice["message"]["systemNotice"] = json!(true);
+        let mut reminder = message(
+            0,
+            "user",
+            json!([{"type": "text", "text": "<system-reminder>Tools</system-reminder>"}]),
+        );
+        reminder["message"]["visibility"] = json!("llm_only");
+        let call = |ms, id: &str, tool: &str, input: Value| {
+            message(
+                ms,
+                "assistant",
+                json!([{"type": "tool_use", "id": id, "name": tool, "input": input}]),
+            )
+        };
+        let result = |ms, id: &str, error: bool, content: &str| {
+            message(
+                ms,
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": id, "is_error": error, "content": content}]),
+            )
+        };
+        let patch = "*** Begin Patch\n*** Update File: a.css\n*** End Patch";
+        append(
+            &log,
+            &[
+                json!({"type": "session_start", "id": "2d782da8", "title": "Add a header", "cwd": root}),
+                notice,
+                reminder,
+                message(5, "user", json!([{"type": "text", "text": "Add a header"}])),
+                call(
+                    10,
+                    "c1",
+                    "Execute",
+                    json!({"summary": "Write the header", "command": "echo hi > header.html", "riskLevel": "low"}),
+                ),
+                result(
+                    20,
+                    "c1",
+                    false,
+                    "Command completed successfully\n\n[Process exited with code 0]",
+                ),
+                call(
+                    30,
+                    "c2",
+                    "Create",
+                    json!({"file_path": root.join("menu.html"), "content": "<ul>Tea</ul>\n"}),
+                ),
+                result(40, "c2", false, "{\"success\":true}"),
+                call(
+                    50,
+                    "c3",
+                    "Glob",
+                    json!({"patterns": ["*.html", "*.css"], "folder": "site"}),
+                ),
+                result(55, "c3", false, "menu.html"),
+                call(60, "c4", "ApplyPatch", json!({"input": patch})),
+                result(65, "c4", false, "Done"),
+                call(
+                    70,
+                    "c5",
+                    "Execute",
+                    json!({"summary": "Read a file", "command": "cat missing.txt", "riskLevel": "low"}),
+                ),
+                result(
+                    80,
+                    "c5",
+                    true,
+                    "Error: Command failed (exit code: 1)\ncat: missing.txt: No such file or directory\n\n\n[Process exited with code 1]",
+                ),
+                message(90, "assistant", json!([{"type": "text", "text": "Done."}])),
+                json!({"type": "agent_turn_outcome", "turnId": "t1", "reason": "completed"}),
+                message(1000, "user", json!([{"type": "text", "text": "Check it"}])),
+            ],
+        );
+        let mut f = File::default();
+        f.refresh(&log);
+        assert_eq!(
+            f.prompts,
+            vec![
+                (T0 + 5, "Add a header".into()),
+                (T0 + 1000, "Check it".into())
+            ]
+        );
+        let (ran, _) = Logs::default().ran(&log, T0, T0, T0 + 900, Some(&root));
+        let shown: Vec<_> = ran
+            .iter()
+            .map(|r| (r.tool.as_str(), r.what.as_str(), r.ok, r.error.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Execute", "echo hi > header.html", Some(true), None),
+                ("Create", "menu.html", Some(true), None),
+                ("Glob", "*.html, *.css in site", Some(true), None),
+                ("apply_patch", "a.css", Some(true), None),
+                (
+                    "Execute",
+                    "cat missing.txt",
+                    Some(false),
+                    Some("exit code 1 · cat: missing.txt: No such file or directory")
+                ),
+            ]
+        );
+        assert_eq!(droid_said(&log).as_deref(), Some("Done."));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What Droid waits to be allowed to do is its latest call, which has no result yet.
+    #[test]
+    fn droid_asks_for_its_latest_call_with_no_result() {
+        let d = dir();
+        let log = d.join("s.jsonl");
+        let message = |role: &str, content: Value| json!({"type": "message", "timestamp": at(T0), "message": {"role": role, "content": content}});
+        let call = |id: &str, command: &str| {
+            message(
+                "assistant",
+                json!([{"type": "tool_use", "id": id, "name": "Execute", "input": {"command": command}}]),
+            )
+        };
+        append(
+            &log,
+            &[
+                call("c1", "ls"),
+                message(
+                    "user",
+                    json!([{"type": "tool_result", "tool_use_id": "c1", "content": "a"}]),
+                ),
+                call("c2", "rm -rf build"),
+            ],
+        );
+        assert_eq!(droid_asks(&log).as_deref(), Some("Execute: rm -rf build"));
+        append(
+            &log,
+            &[message(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "c2", "content": "gone"}]),
+            )],
+        );
+        assert_eq!(droid_asks(&log), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

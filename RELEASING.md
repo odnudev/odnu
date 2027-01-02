@@ -39,8 +39,9 @@ permanent, and a person checks the release before it reaches anyone's machine.
      plugin has a version of its own, in `codex-plugin/.codex-plugin/plugin.json`, and a new
      one whenever its files change: Codex takes the plugin from `main` as it starts, not
      from a release, and keeps each version in a folder of its own. So do the Copilot CLI
-     plugin (`copilot-plugin/plugin.json`) and the Antigravity CLI plugin
-     (`antigravity-plugin/plugin.json`), which are installed from `main` too. OpenCode's
+     plugin (`copilot-plugin/plugin.json`), the Antigravity CLI plugin
+     (`antigravity-plugin/plugin.json`) and Droid's (`droid-plugin/.factory-plugin/plugin.json`),
+     which are installed from `main` too. OpenCode's
      plugin comes with each release instead, so `opencode-plugin/package.json` has Odnu's
      version (a test refuses one that hasn't);
    - the line counts in `docs/src/design.md` recounted (below), and the test counts
