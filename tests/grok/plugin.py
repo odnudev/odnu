@@ -362,11 +362,14 @@ class Plugin(unittest.TestCase):
             self.assertLess(time.time(), until, listed)
             time.sleep(0.1)
         # Its turn opens as it says it works, and its first command waits for the files
-        # the turn starts from: a model that answers at once would beat them.
+        # the turn starts from: a model that answers at once would beat them. The turn is
+        # listed before they are, with no `base` yet.
         self.model.gate = threading.Event()
         self.odnu("send", "g", "Put up a sign")
         until = time.time() + SECONDS
-        while not any(t["base"] for t in json.loads(self.odnu("turns", "g", "--json"))):
+        while not any(
+            t.get("base") for t in json.loads(self.odnu("turns", "g", "--json"))
+        ):
             self.assertLess(time.time(), until)
             time.sleep(0.1)
         self.model.gate.set()
