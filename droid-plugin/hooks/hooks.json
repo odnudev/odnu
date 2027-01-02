@@ -1,0 +1,23 @@
+{
+  "description": "Tells Odnu, a program on this computer, when a turn of Droid starts, waits for you and ends, so that it can record what the turn changed; answers /odnu-undo, /odnu-redo and /odnu-turns; and tells Droid of a turn undone.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ],
+    "Notification": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "odnu", "args": ["hook", "droid"], "timeout": 10 }] }
+    ]
+  }
+}

@@ -30,8 +30,8 @@ still gets its turns recorded, inferred from typing and quiet and marked the sam
 
 Start with [Install](install.md) and the [Quick start](quick-start.md). To stay where you
 work now, there are plugins for [Claude Code](claude-code.md), [Codex](codex.md),
-[Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md) and
-[OpenCode](opencode.md), which record their turns in any window,
+[Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md),
+[OpenCode](opencode.md) and [Droid](droid.md), which record their turns in any window,
 and [`odnu wrap`](wrap.md) for any agent in a tmux or Herdr pane. The site is [odnu.dev](https://odnu.dev).
 
 Stuck, or found a bug? Write to [support@odnu.dev](mailto:support@odnu.dev), or open an

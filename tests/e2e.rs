@@ -14389,6 +14389,307 @@ fn opencodes_turns_are_recorded_through_its_plugin_and_its_commands_answered() {
     assert_eq!(turn["input"], "go on again", "{turn}");
 }
 
+/// Droid, as far as Odnu's plugin for it sees: a process that runs `odnu hook droid` for each
+/// of its events, and the session log it keeps, in its own format.
+struct Droid {
+    process: Own,
+    log: PathBuf,
+    messages: u32,
+    calls: u32,
+}
+
+impl Droid {
+    fn open(s: &Server, cwd: &Path) -> Droid {
+        let home = s.dir.join("droid-home");
+        let log = home.join(".factory/sessions/-app/s-e2e.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let program = home.join("bin/droid");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        let process = s
+            .cmd_of(program.to_str().unwrap())
+            .arg("-s")
+            .env("HOME", &home)
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = Own {
+            process,
+            cwd: cwd.to_path_buf(),
+            log: PathBuf::new(),
+            sessions: PathBuf::new(),
+            socket: s.socket(),
+        };
+        Droid {
+            process,
+            log,
+            messages: 0,
+            calls: 0,
+        }
+    }
+
+    /// Its session log goes on: an entry of someone's.
+    fn keeps(&self, role: &str, content: Value) {
+        let mut log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        let at = iso(now_ms());
+        let entry = json!({"type": "message", "id": format!("e{}", now_ms()), "timestamp": at,
+                           "message": {"role": role, "content": content}});
+        writeln!(log, "{entry}").unwrap();
+    }
+
+    /// A prompt typed: Droid keeps it, and tells its hooks.
+    fn asked(&mut self, s: &Server, prompt: &str) -> Value {
+        self.keeps("user", json!([{"type": "text", "text": prompt}]));
+        self.messages += 1;
+        let more = json!({"prompt": prompt, "message_id": format!("m{}", self.messages)});
+        self.tell(s, "UserPromptSubmit", more)
+    }
+
+    /// A command its model calls. How it went is kept once it has, if it has.
+    fn calls(&mut self, command: &str) -> String {
+        self.calls += 1;
+        let id = format!("call_{}", self.calls);
+        let call = json!([{"type": "tool_use", "id": id, "name": "Execute",
+                           "input": {"summary": "Run it", "command": command, "riskLevel": "low"}}]);
+        self.keeps("assistant", call);
+        id
+    }
+
+    fn ended(&self, id: &str, exit: i64) {
+        let said = match exit {
+            0 => "Command completed successfully\n\n[Process exited with code 0]".to_string(),
+            n => format!(
+                "Error: Command failed (exit code: {n})\nno\n\n[Process exited with code {n}]"
+            ),
+        };
+        let result = json!([{"type": "tool_result", "tool_use_id": id, "is_error": exit != 0, "content": said}]);
+        self.keeps("user", result);
+    }
+
+    /// One of its events through `odnu hook droid`, as Droid runs it, with no shell of its
+    /// own: what that answers, or null.
+    fn tell(&mut self, s: &Server, event: &str, more: Value) -> Value {
+        let mut e = json!({
+            "hook_event_name": event, "session_id": "s-e2e", "transcript_path": self.log,
+            "cwd": self.process.cwd, "permission_mode": "auto-low",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let given = s.dir.join("event.json");
+        std::fs::write(&given, e.to_string()).unwrap();
+        let command = format!("odnu hook droid < '{}'", given.display());
+        match self.process.runs(s, &command).trim() {
+            "" => Value::Null,
+            said => serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}")),
+        }
+    }
+}
+
+#[test]
+fn droids_turns_are_recorded_through_its_plugin_and_its_commands_answered() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut droid = Droid::open(&s, &repo);
+    // Once on each computer, what Odnu does here, as Droid shows it.
+    let hello = droid.tell(&s, "SessionStart", json!({"source": "startup"}));
+    let said = hello["systemMessage"].as_str().unwrap_or("");
+    assert!(said.starts_with("Odnu records your turns here"), "{hello}");
+    assert!(said.contains("/odnu-undo takes back the latest"), "{hello}");
+    assert_eq!(droid.asked(&s, "write a greeting"), Value::Null);
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    let wrote = droid.calls("echo 'good morning' > greeting.txt");
+    droid.ended(&wrote, 0);
+    let made = droid.calls("make");
+    droid.ended(&made, 2);
+    droid.keeps(
+        "assistant",
+        json!([{"type": "text", "text": "It greets now."}]),
+    );
+    assert_eq!(
+        droid.tell(&s, "Stop", json!({"session_kind": "user"})),
+        Value::Null
+    );
+    let id = terminal_named(&s, "droid");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+    assert_eq!(turn["app"], "droid", "{turn}");
+    assert_eq!(turn["end_msg"], "It greets now.", "{turn}");
+    assert_eq!(turn["files"][0]["path"], "greeting.txt", "{turn}");
+    let ran: Vec<(&Value, &Value, &Value)> = turn["ran"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["what"], &r["ok"], &r["error"]))
+        .collect();
+    let wanted = [
+        (
+            &json!("echo 'good morning' > greeting.txt"),
+            &json!(true),
+            &Value::Null,
+        ),
+        (&json!("make"), &json!(false), &json!("exit code 2 · no")),
+    ];
+    assert_eq!(ran, wanted, "{turn}");
+    // A permission it asks for needs you, with what it asks for from its log, and the turn
+    // goes on once the call it asked for has run.
+    assert_eq!(droid.asked(&s, "clean up"), Value::Null);
+    let asks = droid.calls("rm -rf build");
+    let notice =
+        json!({"notification_type": "permission_prompt", "message": "Droid needs your permission"});
+    assert_eq!(droid.tell(&s, "Notification", notice), Value::Null);
+    s.eventually("blocked", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["summary"] != "blocked" || t["attention"]["msg"] != "Execute: rm -rf build")
+            .then(|| t.to_string())
+    });
+    droid.ended(&asks, 0);
+    let ran = json!({"tool_name": "Execute", "tool_input": {"command": "rm -rf build"}});
+    assert_eq!(droid.tell(&s, "PostToolUse", ran), Value::Null);
+    s.eventually("working", Duration::from_secs(10), || {
+        let t = s.get(&id);
+        (t["summary"] != "working").then(|| t.to_string())
+    });
+    std::fs::write(repo.join("farewell.txt"), "good night\n").unwrap();
+    // Stopped with Esc, of which no hook hears: the next command ends it, and undoes it.
+    let undone = droid.tell(
+        &s,
+        "UserPromptSubmit",
+        json!({"prompt": "/odnu-undo", "message_id": "m-undo"}),
+    );
+    assert_eq!(undone["decision"], "block", "{undone}");
+    let said = undone["reason"].as_str().unwrap_or("");
+    assert!(
+        said.starts_with("Undone: turn 2, \"clean up\"."),
+        "{undone}"
+    );
+    assert!(
+        said.contains("/odnu-redo 2 brings it back. Droid hears of it with your next message.")
+    );
+    assert!(!repo.join("farewell.txt").exists());
+    let turn = s.settled_turn(&id, 2);
+    assert_eq!(turn["end_state"], "idle", "{turn}");
+    // Its model hears of it with the next prompt, in words added to it.
+    let told = droid.asked(&s, "go on");
+    let heard = &told["hookSpecificOutput"]["additionalContext"];
+    let undid = "The user undid your turn 2 (\"clean up\", which changed farewell.txt)";
+    assert!(heard.as_str().unwrap_or("").contains(undid), "{told}");
+    assert_eq!(droid.tell(&s, "Stop", json!({})), Value::Null);
+    s.settled_turn(&id, 3);
+    // The command as the other agents have it, typed, goes to the hook as it is. Neither is
+    // a turn of its own.
+    let redone = droid.tell(
+        &s,
+        "UserPromptSubmit",
+        json!({"prompt": "/odnu:redo 2", "message_id": "m-redo"}),
+    );
+    let said = redone["reason"].as_str().unwrap_or("");
+    assert!(
+        said.starts_with("Brought back: turn 2, \"clean up\"."),
+        "{redone}"
+    );
+    assert!(repo.join("farewell.txt").exists());
+    assert_eq!(s.turns(&[id.as_str()]).len(), 3);
+    // A subagent's session is part of the turn that started it.
+    let subagent = json!({"source": "startup", "calling_session_id": "s-e2e"});
+    assert_eq!(droid.tell(&s, "SessionStart", subagent), Value::Null);
+    // Its window closes, and the session goes on in another: in the same terminal here.
+    let ended = json!({"reason": "prompt_input_exit"});
+    assert_eq!(droid.tell(&s, "SessionEnd", ended), Value::Null);
+    s.eventually("the window closed", Duration::from_secs(10), || {
+        let listed = s.ok(&["ls"]);
+        listed.contains("droid").then_some(listed)
+    });
+    let mut again = Droid::open(&s, &repo);
+    again.messages = 10;
+    let resumed = again.tell(&s, "SessionStart", json!({"source": "resume"}));
+    assert_eq!(resumed, Value::Null, "greeted once only");
+    // Its model hears there of what the other window's command brought back.
+    let told = again.asked(&s, "go on again");
+    let heard = &told["hookSpecificOutput"]["additionalContext"];
+    let back = "The user brought back your turn 2";
+    assert!(heard.as_str().unwrap_or("").contains(back), "{told}");
+    assert_eq!(again.tell(&s, "Stop", json!({})), Value::Null);
+    let turn = s.settled_turn(&id, 4);
+    assert_eq!(turn["input"], "go on again", "{turn}");
+}
+
+#[test]
+fn droid_running_the_plugin_made_for_claude_code_is_recorded_as_itself() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let mut droid = Droid::open(&s, &repo);
+    // Droid takes plugins made for Claude Code too: this one's hooks run
+    // `odnu hook claude-code`, with Droid's events.
+    let e = json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s-e2e",
+        "transcript_path": droid.log, "cwd": repo, "permission_mode": "off",
+        "prompt": "write a greeting", "message_id": "m1",
+    });
+    let given = s.dir.join("event.json");
+    std::fs::write(&given, e.to_string()).unwrap();
+    let command = format!("odnu hook claude-code < '{}'", given.display());
+    assert_eq!(droid.process.runs(&s, &command).trim(), "");
+    std::fs::write(repo.join("greeting.txt"), "good morning\n").unwrap();
+    assert_eq!(droid.tell(&s, "Stop", json!({})), Value::Null);
+    let id = terminal_named(&s, "droid");
+    let turn = s.settled_turn(&id, 1);
+    assert_eq!(turn["app"], "droid", "{turn}");
+    assert_eq!(turn["input"], "write a greeting", "{turn}");
+}
+
+#[test]
+fn droids_plugin_runs_odnu_alone_for_each_event_droid_has() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Ok(text) = std::fs::read_to_string(root.join("droid-plugin/hooks/hooks.json")) else {
+        return; // the crate comes without the plugin
+    };
+    let hooks: Value = serde_json::from_str(&text).unwrap();
+    let hooks = hooks["hooks"].as_object().unwrap();
+    // Droid refuses an event it doesn't have, and says so each time it starts.
+    let has = [
+        "PreToolUse",
+        "PostToolUse",
+        "Notification",
+        "UserPromptSubmit",
+        "Stop",
+        "SubagentStop",
+        "PreCompact",
+        "SessionStart",
+        "SessionEnd",
+    ];
+    for (event, runs) in hooks {
+        assert!(has.contains(&event.as_str()), "{event}");
+        assert_eq!(
+            runs[0]["hooks"][0]["args"],
+            json!(["hook", "droid"]),
+            "{event}"
+        );
+        assert_eq!(runs[0]["hooks"][0]["command"], "odnu", "{event}");
+    }
+    // The marketplace Droid reads first lists this plugin; Claude Code reads the other.
+    let market = std::fs::read_to_string(root.join(".factory-plugin/marketplace.json")).unwrap();
+    let market: Value = serde_json::from_str(&market).unwrap();
+    assert_eq!(market["plugins"][0]["source"], "./droid-plugin", "{market}");
+    for skill in ["odnu-undo", "odnu-redo", "odnu-turns"] {
+        let path = root.join(format!("droid-plugin/skills/{skill}/SKILL.md"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(&format!("name: {skill}\n")),
+            "{}",
+            path.display()
+        );
+    }
+}
+
 #[test]
 fn the_opencode_plugins_version_is_odnus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

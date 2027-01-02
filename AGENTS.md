@@ -57,8 +57,9 @@ check and undo its turns or to run other agents, has a skill for that:
   with the real Copilot CLI and the Copilot CLI plugin, `python3 tests/grok/plugin.py`
   with the real Grok Build and the plugin, which Grok takes as Claude Code's,
   `python3 tests/antigravity/plugin.py` with the real Antigravity CLI and its plugin, which
-  `tests/antigravity/install.sh` downloads and checks, and `python3 tests/opencode/plugin.py`
-  with the real OpenCode and its plugin, in a tmux of its own for its window.
+  `tests/antigravity/install.sh` downloads and checks, `python3 tests/opencode/plugin.py`
+  with the real OpenCode and its plugin, in a tmux of its own for its window, and
+  `python3 tests/droid/plugin.py` with the real Droid's `droid exec` and its plugin.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -86,6 +87,7 @@ python3 tests/copilot/plugin.py   # with Copilot CLI installed
 python3 tests/grok/plugin.py   # with Grok Build installed
 python3 tests/antigravity/plugin.py   # with Antigravity CLI installed (tests/antigravity/install.sh)
 python3 tests/opencode/plugin.py   # with OpenCode installed (npm install --global opencode-ai@1.19.6)
+python3 tests/droid/plugin.py   # with Droid installed (npm install --global droid@1.44.1)
 ```
 
 When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
@@ -159,13 +161,13 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 |---|---|
 | `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
-| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's, Grok Build's or Antigravity CLI's, whose times are whole seconds; and for OpenCode, which keeps none, the one its plugin writes |
+| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's, Grok Build's, Antigravity CLI's, whose times are whole seconds, or Droid's, which is Claude Code's in other entries; and for OpenCode, which keeps none, the one its plugin writes |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel; [vtsift](https://github.com/odnudev/vtsift) says where the parser stands |
 | `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
 | `src/sandbox.rs` | Agents in Docker Sandboxes: what `sbx` is asked for, the folders a sandbox shares, and Termaxa in there |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/server/outside.rs` | Agents in windows of their own: a terminal for each from what its hooks say (`agent.event`), followed by its process and its own files |
-| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex`, `odnu hook copilot`, `odnu hook grok`, `odnu hook antigravity` and `odnu hook opencode`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
+| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex`, `odnu hook copilot`, `odnu hook grok`, `odnu hook antigravity`, `odnu hook opencode` and `odnu hook droid`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
 | `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/hold_windows.rs` | Holders on Windows, where a console can't be handed over: the holder carries its program's terminal to the server, over a named pipe |
@@ -213,6 +215,8 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `tests/antigravity/` | The Antigravity CLI plugin in the real Antigravity CLI, with a stand-in for the Gemini API, and Antigravity in a terminal of Odnu's own with no plugin; and `install.sh`, which downloads the Antigravity CLI the tests run and checks it |
 | `opencode-plugin/` | Odnu's plugin for OpenCode, a package with two halves: `server.js` runs with OpenCode's server, tells `odnu hook opencode` what happens and writes down what each turn ran, and `tui.js` runs in its window, with the three commands in its menu and their answers; `odnu.js` is what they share. Each release packs it as `opencode-odnu.tgz`, which OpenCode takes from the latest release, so its version is Odnu's. OpenCode draws no message over one it showed on another screen: `tui.js` lets the old one go first |
 | `tests/opencode/` | The OpenCode plugin in the real OpenCode, with a stand-in for the model, in its window in tmux and with `opencode run` |
+| `droid-plugin/`, `.factory-plugin/` | Odnu's plugin for Droid: its manifest, its hooks file, which runs `odnu hook droid` with no shell, and three skills that are commands in Droid's menu, `/odnu-undo` and the others, as Droid gives a plugin's skills no prefix; and the marketplace file that lists it, which Droid reads before Claude Code's. Droid runs every hook in a plugin it takes, hooks/hooks.json and the manifest's alike, and warns of an event it doesn't have each time it starts: give it none. It has a version of its own, new whenever its files change |
+| `tests/droid/` | The Droid plugin in the real Droid, with `droid exec` and a stand-in for the model: Droid's own window needs a Factory account |
 | `tests/grok/` | The plugin in the real Grok Build, with a stand-in for the model, and Grok in a terminal of Odnu's own with no plugin |
 | `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
 | `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, agents in windows of their own through their hooks, and the phone's page with a stand-in Tailscale |

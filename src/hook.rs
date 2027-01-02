@@ -30,9 +30,10 @@ const FILES_MAX: usize = 10;
 const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI
-/// and OpenCode set for a hook.
-const HOOKS_OWN: [&str; 24] = [
+/// How the variables begin that Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI,
+/// OpenCode and Droid set for a hook. Droid also gives a hook its event's fields, in their
+/// own names.
+const HOOKS_OWN: [&str; 33] = [
     "AI_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
     "CLAUDECODE",
@@ -50,6 +51,9 @@ const HOOKS_OWN: [&str; 24] = [
     "COPILOT_HOOK_",
     "COPILOT_PLUGIN_",
     "COPILOT_PROJECT_DIR",
+    "DROID_",
+    "FACTORY_DISABLE_SETTINGS_PERSISTENCE",
+    "FACTORY_PROJECT_DIR",
     "GROK_HOOK_",
     "GROK_PLUGIN_",
     "GROK_SESSION_ID",
@@ -57,6 +61,12 @@ const HOOKS_OWN: [&str; 24] = [
     "LINES",
     "OPENCODE_PID",
     "PLUGIN_",
+    "cwd",
+    "hook_event_name",
+    "message_id",
+    "permission_mode",
+    "session_id",
+    "transcript_path",
 ];
 
 /// An agent whose hooks run this, as Odnu's answers speak of it.
@@ -147,6 +157,20 @@ static OPENCODE: Agent = Agent {
     numbered: false,
 };
 
+/// Droid has each of a plugin's skills as a slash command, with no plugin's name before it:
+/// this one's are `/odnu-undo`, `/odnu-redo` and `/odnu-turns`, and `/odnu:undo` typed goes to
+/// its hooks as it is. Its own `/rewind` takes its conversation back. Its model hears what a
+/// hook adds to the prompt.
+static DROID: Agent = Agent {
+    app: "droid",
+    name: "droid",
+    program: "Droid",
+    called: "Droid",
+    command: "/odnu-",
+    hears: "with your next message",
+    numbered: true,
+};
+
 /// The hook's command: the event on standard input, the answer on standard output.
 pub async fn run(agent: &str, session: &str) {
     let mut text = String::new();
@@ -156,14 +180,17 @@ pub async fn run(agent: &str, session: &str) {
     };
     let answered = async {
         match agent {
-            // Grok Build takes plugins made for Claude Code too, this one's included.
+            // Grok Build takes plugins made for Claude Code too, this one's included, and so
+            // does Droid.
             "claude-code" if groks(&event) => grok(&event, session).await,
+            "claude-code" if droids(&event) => droid(&event, session).await,
             "claude-code" if !codexs(&event) => claude_code(&event, session).await,
             "codex" => codex(&event, session).await,
             "copilot" => copilot(&event, session).await,
             "grok" => grok(&event, session).await,
             "antigravity" => antigravity(&event, session).await,
             "opencode" => opencode(&event, session).await,
+            "droid" => droid(&event, session).await,
             _ => None,
         }
     };
@@ -172,7 +199,7 @@ pub async fn run(agent: &str, session: &str) {
     let first = agent == "codex" && event["hook_event_name"] == "SessionStart";
     if let Some(answer) = answer.ok().flatten().or(first.then(|| json!({}))) {
         match agent {
-            "copilot" | "grok" | "antigravity" => outln!("{}", ascii(&answer)),
+            "copilot" | "grok" | "antigravity" | "droid" => outln!("{}", ascii(&answer)),
             _ => outln!("{answer}"),
         }
     }
@@ -180,7 +207,7 @@ pub async fn run(agent: &str, session: &str) {
 
 /// JSON with each character past ASCII written as an escape. On Windows, Copilot CLI's hooks
 /// run in PowerShell, which passes a program's output on in a code page of its own, and so
-/// may Grok Build's and Antigravity CLI's, which run in `cmd`.
+/// may Grok Build's, Antigravity CLI's and Droid's, which run in `cmd`.
 fn ascii(v: &Value) -> String {
     let mut out = String::new();
     for c in v.to_string().chars() {
@@ -217,6 +244,14 @@ fn codexs(e: &Value) -> bool {
 /// Code's, and tells its hooks which.
 fn groks(e: &Value) -> bool {
     e["hookEventName"].is_string() || std::env::var_os("GROK_HOOK_EVENT").is_some()
+}
+
+/// Whether an event is one of Droid's: each has its permission mode, in Droid's words.
+fn droids(e: &Value) -> bool {
+    matches!(
+        e["permission_mode"].as_str(),
+        Some("off" | "spec" | "auto-low" | "auto-medium" | "auto-high")
+    )
 }
 
 /// What an event of an agent's says, in Odnu's words.
@@ -757,6 +792,130 @@ async fn antigravity(e: &Value, session: &str) -> Option<Value> {
     let answer = client.call("agent.event", asked).await.ok()?;
     let news = news(&answer).filter(|_| said.event == "prompt")?;
     Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": news}}]}))
+}
+
+/// One of Droid's events, and what to tell it back, if anything. Odnu's plugin for Droid
+/// (`droid-plugin/`) runs `odnu hook droid` alone; the plugin made for Claude Code, which Droid
+/// takes too, runs `odnu hook claude-code` through `sh`.
+async fn droid(e: &Value, session: &str) -> Option<Value> {
+    // A subagent works in a session of its own, for the turn that started it.
+    if e["calling_session_id"].is_string() {
+        return None;
+    }
+    let place = Place {
+        agent: &DROID,
+        pid: agent_above()?,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &DROID,
+        shown: Shown::Plain,
+    };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
+    let log = e["transcript_path"].as_str().map(Path::new);
+    if e["hook_event_name"] == "UserPromptSubmit"
+        && let Some(asked) = droid_command(e["prompt"].as_str().unwrap_or(""))
+    {
+        // No hook of Droid's hears of a turn stopped with Esc. One still open when a message
+        // can be sent was stopped, and is the one meant.
+        if let Some(client) = place.server(false).await {
+            let stopped = json!({
+                "app": DROID.app, "name": DROID.name, "pid": place.pid,
+                "terminal": place.terminal, "event": "idle", "cwd": e["cwd"], "log": log,
+            });
+            let _ = client.call("agent.event", stopped).await;
+        }
+        if let Some(answer) = command(&place, &asked, e, how).await {
+            // Droid shows the reason, and gives the message back unsent.
+            return Some(json!({"decision": "block", "reason": answer}));
+        }
+    }
+    let said = droid_says(e, log)?;
+    let starts = matches!(said.event, "start" | "prompt");
+    let client = place.server(starts).await?;
+    // A prompt is its message; the other events name messages of their own.
+    let turn = (said.event == "prompt").then(|| e["message_id"].clone());
+    let asked = json!({
+        "app": DROID.app, "name": DROID.name, "pid": place.pid, "terminal": place.terminal,
+        "event": said.event, "text": said.text, "kind": said.kind, "own": said.own,
+        "turn": turn, "cwd": e["cwd"], "log": e["transcript_path"],
+    });
+    match client.call("agent.event", asked).await {
+        Ok(answer) if said.event == "start" => {
+            answer["terminal"].as_str().and_then(|_| hello(cwd, &DROID))
+        }
+        Ok(answer) if said.event == "prompt" => {
+            let news = news(&answer)?;
+            Some(json!({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit", "additionalContext": news,
+            }}))
+        }
+        Ok(_) => None,
+        Err(err) => {
+            let old = err
+                .downcast_ref::<RpcError>()
+                .is_some_and(|x| x.code == code::NO_METHOD);
+            (old && said.event == "start").then(old_server)
+        }
+    }
+}
+
+/// What Droid's prompt asks of Odnu: one of the plugin's skills (`/odnu-undo 2`), or the
+/// command as the other agents have it (`/odnu:undo 2`).
+fn droid_command(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    let asked = ["/odnu-", "/odnu:"]
+        .iter()
+        .find_map(|p| prompt.strip_prefix(p))?;
+    Some(asked.trim().to_string())
+}
+
+/// Droid's events, as `agent.event` takes them. A turn ends with `Stop`, and one stopped with
+/// Esc with no event: the next message says it was. A permission Droid asks for, or a question,
+/// comes as a notification, and the call that was allowed says it goes on.
+fn droid_says(e: &Value, log: Option<&Path>) -> Option<Said> {
+    let said = |event, text| Said {
+        event,
+        text,
+        ..Said::default()
+    };
+    let text = |k: &str| {
+        e[k].as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    Some(match e["hook_event_name"].as_str()? {
+        "SessionStart" => said("start", None),
+        "UserPromptSubmit" => said("prompt", Some(text("prompt").unwrap_or_default())),
+        "Notification" => {
+            let (kind, asks) = match e["notification_type"].as_str()? {
+                "permission_prompt" => (
+                    "permission",
+                    log.and_then(agentlog::droid_asks)
+                        .or_else(|| text("message")),
+                ),
+                "elicitation_dialog" => ("question", text("message")),
+                _ => return None,
+            };
+            Said {
+                event: "blocked",
+                text: asks,
+                kind: Some(kind),
+                own: false,
+            }
+        }
+        "PostToolUse" => said("working", None),
+        "Stop" => {
+            let last = log.and_then(agentlog::droid_said);
+            said("done", last.map(|last| agentlog::without_paths(&last)))
+        }
+        // `/clear` goes on in the same window with another session.
+        "SessionEnd" if e["reason"] == "clear" => return None,
+        "SessionEnd" => said("exit", None),
+        _ => return None,
+    })
 }
 
 /// One of the events that Odnu's plugin for OpenCode tells (`opencode-plugin/`), and what to
@@ -1974,6 +2133,98 @@ mod tests {
             Some(("exit", None, None, false))
         );
         assert_eq!(says("Command", json!({"asked": "undo"})), None);
+    }
+
+    /// Droid's events, as Droid 1.44.1 gives them to a hook.
+    #[test]
+    fn droids_events_say_where_its_turn_is() {
+        let d = std::env::temp_dir().join(format!("odnu-droid-says-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("s1.jsonl");
+        let message = |role: &str, content: Value| {
+            json!({"type": "message", "message": {"role": role, "content": content}}).to_string()
+        };
+        let lines = [
+            message(
+                "assistant",
+                json!([{"type": "text", "text": "Done in [a.rs](/w/a.rs)."}]),
+            ),
+            message(
+                "assistant",
+                json!([{"type": "tool_use", "id": "c1", "name": "Execute", "input": {"command": "rm -rf build"}}]),
+            ),
+        ];
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+        let event = |name: &str, more: Value| {
+            let mut e = json!({
+                "session_id": "s1", "transcript_path": log, "cwd": "/w",
+                "permission_mode": "auto-low", "hook_event_name": name,
+            });
+            for (k, v) in more.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            e
+        };
+        let says = |name: &str, more: Value| {
+            let e = event(name, more);
+            droid_says(&e, Some(&log)).map(|s| (s.event, s.text, s.kind, s.own))
+        };
+        assert!(droids(&event("Stop", json!({}))));
+        assert!(!droids(&json!({"permission_mode": "default"})));
+        assert_eq!(
+            says("SessionStart", json!({"source": "startup"})),
+            Some(("start", None, None, false))
+        );
+        assert_eq!(
+            says(
+                "UserPromptSubmit",
+                json!({"prompt": " Fix it ", "message_id": "m1"})
+            ),
+            Some(("prompt", Some("Fix it".into()), None, false))
+        );
+        // What it asks is its latest call with no result, by its log.
+        let asks = json!({"notification_type": "permission_prompt", "message": "Droid needs your permission"});
+        assert_eq!(
+            says("Notification", asks),
+            Some((
+                "blocked",
+                Some("Execute: rm -rf build".into()),
+                Some("permission"),
+                false
+            ))
+        );
+        let question = json!({"notification_type": "elicitation_dialog", "message": "Which one?"});
+        assert_eq!(
+            says("Notification", question),
+            Some((
+                "blocked",
+                Some("Which one?".into()),
+                Some("question"),
+                false
+            ))
+        );
+        let idle = json!({"notification_type": "idle_prompt", "message": "Waiting"});
+        assert_eq!(says("Notification", idle), None);
+        assert_eq!(
+            says("PostToolUse", json!({"tool_name": "Execute"})),
+            Some(("working", None, None, false))
+        );
+        assert_eq!(says("PreToolUse", json!({"tool_name": "Execute"})), None);
+        // Its last words are read from its log, the latest of its model's.
+        std::fs::write(&log, lines[0].clone() + "\n").unwrap();
+        assert_eq!(
+            says("Stop", json!({"tool_execution_count": 1})),
+            Some(("done", Some("Done in a.rs.".into()), None, false))
+        );
+        assert_eq!(says("SessionEnd", json!({"reason": "clear"})), None);
+        assert_eq!(
+            says("SessionEnd", json!({"reason": "other"})),
+            Some(("exit", None, None, false))
+        );
+        assert_eq!(droid_command("/odnu-undo 2").as_deref(), Some("undo 2"));
+        assert_eq!(droid_command(" /odnu:turns ").as_deref(), Some("turns"));
+        assert_eq!(droid_command("/rewind"), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// OpenCode's commands are picked in its menu, with no number: its list of the turns

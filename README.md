@@ -71,7 +71,7 @@ ten and undo the one.**
 - **Your repository stays yours.** Odnu stores snapshots as Git trees under its own ref.
   Your branches, HEAD, index and working-tree state remain untouched.
 
-## Undo, inside Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI and OpenCode
+## Undo, inside Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI, OpenCode and Droid
 
 ![Claude Code in a terminal. Three turns each end with the files they changed and an Undo button, and a pane beside the conversation shows the diff of the second.](docs/src/claude-code.png)
 
@@ -117,6 +117,13 @@ back the latest turn that changed files, or `/odnu:turns` to pick one:
 
 ```sh
 opencode plugin https://github.com/odnudev/odnu/releases/latest/download/opencode-odnu.tgz --global
+```
+
+In [Droid](https://odnu.dev/docs/droid.html), send `/odnu-undo` to take back the latest
+turn that changed files, or `/odnu-turns` to list them:
+
+```sh
+droid plugin marketplace add odnudev/odnu && droid plugin install odnu@odnu --scope user
 ```
 
 ## Undo, in a real run

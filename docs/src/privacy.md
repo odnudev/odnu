@@ -36,8 +36,8 @@ Only what you set up:
 
 - **Your agents** talk to the companies that make them, as they do without Odnu. After an
   undo, the plugin for [Claude Code](claude-code.md), [Codex](codex.md),
-  [Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md) or
-  [OpenCode](opencode.md) tells the agent
+  [Copilot CLI](copilot.md), [Grok Build](grok.md), [Antigravity CLI](antigravity.md),
+  [OpenCode](opencode.md) or [Droid](droid.md) tells the agent
   which turn is gone. What an agent looks up with [Odnu's tools](mcp.md), such as a turn's
   diff, becomes part of its conversation.
 - **A [review command](second-opinion.md) or a [reviewer agent](reviewer-agent.md)** is

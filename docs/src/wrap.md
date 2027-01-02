@@ -10,9 +10,9 @@ odnu wrap -- claude
 ```
 
 For [Claude Code](claude-code.md), [Codex](codex.md), [Copilot CLI](copilot.md),
-[Grok Build](grok.md), [Antigravity CLI](antigravity.md) and [OpenCode](opencode.md) there's
-also a plugin: their turns are recorded in any window, without starting them through
-`odnu wrap`. What `odnu wrap` adds is the agent's screen and keyboard: you can watch it and
+[Grok Build](grok.md), [Antigravity CLI](antigravity.md), [OpenCode](opencode.md) and
+[Droid](droid.md) there's also a plugin: their turns are recorded in any window, without
+starting them through `odnu wrap`. What `odnu wrap` adds is the agent's screen and keyboard: you can watch it and
 type to it from Odnu and from your phone.
 
 - **Nothing changes on screen.** The agent gets a PTY of its own, and every byte

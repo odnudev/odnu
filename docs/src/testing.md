@@ -93,6 +93,13 @@ that the C runtime is inside `odnu.exe`. What they check:
     stopped with Esc ends as it was. An undo is told of with the next prompt, once, and a
     command sent as a message is answered and no turn of its own. The same session in
     another process goes on in the same terminal once the first has closed.
+  - Droid's plugin, as Droid runs `odnu hook droid`, greets once, records a turn with what it
+    ran from Droid's log, a failed command with its exit code, and its last words from there.
+    A permission Droid asks for needs you, with the call it waits on, until that call has run.
+    A turn stopped with Esc, of which no hook hears, is the one the next command ends and
+    undoes; the commands, typed either way, are answered in the model's place and take no turn,
+    and the undo is told of with the next prompt. The same session in another process goes on
+    in the same terminal. Droid running the plugin made for Claude Code is recorded as itself.
   - Codex's windows share one process, and each conversation has a terminal and turns of its
     own. One in a terminal of Odnu's is recorded there alone, also when its prompt came with
     the command or from the ones before. A turn goes on when Codex replaces that process in
@@ -115,7 +122,8 @@ that the C runtime is inside `odnu.exe`. What they check:
   in `cmd` in the plugin's folder, record a turn with what it ran from Antigravity's
   transcript, a file it wrote shown by its place in the repository, and undo it, a prompt in
   other letters than English's coming back whole. `odnu.exe hook opencode`, as OpenCode's
-  plugin runs it, does the same with what the plugin keeps. An agent's terminal and its turns
+  plugin runs it, does the same with what the plugin keeps, and `odnu.exe hook droid`, as
+  Droid runs it, with Droid's own log. An agent's terminal and its turns
   outlive a restart of the server. A program in a terminal of Odnu's own shows what it
   printed and how it ended to `odnu run`, takes what is typed, has the size it was
   given and Odnu's variables, reports its status in OSC 7501 through its console, and
@@ -167,6 +175,14 @@ that the C runtime is inside `odnu.exe`. What they check:
   a subagent works in the turn that started it. In OpenCode's window the commands are answered
   there and take no turn, one sent as a message with a word after it too; a turn stopped with
   Esc is the one `/odnu:undo` takes back, and a permission OpenCode asks for needs you in Odnu.
+- **The Droid plugin in the real Droid** (`tests/droid/`), with a stand-in for the model;
+  CI runs these on Linux and on a Mac. Droid installs the plugin from this repository as a
+  marketplace, and takes every hook in it. A turn of `droid exec` is recorded and undone, the
+  model never gets the command, and hears of the undo with the next prompt, the session going
+  on in another run in the same terminal. What a turn ran is read from Droid's log, a failed
+  command with its exit code. The commands answer typed either way and take no turn. Without
+  Odnu, the command's own words tell the model what to say. Droid running the plugin made for
+  Claude Code is recorded as itself.
 - **What the Claude Code plugin draws** (`plugin/tests/`), in Claude Code's own test kit and
   with a stand-in for Odnu; CI runs these with the oldest Claude Code the plugin takes and
   with a newer one:
