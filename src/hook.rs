@@ -1,8 +1,8 @@
 //! `odnu hook AGENT`: what an agent's own hooks run, so that an agent in a window of its
 //! own (a terminal, an editor, an app) has its turns recorded as one in Odnu's terminals
 //! has (`agent.event`). The plugins for Claude Code and Grok Build (`plugin/`), Codex
-//! (`codex-plugin/`), Copilot CLI (`copilot-plugin/`) and Antigravity CLI
-//! (`antigravity-plugin/`) run it.
+//! (`codex-plugin/`), Copilot CLI (`copilot-plugin/`), Antigravity CLI
+//! (`antigravity-plugin/`) and OpenCode (`opencode-plugin/`) run it.
 //!
 //! It never gets in the agent's way. Whatever goes wrong, it exits with 0 and says
 //! nothing, and a prompt waits for it a few seconds at most.
@@ -30,9 +30,9 @@ const FILES_MAX: usize = 10;
 const PATH_MAX: usize = 1_000;
 /// The turns `/odnu:turns` lists.
 const TURNS_MAX: usize = 12;
-/// How the variables begin that Claude Code, Codex, Copilot CLI, Grok Build and Antigravity
-/// CLI set for a hook.
-const HOOKS_OWN: [&str; 23] = [
+/// How the variables begin that Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI
+/// and OpenCode set for a hook.
+const HOOKS_OWN: [&str; 24] = [
     "AI_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
     "CLAUDECODE",
@@ -55,6 +55,7 @@ const HOOKS_OWN: [&str; 23] = [
     "GROK_SESSION_ID",
     "GROK_WORKSPACE_ROOT",
     "LINES",
+    "OPENCODE_PID",
     "PLUGIN_",
 ];
 
@@ -71,6 +72,9 @@ struct Agent {
     command: &'static str,
     /// When it hears that one of its turns was undone or brought back.
     hears: &'static str,
+    /// Whether its commands take a turn's number: OpenCode's are picked in its menu, where
+    /// `/odnu:turns` lists the turns to pick from.
+    numbered: bool,
 }
 
 static CLAUDE: Agent = Agent {
@@ -80,6 +84,7 @@ static CLAUDE: Agent = Agent {
     called: "Claude",
     command: "/odnu:",
     hears: "with your next message",
+    numbered: true,
 };
 
 /// Codex knows no slash commands but its own.
@@ -90,6 +95,7 @@ static CODEX: Agent = Agent {
     called: "Codex",
     command: "odnu ",
     hears: "with your next message",
+    numbered: true,
 };
 
 /// Copilot CLI has each of a plugin's skills as a slash command, `/odnu:undo`.
@@ -100,6 +106,7 @@ static COPILOT: Agent = Agent {
     called: "Copilot",
     command: "/odnu:",
     hears: "with your next message",
+    numbered: true,
 };
 
 /// Grok Build has each of a plugin's skills as a slash command too. Its own `/undo` takes
@@ -112,6 +119,7 @@ static GROK: Agent = Agent {
     called: "Grok",
     command: "/odnu:",
     hears: "once it next uses a tool",
+    numbered: true,
 };
 
 /// Antigravity CLI has each of a plugin's skills as a slash command, `/odnu:undo`; its own
@@ -123,6 +131,20 @@ static ANTIGRAVITY: Agent = Agent {
     called: "Antigravity",
     command: "/odnu:",
     hears: "with your next message",
+    numbered: true,
+};
+
+/// OpenCode has the plugin's commands in its menu, picked there: `/odnu:undo`, with no number.
+/// Its own `/undo` takes back its latest message. Its model hears what the plugin adds to the
+/// next message.
+static OPENCODE: Agent = Agent {
+    app: "opencode",
+    name: "opencode",
+    program: "OpenCode",
+    called: "OpenCode",
+    command: "/odnu:",
+    hears: "with your next message",
+    numbered: false,
 };
 
 /// The hook's command: the event on standard input, the answer on standard output.
@@ -141,6 +163,7 @@ pub async fn run(agent: &str, session: &str) {
             "copilot" => copilot(&event, session).await,
             "grok" => grok(&event, session).await,
             "antigravity" => antigravity(&event, session).await,
+            "opencode" => opencode(&event, session).await,
             _ => None,
         }
     };
@@ -736,6 +759,166 @@ async fn antigravity(e: &Value, session: &str) -> Option<Value> {
     Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": news}}]}))
 }
 
+/// One of the events that Odnu's plugin for OpenCode tells (`opencode-plugin/`), and what to
+/// tell it back, if anything. The plugin runs in OpenCode's own process, which it names, and
+/// keeps what each turn ran in a file that it names too. Its commands come from OpenCode's
+/// menu, not as prompts, and the turns for its list of them come with their answer.
+async fn opencode(e: &Value, session: &str) -> Option<Value> {
+    let named = e["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+    let pid = named
+        .filter(|p| agentlog::born(*p).is_some())
+        .or_else(agent_above)?;
+    let place = Place {
+        agent: &OPENCODE,
+        pid,
+        terminal: std::env::var("ODNU_TERMINAL_ID").ok(),
+        session: session.to_string(),
+    };
+    let how = How {
+        agent: &OPENCODE,
+        shown: Shown::Plain,
+    };
+    let cwd = Path::new(e["cwd"].as_str().unwrap_or("."));
+    let log = e["transcriptPath"].as_str().map(PathBuf::from);
+    // The event in the words that the others' have, where those are read.
+    let mut asked_here = e.clone();
+    asked_here["transcript_path"] = json!(log);
+    let event = e["hookEventName"].as_str()?;
+    if event == "Hello" {
+        let said = hello(cwd, &OPENCODE)?;
+        return Some(json!({"hello": said["systemMessage"]}));
+    }
+    if event == "Command" {
+        let asked = e["asked"].as_str().unwrap_or("").trim();
+        asked_here["prompt"] = json!(format!("{}{asked}", OPENCODE.command));
+        let text = command(&place, asked, &asked_here, how).await?;
+        if asked != "turns" {
+            return Some(json!({ "text": text }));
+        }
+        let client = place.server(false).await;
+        let turns = match &client {
+            Some(client) => place.turns(client, &asked_here).await,
+            None => None,
+        };
+        let picks = turns.map(|(_, t)| picks(&t, how)).unwrap_or_default();
+        let text = match (picks.is_empty(), text.starts_with("The turns here")) {
+            (true, true) => "No turn here has changed files, so there is nothing to undo.".into(),
+            _ => text,
+        };
+        return Some(json!({ "text": text, "turns": picks }));
+    }
+    // One of Odnu's commands, typed with its number: OpenCode sends it on to its model as a
+    // message, so Odnu answers it first, and tells the model so.
+    let prompt = e["prompt"].as_str().unwrap_or("").trim();
+    if event == "UserPromptSubmit"
+        && let Some(asked) = prompt.strip_prefix(OPENCODE.command)
+    {
+        asked_here["prompt"] = json!(prompt);
+        if let Some(answer) = command(&place, asked, &asked_here, how).await {
+            let news = format!(
+                "The user typed `{prompt}`, one of Odnu's commands, which OpenCode sends on as a message. Odnu has answered it already: {answer} Don't act on it. Reply with Odnu's answer in one line, and nothing else."
+            );
+            return Some(json!({ "answered": answer, "news": news }));
+        }
+    }
+    let said = opencode_says(e)?;
+    let starts = matches!(said.event, "start" | "prompt");
+    let client = place.server(starts).await?;
+    let asked = json!({
+        "app": OPENCODE.app, "name": OPENCODE.name, "pid": place.pid,
+        "terminal": place.terminal, "event": said.event, "text": said.text, "kind": said.kind,
+        "own": said.own, "turn": e["messageID"], "cwd": e["cwd"], "log": log,
+    });
+    let answer = client.call("agent.event", asked).await.ok()?;
+    let news = news(&answer).filter(|_| said.event == "prompt")?;
+    Some(json!({ "news": news }))
+}
+
+/// The turns OpenCode's list of them offers, the latest first: those that changed files,
+/// each with what it was asked, what it changed, and whether it is undone.
+fn picks(turns: &[TurnInfo], how: How) -> Vec<Value> {
+    let shown = how.shown;
+    turns
+        .iter()
+        .rev()
+        .filter(|t| t.state == "finished" && !t.files.is_empty())
+        .take(TURNS_MAX)
+        .map(|t| {
+            let undone = t.review == "undone";
+            let changed = match t.files.as_slice() {
+                [one] => format!("{}, +{} -{}", shown.file(&one.path), t.added, t.removed),
+                all => format!("{} files, +{} -{}", all.len(), t.added, t.removed),
+            };
+            let input = shown.words(&first_line(&t.input, BRIEF_MAX));
+            json!({
+                "turn": t.turn, "input": format!("\"{input}\""), "undone": undone,
+                "changed": if undone { format!("{changed}, undone") } else { changed },
+            })
+        })
+        .collect()
+}
+
+/// OpenCode's events, as the plugin tells them and `agent.event` takes them. A prompt that
+/// OpenCode sends on by itself, as after it compacts a session, isn't one typed. A turn ends
+/// when its session is idle again, was stopped, or failed.
+fn opencode_says(e: &Value) -> Option<Said> {
+    let said = |event, text: Option<&str>| Said {
+        event,
+        text: text
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from),
+        ..Said::default()
+    };
+    Some(match e["hookEventName"].as_str()? {
+        "SessionStart" => said("start", None),
+        "UserPromptSubmit" if e["own"] == true => {
+            let about = first_line(e["prompt"].as_str().unwrap_or(""), BRIEF_MAX);
+            Said {
+                own: true,
+                ..said("prompt", Some(&about))
+            }
+        }
+        "UserPromptSubmit" => said("prompt", e["prompt"].as_str()),
+        "PermissionRequest" => {
+            let asked = e["permission"].as_str().unwrap_or("");
+            let what = match e["metadata"]["command"].as_str() {
+                Some(command) => command.to_string(),
+                None => {
+                    let patterns = e["patterns"].as_array().into_iter().flatten();
+                    let patterns: Vec<&str> = patterns.filter_map(Value::as_str).collect();
+                    patterns.join(", ")
+                }
+            };
+            let text = match what.is_empty() {
+                true => asked.to_string(),
+                false => format!("{asked}: {what}"),
+            };
+            Said {
+                kind: Some("permission"),
+                ..said("blocked", Some(&text))
+            }
+        }
+        "QuestionAsked" => {
+            let first = &e["questions"][0];
+            let text = first["question"].as_str().or(first["header"].as_str());
+            Said {
+                kind: Some("question"),
+                ..said("blocked", text)
+            }
+        }
+        "Answered" => said("working", None),
+        "Stop" => {
+            let last = e["text"].as_str().map(agentlog::without_paths);
+            said("done", last.as_deref())
+        }
+        "Interrupted" => said("idle", None),
+        "Error" => said("error", e["text"].as_str()),
+        "SessionEnd" => said("exit", None),
+        _ => return None,
+    })
+}
+
 /// What Antigravity CLI's prompt asks of Odnu: `/odnu:undo 2`. A plain `/undo` is its own.
 fn antigravity_asks(prompt: &str) -> Option<String> {
     let asked = prompt.trim().strip_prefix(ANTIGRAVITY.command)?;
@@ -1287,7 +1470,7 @@ async fn command(place: &Place, asked: &str, e: &Value, how: How) -> Option<Stri
         "id": terminal, "turn": picked.turn, "action": which, "force": force,
     });
     Some(match client.call("turns.review", review).await {
-        Ok(r) => reviewed(picked, which, &r, how),
+        Ok(r) => reviewed(picked, which, &r, how, &terminal),
         Err(e) => format!("Nothing changed: {}", how.shown.words(&e.to_string())),
     })
 }
@@ -1323,6 +1506,12 @@ fn listed(turns: &[TurnInfo], none: Option<String>, how: How) -> String {
     }
     out.push(none.unwrap_or_else(|| {
         let (undo, redo) = (how.command("undo"), how.command("redo"));
+        if !how.agent.numbered {
+            return format!(
+                "Pick one in {} to undo it, or to bring it back.",
+                how.command("turns")
+            );
+        }
         match how.agent.command.starts_with('/') {
             true => format!("Undo one with {undo} and its number, and bring it back with {redo}."),
             false => {
@@ -1334,7 +1523,7 @@ fn listed(turns: &[TurnInfo], none: Option<String>, how: How) -> String {
 }
 
 /// What an undo or a redo did, or why it did nothing.
-fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
+fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How, terminal: &str) -> String {
     let shown = how.shown;
     let list = |k: &str| -> String {
         let one = |x: &Value| match k {
@@ -1346,7 +1535,18 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
     };
     let input = shown.words(&first_line(&t.input, BRIEF_MAX));
     let which = format!("turn {}, \"{input}\"", t.turn);
-    let anyway = format!("{} {} --force does it anyway", how.command(action), t.turn);
+    let again = |action: &str| match how.agent.numbered {
+        true => format!("{} {}", how.command(action), t.turn),
+        false => how.command(action),
+    };
+    // Where the commands take no number, nor `--force`, the command line does.
+    let anyway = match how.agent.numbered {
+        true => format!("{} --force does it anyway", again(action)),
+        false => format!(
+            "`odnu {action} {terminal} {} --force` in a shell does it anyway",
+            t.turn
+        ),
+    };
     if r["applied"].as_bool() != Some(true) {
         let why = if !list("busy").is_empty() {
             format!(
@@ -1381,7 +1581,7 @@ fn reviewed(t: &TurnInfo, action: &str, r: &Value, how: How) -> String {
     }
     let hears = format!("{} hears of it {}.", how.agent.called, how.agent.hears);
     out.push(match action {
-        "undo" => format!("{} {} brings it back. {hears}", how.command("redo"), t.turn),
+        "undo" => format!("{} brings it back. {hears}", again("redo")),
         _ => hears,
     });
     shown.lines(&out)
@@ -1687,6 +1887,142 @@ mod tests {
         e
     }
 
+    fn opencode_event(name: &str, more: Value) -> Value {
+        let mut e = json!({"hookEventName": name, "pid": 1, "cwd": "/w", "sessionID": "ses_1"});
+        for (k, v) in more.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    #[test]
+    fn opencodes_events_say_where_its_turn_is() {
+        let says = |name: &str, more: Value| {
+            opencode_says(&opencode_event(name, more)).map(|s| (s.event, s.text, s.kind, s.own))
+        };
+        assert_eq!(
+            says("SessionStart", json!({})),
+            Some(("start", None, None, false))
+        );
+        assert_eq!(
+            says(
+                "UserPromptSubmit",
+                json!({"prompt": " Fix it ", "own": false})
+            ),
+            Some(("prompt", Some("Fix it".into()), None, false))
+        );
+        // What OpenCode sends on by itself, after it compacts a session, say.
+        let own = json!({"prompt": "Continue if you have next steps\nor stop", "own": true});
+        assert_eq!(
+            says("UserPromptSubmit", own),
+            Some((
+                "prompt",
+                Some("Continue if you have next steps".into()),
+                None,
+                true
+            ))
+        );
+        let command = json!({"permission": "bash", "patterns": ["echo hi"], "metadata": {"command": "echo hi > a.txt"}});
+        assert_eq!(
+            says("PermissionRequest", command),
+            Some((
+                "blocked",
+                Some("bash: echo hi > a.txt".into()),
+                Some("permission"),
+                false
+            ))
+        );
+        let edit =
+            json!({"permission": "edit", "patterns": ["src/a.rs", "src/b.rs"], "metadata": {}});
+        assert_eq!(
+            says("PermissionRequest", edit),
+            Some((
+                "blocked",
+                Some("edit: src/a.rs, src/b.rs".into()),
+                Some("permission"),
+                false
+            ))
+        );
+        let asked = json!({"questions": [{"question": "Which one?", "header": "Pick"}]});
+        assert_eq!(
+            says("QuestionAsked", asked),
+            Some((
+                "blocked",
+                Some("Which one?".into()),
+                Some("question"),
+                false
+            ))
+        );
+        assert_eq!(
+            says("Answered", json!({"reply": "once"})),
+            Some(("working", None, None, false))
+        );
+        assert_eq!(
+            says("Stop", json!({"text": "Done in [a.rs](/w/a.rs)."})),
+            Some(("done", Some("Done in a.rs.".into()), None, false))
+        );
+        assert_eq!(
+            says("Interrupted", json!({})),
+            Some(("idle", None, None, false))
+        );
+        assert_eq!(
+            says("Error", json!({"text": "Rate limited"})),
+            Some(("error", Some("Rate limited".into()), None, false))
+        );
+        assert_eq!(
+            says("SessionEnd", json!({})),
+            Some(("exit", None, None, false))
+        );
+        assert_eq!(says("Command", json!({"asked": "undo"})), None);
+    }
+
+    /// OpenCode's commands are picked in its menu, with no number: its list of the turns
+    /// offers the ones to pick, and the answers say what to pick.
+    #[test]
+    fn opencodes_list_offers_the_turns_that_changed_files() {
+        let how = How {
+            agent: &OPENCODE,
+            shown: Shown::Plain,
+        };
+        let turn = |n: u32, review: &str, files: Value| -> TurnInfo {
+            serde_json::from_value(json!({
+                "terminal": "t1", "name": "opencode", "turn": n, "state": "finished",
+                "started_ms": n, "input": format!("Step {n}\nand more"), "review": review,
+                "files": files, "added": 2, "removed": 1,
+            }))
+            .unwrap()
+        };
+        let a = json!({"path": "a.rs", "status": "M"});
+        let b = json!({"path": "b.rs", "status": "A"});
+        let turns = [
+            turn(1, "kept", json!([a])),
+            turn(2, "empty", json!([])),
+            turn(3, "undone", json!([a, b])),
+        ];
+        assert_eq!(
+            picks(&turns, how),
+            [
+                json!({"turn": 3, "input": "\"Step 3\"", "undone": true, "changed": "2 files, +2 -1, undone"}),
+                json!({"turn": 1, "input": "\"Step 1\"", "undone": false, "changed": "a.rs, +2 -1"}),
+            ]
+        );
+        let undone = json!({"applied": true, "deleted": ["b.rs"]});
+        assert_eq!(
+            reviewed(&turns[0], "undo", &undone, how, "t4"),
+            "Undone: turn 1, \"Step 1\".\n  deleted: b.rs\n/odnu:redo brings it back. OpenCode hears of it with your next message."
+        );
+        let refused = json!({"applied": false, "conflicts": ["a.rs"]});
+        assert_eq!(
+            reviewed(&turns[0], "undo", &refused, how, "t4"),
+            "Nothing changed: a.rs changed after that turn. `odnu undo t4 1 --force` in a shell does it anyway, and keeps a backup of the files as they are."
+        );
+        let said = listed(&turns, None, how);
+        assert!(
+            said.ends_with("Pick one in /odnu:turns to undo it, or to bring it back."),
+            "{said}"
+        );
+    }
+
     #[test]
     fn antigravitys_events_say_where_its_turn_is() {
         let says = |e: Value| antigravity_says(&e, None).map(|s| (s.event, s.text, s.own));
@@ -1968,6 +2304,7 @@ mod tests {
             "undo",
             &json!({"applied": false, "conflicts": ["a.rs"]}),
             claude(Shown::Plain),
+            "t1",
         );
         assert_eq!(
             said,
@@ -1978,6 +2315,7 @@ mod tests {
             "undo",
             &json!({"applied": true, "restored": ["a.rs"]}),
             claude(Shown::Plain),
+            "t1",
         );
         assert!(
             said.starts_with("Undone: turn 3, \"Tidy up\".\n  restored: a.rs\n/odnu:redo 3"),
@@ -2007,14 +2345,14 @@ mod tests {
             "applied": true, "restored": ["src/__init__.py", "a`b"], "deleted": ["new.py"],
         });
         assert_eq!(
-            reviewed(&turn, "undo", &undone, claude(Shown::Markdown)),
+            reviewed(&turn, "undo", &undone, claude(Shown::Markdown), "t1"),
             "Undone: turn 3, \"Put the \\<nav\\> in \\_\\_init\\_\\_\".  \n  \
              restored: `src/__init__.py`, a\\`b  \n  \
              deleted: `new.py`  \n\
              /odnu:redo 3 brings it back. Claude hears of it with your next message."
         );
         let busy = json!({"applied": false, "busy": ["my_agent"]});
-        let said = reviewed(&turn, "undo", &busy, claude(Shown::Markdown));
+        let said = reviewed(&turn, "undo", &busy, claude(Shown::Markdown), "t1");
         assert!(said.contains("now (my\\_agent)."), "{said}");
         let said = listed(std::slice::from_ref(&turn), None, claude(Shown::Markdown));
         let lines: Vec<&str> = said.split("  \n").collect();
@@ -2144,12 +2482,12 @@ mod tests {
         );
         let undone = json!({"applied": true, "restored": ["a.rs"], "deleted": ["b.rs"]});
         assert_eq!(
-            reviewed(&both, "undo", &undone, how),
+            reviewed(&both, "undo", &undone, how, "t1"),
             "Undone: turn 3, \"Tidy up\".\n  restored: a.rs\n  deleted: b.rs\n\
              odnu redo 3 brings it back. Codex hears of it with your next message."
         );
         let conflict = json!({"applied": false, "conflicts": ["a.rs"]});
-        let said = reviewed(&both, "undo", &conflict, how);
+        let said = reviewed(&both, "undo", &conflict, how, "t1");
         assert!(
             said.contains("odnu undo 3 --force does it anyway"),
             "{said}"

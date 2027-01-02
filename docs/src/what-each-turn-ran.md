@@ -46,6 +46,10 @@ counted, and `turns.list` returns it as `ran` ([docs/PROTOCOL.md](protocol.md)).
   which [Odnu's plugin](antigravity.md) names; in a terminal of Odnu's, Odnu finds it as it
   finds Codex's, below. Its times are whole seconds, so a call goes with the turn whose
   prompt it follows there.
+- **OpenCode** keeps its sessions in a database, so [Odnu's plugin](opencode.md) writes down
+  what each turn asked and called, `~/.local/share/opencode/odnu/<session>.jsonl`, and names
+  it. A patch there keeps only the lines that name its files, and a text over 2,000
+  characters is cut.
 - **Codex and Gemini CLI name their logs nowhere,** so a turn's log is the one written
   while the turn ran that took the turn's prompt. Codex writes
   `$CODEX_HOME/sessions/<day>/rollout-*.jsonl` (`~/.codex` by default), for the

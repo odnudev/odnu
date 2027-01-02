@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **Cabe no fluxo que você já usa.** Continue com o tmux ou o Herdr. Use `odnu wrap -- claude` para registrar turnos em qualquer painel sem alterar o que aparece na tela ([como](https://odnu.dev/docs/wrap.html)). Use os plugins para Claude Code e Codex para desfazer por turno direto no agente ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Use um [Docker Sandbox](https://odnu.dev/docs/sandboxes.html) quando precisar de isolamento.
 - **Seu repositório continua sendo seu.** O Odnu guarda os snapshots como trees do Git, numa ref própria dele. Suas branches, o HEAD, o índice e o estado da working tree permanecem intocados.
 
-## Undo, dentro do Claude Code, do Codex, do Copilot CLI, do Grok Build e do Antigravity CLI
+## Undo, dentro do Claude Code, do Codex, do Copilot CLI, do Grok Build, do Antigravity CLI e do OpenCode
 
 ![O Claude Code em um terminal. Três turnos, cada um terminando com os arquivos alterados e um botão Undo; um painel ao lado da conversa mostra o diff do segundo.](../../docs/src/claude-code.png)
 
@@ -86,6 +86,12 @@ No [Antigravity CLI](https://odnu.dev/docs/antigravity.html), `/odnu:undo` desfa
 
 ```sh
 agy plugin install https://github.com/odnudev/odnu/tree/main/antigravity-plugin
+```
+
+No [OpenCode](https://odnu.dev/docs/opencode.html), escolha `/odnu:undo` no menu para desfazer o último turno que alterou arquivos, ou `/odnu:turns` para escolher um:
+
+```sh
+opencode plugin https://github.com/odnudev/odnu/releases/latest/download/opencode-odnu.tgz --global
 ```
 
 ## Undo numa execução real

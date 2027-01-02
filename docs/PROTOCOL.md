@@ -276,11 +276,13 @@ An agent that runs in a window Odnu has no part in (a terminal, an editor, an ap
 have its hooks say what happens in it (feature `agent.event`). It gets a terminal like any
 other's, with its status, its turns and what needs you. `odnu hook claude-code` does this
 for Claude Code, `odnu hook codex` for Codex, `odnu hook copilot` for Copilot CLI,
-`odnu hook grok` for Grok Build and `odnu hook antigravity` for Antigravity CLI, and Odnu's
-plugins for them run those. Grok Build takes the plugin made for Claude Code too:
-`odnu hook claude-code` knows its events, and answers them as `odnu hook grok` does.
-Antigravity CLI's turn ids are its conversation's with the number of its steps, and its
-transcript has whole seconds: a call goes with the turn whose prompt it follows there.
+`odnu hook grok` for Grok Build, `odnu hook antigravity` for Antigravity CLI and
+`odnu hook opencode` for OpenCode, and Odnu's plugins for them run those. Grok Build takes
+the plugin made for Claude Code too: `odnu hook claude-code` knows its events, and answers
+them as `odnu hook grok` does. Antigravity CLI's turn ids are its conversation's with the
+number of its steps, and its transcript has whole seconds: a call goes with the turn whose
+prompt it follows there. OpenCode keeps its sessions in a database, so its plugin writes the
+file that `log` names, and OpenCode's turn ids are those of its messages.
 
 | method | params | result |
 |---|---|---|

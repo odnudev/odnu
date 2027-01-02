@@ -5265,7 +5265,8 @@ fn calls_window(t: &Term, i: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// The tools whose argument is the file they write: Claude Code's, Gemini CLI's, Copilot
-/// CLI's, Grok Build's, Antigravity CLI's, and Codex's patches, one call per file.
+/// CLI's, Grok Build's, Antigravity CLI's, OpenCode's, and Codex's patches, one call per
+/// file.
 const EDIT_TOOLS: [&str; 12] = [
     "Edit",
     "MultiEdit",

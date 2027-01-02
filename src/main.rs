@@ -444,8 +444,8 @@ pub enum Cmd {
     /// Bridge stdin/stdout to the local server (for `ssh host odnu connect`).
     Connect,
     /// What an agent's own hooks run, so that its turns are recorded in whatever window
-    /// it is in. Odnu's plugins set this up (AGENT: claude-code, codex, copilot, grok or
-    /// antigravity).
+    /// it is in. Odnu's plugins set this up (AGENT: claude-code, codex, copilot, grok,
+    /// antigravity or opencode).
     Hook { agent: String },
     /// Odnu's turns as tools, for an agent that speaks the Model Context Protocol (MCP),
     /// on standard input and output.

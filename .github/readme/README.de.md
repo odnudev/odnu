@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/d1238a07-3dc0-4f05-8318-29e4c020a360
 - **Passt dazu, wie du schon arbeitest.** Bleib bei tmux oder Herdr. Mit `odnu wrap -- claude` zeichnest du in jedem Pane Turns auf, ohne seinen Bildschirm zu verändern ([so geht’s](https://odnu.dev/docs/wrap.html)). Mit den Plugins für Claude Code und Codex bekommst du Undo für einzelne Turns direkt in deinem Agenten ([Claude Code](https://odnu.dev/docs/claude-code.html), [Codex](https://odnu.dev/docs/codex.html)). Starte ihn in einer [Docker Sandbox](https://odnu.dev/docs/sandboxes.html), wenn du Isolation brauchst.
 - **Dein Repository bleibt deins.** Odnu speichert Snapshots als Git-Trees unter einer eigenen Ref. Deine Branches, HEAD, der Index und der Zustand des Arbeitsverzeichnisses bleiben unberührt.
 
-## Undo, direkt in Claude Code, Codex, Copilot CLI, Grok Build und Antigravity CLI
+## Undo, direkt in Claude Code, Codex, Copilot CLI, Grok Build, Antigravity CLI und OpenCode
 
 ![Claude Code in einem Terminal. Drei Turns enden jeweils mit den geänderten Dateien und einem Undo-Knopf, und ein Bereich daneben zeigt den Diff des zweiten.](../../docs/src/claude-code.png)
 
@@ -86,6 +86,12 @@ In [Antigravity CLI](https://odnu.dev/docs/antigravity.html) macht `/odnu:undo` 
 
 ```sh
 agy plugin install https://github.com/odnudev/odnu/tree/main/antigravity-plugin
+```
+
+In [OpenCode](https://odnu.dev/docs/opencode.html) wählst du im Menü `/odnu:undo`, um den letzten Turn rückgängig zu machen, der Dateien geändert hat, oder `/odnu:turns`, um einen auszuwählen:
+
+```sh
+opencode plugin https://github.com/odnudev/odnu/releases/latest/download/opencode-odnu.tgz --global
 ```
 
 ## Undo, in einem echten Lauf

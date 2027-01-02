@@ -1,0 +1,30 @@
+{
+  "name": "opencode-odnu",
+  "version": "0.34.0",
+  "description": "Odnu's plugin for OpenCode: each turn recorded as a diff, undone with /odnu:undo, with what it ran.",
+  "type": "module",
+  "exports": {
+    "./server": "./server.js",
+    "./tui": "./tui.js"
+  },
+  "files": [
+    "odnu.js",
+    "server.js",
+    "tui.js"
+  ],
+  "homepage": "https://odnu.dev/docs/opencode.html",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/odnudev/odnu.git",
+    "directory": "opencode-plugin"
+  },
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "undo",
+    "diff",
+    "turns",
+    "agents"
+  ]
+}
