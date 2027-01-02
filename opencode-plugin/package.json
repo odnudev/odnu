@@ -1,6 +1,6 @@
 {
   "name": "opencode-odnu",
-  "version": "0.34.0",
+  "version": "0.35.0",
   "description": "Odnu's plugin for OpenCode: each turn recorded as a diff, undone with /odnu:undo, with what it ran.",
   "type": "module",
   "exports": {
