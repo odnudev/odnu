@@ -54,8 +54,10 @@ check and undo its turns or to run other agents, has a skill for that:
   turn, and its MCP server answers. It runs on Windows too, where the hooks need Git Bash.
 - `python3 tests/codex/plugin.py` has the real Codex take the Codex plugin and work with it,
   with a stand-in for the model: no sign-in. `python3 tests/copilot/plugin.py` does the same
-  with the real Copilot CLI and the Copilot CLI plugin, and `python3 tests/grok/plugin.py`
-  with the real Grok Build and the plugin, which Grok takes as Claude Code's.
+  with the real Copilot CLI and the Copilot CLI plugin, `python3 tests/grok/plugin.py`
+  with the real Grok Build and the plugin, which Grok takes as Claude Code's, and
+  `python3 tests/antigravity/plugin.py` with the real Antigravity CLI and its plugin, which
+  `tests/antigravity/install.sh` downloads and checks.
 - The tests start a server of their own, in folders of their own (`ODNU_RUNTIME_DIR`,
   `ODNU_STATE_DIR`, `ODNU_CONFIG`), and they clear `ODNU_SOCKET` and `ODNU_TERMINAL_ID`,
   so running them inside Odnu never touches the server you run under. Anything else that
@@ -75,12 +77,13 @@ cargo test --release --locked
 cargo +1.88 check --locked --all-targets   # with Rust 1.88 installed
 cargo clippy --release --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # with mingw-w64: what Windows builds
 cargo package --locked --target-dir target/crate
-shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh copilot-plugin/scripts/*.sh
+shellcheck install.sh scripts/demo/*.sh scripts/demo/film/*.sh scripts/site/*.sh plugin/scripts/*.sh plugin/scripts/mcp codex-plugin/scripts/*.sh copilot-plugin/scripts/*.sh tests/antigravity/install.sh
 claude plugin validate --strict plugin && claude plugin test plugin   # with Claude Code installed
 python3 tests/claude-code/plugin.py   # with Claude Code installed, after cargo build --release
 python3 tests/codex/plugin.py   # with Codex installed
 python3 tests/copilot/plugin.py   # with Copilot CLI installed
 python3 tests/grok/plugin.py   # with Grok Build installed
+python3 tests/antigravity/plugin.py   # with Antigravity CLI installed (tests/antigravity/install.sh)
 ```
 
 When `site/`, `docs/`, `blog/` or `scripts/site/` change, build the site and check its
@@ -154,13 +157,13 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 |---|---|
 | `src/status.rs` | OSC 7501: parsing, records, lifetime rules |
 | `src/ledger.rs` | Turn snapshots, diffs and restores with git plumbing |
-| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's or Grok Build's |
+| `src/agentlog.rs` | What each turn ran, from the agent's own log: Claude Code's, Codex's, Gemini CLI's, Copilot CLI's, Grok Build's or Antigravity CLI's, whose times are whole seconds |
 | `src/term.rs` | Screen model (vt100), query answers, the 7501 side channel; [vtsift](https://github.com/odnudev/vtsift) says where the parser stands |
 | `src/visible.rs` | Text a program wrote, made safe to show: which characters are kept, dropped or marked, and what a terminal shows of output, read with [vtsift](https://github.com/odnudev/vtsift) |
 | `src/sandbox.rs` | Agents in Docker Sandboxes: what `sbx` is asked for, the folders a sandbox shares, and Termaxa in there |
 | `src/server.rs` | Terminals, PTYs, supervision, the turn ledger, the API |
 | `src/server/outside.rs` | Agents in windows of their own: a terminal for each from what its hooks say (`agent.event`), followed by its process and its own files |
-| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex`, `odnu hook copilot` and `odnu hook grok`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
+| `src/hook.rs` | `odnu hook claude-code`, `odnu hook codex`, `odnu hook copilot`, `odnu hook grok` and `odnu hook antigravity`: an agent's events in Odnu's words, the plugins' commands, and what the agent is told of an undo |
 | `src/mcp.rs` | `odnu mcp`: turns as tools, over the Model Context Protocol |
 | `src/hold.rs` | Holders: keep each program's terminal open while servers come and go |
 | `src/hold_windows.rs` | Holders on Windows, where a console can't be handed over: the holder carries its program's terminal to the server, over a named pipe |
@@ -204,6 +207,8 @@ PowerShell, PSScriptAnalyzer, with the settings the Windows job in
 | `tests/codex/` | The Codex plugin in the real Codex, with a stand-in for the model |
 | `copilot-plugin/`, `.github/plugin/` | Odnu's plugin for Copilot CLI: its hooks, by Claude Code's names, which run one script, or `odnu.exe` in PowerShell on Windows, and three skills that are commands in Copilot's menu; and the marketplace file that lists it, which Copilot CLI reads before Claude Code's. Copilot hands a skill on to its model as the skill's text, and the hook knows it by the line that names it (`/odnu:undo $ARGUMENTS`): keep that line |
 | `tests/copilot/` | The Copilot CLI plugin in the real Copilot CLI, with a stand-in for the model |
+| `antigravity-plugin/` | Odnu's plugin for Antigravity CLI: its manifest, its hooks file at the plugin's root (where Antigravity reads it, in its own format), which runs `odnu hook antigravity`, and three skills that are commands in Antigravity's menu. Antigravity installs it from its folder on GitHub. It has a version of its own, new whenever its files change |
+| `tests/antigravity/` | The Antigravity CLI plugin in the real Antigravity CLI, with a stand-in for the Gemini API, and Antigravity in a terminal of Odnu's own with no plugin; and `install.sh`, which downloads the Antigravity CLI the tests run and checks it |
 | `tests/grok/` | The plugin in the real Grok Build, with a stand-in for the model, and Grok in a terminal of Odnu's own with no plugin |
 | `tests/claude-code/` | The Claude Code plugin in the real Claude Code, with a stand-in for the model, on Linux and on Windows |
 | `tests/windows.rs` | Odnu on Windows, end to end: the server on its named pipe, programs in terminals of its own, agents in windows of their own through their hooks, and the phone's page with a stand-in Tailscale |

@@ -1020,3 +1020,90 @@ fn odnu_phone_sets_tailscale_up_and_a_phone_paired_there_types_into_a_terminal()
     let told = lines_of("tailscale-told");
     assert_eq!(told.last().unwrap(), "serve --https=443 off", "{told:?}");
 }
+
+/// On Windows, Antigravity CLI runs its plugin's hooks in `cmd`, in the plugin's folder, with
+/// the event on standard input. What comes back, a prompt in other letters than English's
+/// included, must reach it as it was meant.
+#[test]
+fn antigravitys_turns_are_recorded_through_hooks_that_cmd_runs() {
+    let s = Server::new();
+    let repo = s.repo("app");
+    let conversation = "518a0102-3c73-46aa-840d-634dd9db6dad";
+    let log = s
+        .dir
+        .join("agy")
+        .join("brain")
+        .join(conversation)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let plugin = repo_path("antigravity-plugin");
+    let hooks: Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(&plugin).join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let steps = std::cell::Cell::new(0u64);
+    let logs = |kind: &str, source: &str, more: Value| {
+        let mut step = json!({
+            "step_index": steps.get(), "source": source, "type": kind, "status": "DONE",
+            "created_at": "2027-01-01T21:41:59Z",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            step[k.as_str()] = v.clone();
+        }
+        let mut text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.push_str(&format!("{step}\n"));
+        std::fs::write(&log, text).unwrap();
+        steps.set(steps.get() + 1);
+    };
+    let hook = |event: &str, more: Value| {
+        let mut e = json!({
+            "hookEventName": event, "conversationId": conversation,
+            "rootConversationId": conversation, "cwd": repo, "workspacePaths": [repo],
+            "transcriptPath": log, "modelName": "gemini-4-neon-high",
+        });
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k.as_str()] = v.clone();
+        }
+        let line = hooks["odnu"][event][0]["command"].as_str().unwrap();
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+        let mut cmd = s.cmd_of(&comspec);
+        cmd.arg("/C")
+            .raw_arg(format!("\"{line}\""))
+            .current_dir(&plugin)
+            .env("PATH", path_with_odnu());
+        answer(&fed(cmd, &e.to_string(), HOOK_WITHIN))
+    };
+    let asks = |prompt: &str| {
+        let content = format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>");
+        logs("USER_INPUT", "USER_EXPLICIT", json!({ "content": content }));
+        let first =
+            json!({"invocationNum": 0, "initialNumSteps": steps.get(), "lastUserInput": prompt});
+        hook("PreInvocation", first)
+    };
+    hook("SessionStart", json!({}));
+    let asked = "write a greeting: \u{e9}t\u{e9} \u{2615}";
+    asks(asked);
+    let file = repo.join("greeting.txt");
+    std::fs::write(&file, "good morning\n").unwrap();
+    let call = json!([{"name": "write_file", "args": {"Path": file, "Content": "good morning\n"}}]);
+    logs("PLANNER_RESPONSE", "MODEL", json!({ "tool_calls": call }));
+    logs("GENERIC", "MODEL", json!({"content": "Created file."}));
+    let over = json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "error": ""});
+    hook("Stop", over);
+    let turn = s.settled_turn(1);
+    assert_eq!(turn["name"], "antigravity", "{turn}");
+    assert_eq!(turn["input"], asked, "{turn}");
+    assert_eq!(turn["ran"][0]["what"], "greeting.txt", "{turn}");
+    let undone = asks("/odnu:undo");
+    assert_eq!(undone["terminationBehavior"], "terminate", "{undone}");
+    let said = undone["injectSteps"][0]["userMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        said.contains(&format!("Undone: turn 1, \"{asked}\".")),
+        "{undone}"
+    );
+    assert!(!file.exists());
+}
