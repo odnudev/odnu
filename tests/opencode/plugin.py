@@ -209,7 +209,10 @@ class Plugin(unittest.TestCase):
         (cls.seed / "bin/odnu").write_text("#!/bin/sh\ncat >/dev/null\n")
         (cls.seed / "bin/odnu").chmod(0o755)
         path = f"{cls.seed / 'bin'}:{Path(OPENCODE).parent}:{os.environ['PATH']}"
-        env = {**os.environ, "HOME": str(cls.seed), "PATH": path, **QUIET}
+        # OpenCode keeps its settings in XDG_CONFIG_HOME where that is set, as it is on
+        # GitHub's Linux machines, and not in the home given here.
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
+        env = {**inherited, "HOME": str(cls.seed), "PATH": path, **QUIET}
 
         def opencode(*args):
             subprocess.run(
